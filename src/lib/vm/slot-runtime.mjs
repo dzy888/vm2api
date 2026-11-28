@@ -265,7 +265,7 @@ async function attachInferenceRuntime(boot, vm, projectRoot, opts = {}) {
     isKvmRuntime(vm) &&
     ['started', 'created'].includes(boot.action) &&
     resolveKernelDataplane(vm, opts.routing || {}) === 'crag' &&
-    resolveCragKernelVersion(vm, opts.routing || {}) === 'v2'
+    resolveCragKernelVersion(vm, opts.routing || {}) !== null
   const rust = await ensureSlotInferenceRuntime(vm, projectRoot, { ...opts, prepareGuestAppArmor })
   const engine = resolveInferenceEngine(vm, opts.routing || {})
   if (vm.runtime && typeof vm.runtime === 'object') vm.runtime.worker = engine

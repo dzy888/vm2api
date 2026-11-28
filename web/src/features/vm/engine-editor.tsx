@@ -149,10 +149,12 @@ export function VmEngineEditor({
   )
 }
 
-type SlotKernelTarget = 'wrap' | 'v2'
+type SlotKernelTarget = 'wrap' | 'v2' | 'self'
 
 function slotKernelLabel(next: SlotKernelTarget) {
-  return next === 'v2' ? 'CRAG v2' : 'cli-node'
+  if (next === 'v2') return 'CRAG v2'
+  if (next === 'self') return '自研 Claude 内核'
+  return 'cli-node'
 }
 
 function kernelSwitchSuccess(next: SlotKernelTarget, status?: string) {
@@ -237,7 +239,12 @@ function SlotKernelSwitch({
     const observation = `${job.id}:${job.status}`
     if (handledObservation.current === observation) return
     handledObservation.current = observation
-    const next = job.dataplane === 'crag' ? 'v2' : 'wrap'
+    const next =
+      job.dataplane === 'crag'
+        ? job.crag_kernel_version === 'self'
+          ? 'self'
+          : 'v2'
+        : 'wrap'
     if (job.status === 'running') {
       setPending(null)
       toast.loading(`正在切换到 ${slotKernelLabel(next)}…`, {
@@ -288,6 +295,8 @@ function SlotKernelSwitch({
   ])
   const onV2 =
     vm.resolved_dataplane === 'crag' && vm.resolved_crag_kernel_version === 'v2'
+  const onSelf =
+    vm.resolved_dataplane === 'crag' && vm.resolved_crag_kernel_version === 'self'
   const onCli =
     vm.resolved_dataplane == null || vm.resolved_dataplane === 'wrap'
   const licenseQuery = useQuery({
@@ -312,7 +321,9 @@ function SlotKernelSwitch({
       const body =
         next === 'v2'
           ? ({ dataplane: 'crag', crag_kernel_version: 'v2' } as const)
-          : ({ dataplane: 'wrap', crag_kernel_version: '' } as const)
+          : next === 'self'
+            ? ({ dataplane: 'crag', crag_kernel_version: 'self' } as const)
+            : ({ dataplane: 'wrap', crag_kernel_version: '' } as const)
       if (remote) return startVmKernelSwitch(id, body)
       return patchVm<{
         reclaim_pending?: boolean
@@ -423,6 +434,16 @@ function SlotKernelSwitch({
           {switching && target === 'v2'
             ? '正在切换到 CRAG v2…'
             : '本槽切到 CRAG v2'}
+        </Button>
+        <Button
+          variant='outline'
+          disabled={blocked || busy || (onSelf && !canRetry)}
+          aria-busy={switching && target === 'self'}
+          onClick={() => setPending('self')}
+        >
+          {switching && target === 'self'
+            ? '正在切换到自研 Claude 内核…'
+            : '本槽切到自研 Claude 内核'}
         </Button>
         {!blocked ? (
           <Button

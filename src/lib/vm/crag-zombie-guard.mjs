@@ -124,7 +124,7 @@ export function isCragZombieGuardTarget(vm, routing = {}) {
   if (String(vm.status || '').toLowerCase() !== 'running' || HARD_DOWN.has(String(vm.status).toLowerCase()))
     return false
   if (vm.migration_pending || ['running', 'needs_attention'].includes(vm.slot_migration?.status)) return false
-  return resolveKernelDataplane(vm, routing) === 'crag' && resolveCragKernelVersion(vm, routing) === 'v2'
+  return resolveKernelDataplane(vm, routing) === 'crag' && resolveCragKernelVersion(vm, routing) !== null
 }
 
 export function isCragZombieGuardSchedulable(vm, { ignoreMaintenanceHold = false } = {}) {

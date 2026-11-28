@@ -78,9 +78,10 @@ type Slot struct {
 }
 
 type Envelope struct {
-	RequestID string          `json:"request_id"`
-	Stream    bool            `json:"stream"`
-	Body      json.RawMessage `json:"body"`
+	RequestID string            `json:"request_id"`
+	Stream    bool              `json:"stream"`
+	Body      json.RawMessage   `json:"body"`
+	Headers   map[string]string `json:"headers,omitempty"`
 }
 
 type Kernel struct {
@@ -955,27 +956,41 @@ func (k *Kernel) proxyTurn(w http.ResponseWriter, r *http.Request, slotID string
 	}
 	var body map[string]json.RawMessage
 	if err := json.Unmarshal(envelope.Body, &body); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_envelope", "Gemini request body must be an object")
+		writeError(w, http.StatusBadRequest, "invalid_envelope", "request body must be an object")
 		return
+	}
+	// The account type picked at import decides which Magpie ingress serves
+	// the turn: a Claude Code account speaks Anthropic Messages
+	// (/v1/messages), a Gemini account speaks the Gemini API
+	// (/v1beta/models/...). The body the caller sent is forwarded unchanged
+	// apart from the routed model.
+	protocol := requestProtocol(body)
+	if protocol == "anthropic" {
+		streamJSON, _ := json.Marshal(envelope.Stream)
+		body["stream"] = streamJSON
 	}
 	modelJSON, _ := json.Marshal(slot.Model)
 	body["model"] = modelJSON
 	encoded, err := json.Marshal(body)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_envelope", "Gemini request could not be encoded")
+		writeError(w, http.StatusBadRequest, "invalid_envelope", "request could not be encoded")
 		return
 	}
-	operation := "generateContent"
-	if envelope.Stream {
-		operation = "streamGenerateContent"
-	}
 	upstreamURL := *slot.baseURL
-	upstreamURL.Path = strings.TrimRight(upstreamURL.Path, "/") + "/v1beta/models/" + slot.Model + ":" + operation
-	query := upstreamURL.Query()
-	if envelope.Stream {
-		query.Set("alt", "sse")
+	if protocol == "anthropic" {
+		upstreamURL.Path = strings.TrimRight(upstreamURL.Path, "/") + "/v1/messages"
+	} else {
+		operation := "generateContent"
+		if envelope.Stream {
+			operation = "streamGenerateContent"
+		}
+		upstreamURL.Path = strings.TrimRight(upstreamURL.Path, "/") + "/v1beta/models/" + slot.Model + ":" + operation
+		query := upstreamURL.Query()
+		if envelope.Stream {
+			query.Set("alt", "sse")
+		}
+		upstreamURL.RawQuery = query.Encode()
 	}
-	upstreamURL.RawQuery = query.Encode()
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
 	limiterKey := "slot:" + slotID
@@ -1005,9 +1020,17 @@ func (k *Kernel) proxyTurn(w http.ResponseWriter, r *http.Request, slotID string
 	upstream.Header.Set("Content-Type", "application/json")
 	upstream.Header.Set("Accept", "text/event-stream, application/json")
 	// Each slot owns exactly one account, one Magpie origin and one gateway key.
-	upstream.Header.Set("X-Goog-Api-Key", string(magpieKey))
+	if protocol == "anthropic" {
+		upstream.Header.Set("Authorization", "Bearer "+string(magpieKey))
+	} else {
+		upstream.Header.Set("X-Goog-Api-Key", string(magpieKey))
+	}
 	upstream.Header.Set("X-Magpie-Account", slot.Account)
-	if session := sessionFromBody(body); session != "" {
+	session := sessionFromBody(body)
+	if protocol == "anthropic" {
+		session = sessionFromHeaders(envelope.Headers)
+	}
+	if session != "" {
 		upstream.Header.Set("X-Magpie-Session", session)
 	}
 	if requestID != "" {

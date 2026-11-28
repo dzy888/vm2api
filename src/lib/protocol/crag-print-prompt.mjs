@@ -51,7 +51,7 @@ function namedKernel(source) {
   const plane = normalizeKernelDataplane(source.dataplane, { inherit: true })
   if (!plane) return ''
   const version = normalizeCragKernelVersion(source.kernel_version ?? source.crag_kernel_version, { inherit: true })
-  return plane === 'crag' && version === 'v2' ? 'crag-v2' : 'cli-node'
+  return plane === 'crag' && ['v2','self'].includes(version) ? 'crag-v2' : 'cli-node'
 }
 
 export function readSlotKernelConfig(homeDir) {
@@ -69,7 +69,7 @@ export function cragV2KernelActive({ vm, health, kernelConfig } = {}) {
   const plane = normalizeKernelDataplane(vm?.dataplane, { inherit: true })
   const version = normalizeCragKernelVersion(vm?.crag_kernel_version, { inherit: true })
   if (plane && plane !== 'crag') return false
-  if (plane === 'crag' && version) return version === 'v2'
+  if (plane === 'crag' && version) return ['v2','self'].includes(version)
   const filed = namedKernel(kernelConfig)
   if (filed) return filed === 'crag-v2'
   return false
@@ -106,6 +106,13 @@ export function cragSupportsEmptyReplace(capabilities, health = null) {
   return false
 }
 
+// Keep local capability rejections distinct from identically named upstream errors.
+const localEmptyReplaceErrors = new WeakSet()
+
+export function isLocalCragEmptyReplaceUnsupportedError(error) {
+  return localEmptyReplaceErrors.has(error)
+}
+
 export function cragEmptyReplaceUnsupportedError() {
   const message =
     'CRAG worker lacks prompt_replace_empty capability and is not statically configured as zero persona; refusing to silently fall back to official prompt'
@@ -121,6 +128,7 @@ export function cragEmptyReplaceUnsupportedError() {
       details: { retryable: false },
     },
   }
+  localEmptyReplaceErrors.add(error)
   return error
 }
 

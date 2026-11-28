@@ -195,7 +195,7 @@ function isV4CustomOsRemoteSlot(vm, options = {}) {
 export function clusterDockerCommandReady(vm, info, routing, options = {}) {
   if (!clusterDockerClaude(vm)) return true
   const crag =
-    resolveKernelDataplane(vm, routing || {}) === 'crag' && resolveCragKernelVersion(vm, routing || {}) === 'v2'
+    resolveKernelDataplane(vm, routing || {}) === 'crag' && resolveCragKernelVersion(vm, routing || {}) !== null
   if (crag) {
     const v4CustomOs = isV4CustomOsRemoteSlot(vm, options)
     return clusterCragContainerReady(info, { v4CustomOs })
@@ -1426,7 +1426,7 @@ export function slotContainerBody(
   const cpus = slotDockerCpus(vm)
   const codex = isCodexVm(vm)
   const crag =
-    !codex && resolveKernelDataplane(vm, routing) === 'crag' && resolveCragKernelVersion(vm, routing) === 'v2'
+    !codex && resolveKernelDataplane(vm, routing) === 'crag' && resolveCragKernelVersion(vm, routing) !== null
   const v4CustomOs = crag && isV4CustomOsRemoteSlot(vm, { runtimeMode, capabilities, headlessBridge })
   const entry = crag ? REMOTE_CRAG_ENTRY : REMOTE_KERNEL_ENTRY
   const argv = [entry, '--gateway-worker', '--config', '/run/kin/kernel.json']

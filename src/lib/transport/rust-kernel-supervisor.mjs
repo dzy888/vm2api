@@ -169,7 +169,7 @@ function kernelVm(exec) {
   return vm || {}
 }
 
-function kernelCapacityOptions(exec, vm, health = null) {
+export function kernelCapacityOptions(exec, vm, health = null) {
   const healthCaps = health?.capabilities || exec?.workerStatus?.capabilities
   if (Array.isArray(healthCaps) && healthCaps.length) return { capabilities: healthCaps }
   if (health?.transport === 'headless_bridge' || exec?.workerStatus?.transport === 'headless_bridge') {
@@ -486,7 +486,7 @@ async function kernelProcessAlive(exec, runDockerExec) {
   const config = readExistingKernelConfig(rustKernelPaths(exec).configPath)
   const kernelBin = slotContainerKernelBin(exec?.vm)
   const probe =
-    config.dataplane === 'crag' && config.crag_kernel_version === 'v2'
+    config.dataplane === 'crag' && ['v2','self'].includes(config.crag_kernel_version)
       ? [
           'for p in $(pidof crag-v2 2>/dev/null); do',
           '  case "$(tr "\\000" " " < "/proc/$p/cmdline" 2>/dev/null)" in',
@@ -1671,10 +1671,10 @@ export function writeKernelConfig(
     model_effort: modelEffort,
     ...(!host.native && !isCodexVm(record) ? { telemetry: buildNativeTelemetry(record, projectRoot, routing) } : {}),
   }
-  if (dataplane === 'crag' && resolveCragKernelVersion(target, kernelRouting) === 'v2' && !host.native) {
+  if (dataplane === 'crag' && resolveCragKernelVersion(target, kernelRouting) !== null && !host.native) {
     config.session_slots = Math.min(requestedCragSessionSlots(target, routing, kernelRouting), config.slots_per_worker)
     config.prewarm_enabled = kernelRouting.inference?.prewarm_enabled === true
-    config.crag_kernel_version = 'v2'
+    config.crag_kernel_version = resolveCragKernelVersion(target, kernelRouting) || 'v2'
     config.runtime_variant = 'crag-v2'
     config.asset_dir = '/run/kin/crag-native-assets'
     config.work_dir = '/run/kin/work'

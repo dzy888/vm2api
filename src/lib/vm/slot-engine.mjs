@@ -325,6 +325,7 @@ export function normalizeCragKernelVersion(value, { inherit = false } = {}) {
     return inherit ? '' : 'v2'
   }
   if (raw === 'legacy' || raw === 'crag-legacy' || raw === 'elf' || raw === 'v2' || raw === 'crag-v2') return 'v2'
+  if (raw === 'self' || raw === 'crag-self' || raw === 'own') return 'self'
   return null
 }
 
@@ -340,7 +341,7 @@ export function resolveCragKernelVersion(vm, routing = {}) {
 /** Resolve the CLI that serves inference for this kernel; native OAuth is independent. */
 export function resolveSlotClaude(vm, routing = {}, host = {}) {
   const dataplane = resolveKernelDataplane(vm, routing)
-  const native = dataplane === 'crag' && resolveCragKernelVersion(vm, routing) === 'v2'
+  const native = dataplane === 'crag' && resolveCragKernelVersion(vm, routing) !== null
   if (native) {
     const manifest =
       host?.manifest ||

@@ -437,7 +437,7 @@ function* subscriptionTargetChecks(projectRoot, vm, routing, { reclaim = false, 
       throw unsupported()
     }
   }
-  if (vm.node_id || resolveKernelDataplane(vm, routing) !== 'crag' || resolveCragKernelVersion(vm, routing) !== 'v2')
+  if (vm.node_id || resolveKernelDataplane(vm, routing) !== 'crag' || resolveCragKernelVersion(vm, routing) === null)
     return false
 
   const slot = containerName(vm.id)
@@ -523,7 +523,7 @@ export function suspendVmRuntimeRestart(vm, { run = sh } = {}) {
 export function isV4CustomOsDockerSlot(vm, routing = {}, options = {}) {
   if (!isCustomOsSlot(vm, options)) return false
   if (!vm || isKvmRuntime(vm) || isCodexVm(vm)) return false
-  if (resolveKernelDataplane(vm, routing) !== 'crag' || resolveCragKernelVersion(vm, routing) !== 'v2') return false
+  if (resolveKernelDataplane(vm, routing) !== 'crag' || resolveCragKernelVersion(vm, routing) === null) return false
   if (options?.headlessBridge === false) return false
   if (isHeadlessBridgeSlot(vm, options)) return true
   const explicitCaps = Array.isArray(options?.capabilities) && options.capabilities.length > 0
@@ -541,7 +541,7 @@ export function isV4CustomOsDockerSlot(vm, routing = {}, options = {}) {
  */
 export function cragDockerSandboxArgs(vm, routing = {}, options = {}) {
   const crag =
-    !isCodexVm(vm) && resolveKernelDataplane(vm, routing) === 'crag' && resolveCragKernelVersion(vm, routing) === 'v2'
+    !isCodexVm(vm) && resolveKernelDataplane(vm, routing) === 'crag' && resolveCragKernelVersion(vm, routing) !== null
   if (!crag) return ['--security-opt', 'no-new-privileges']
   if (isV4CustomOsDockerSlot(vm, routing, options)) {
     return ['--security-opt', 'no-new-privileges', '--init']
@@ -609,7 +609,7 @@ export function nativeSlotSandboxNeedsRecreate(existing, vm, routing = {}, optio
     !existing ||
     isKvmRuntime(vm) ||
     resolveKernelDataplane(vm, routing) !== 'crag' ||
-    resolveCragKernelVersion(vm, routing) !== 'v2'
+    resolveCragKernelVersion(vm, routing) === null
   )
     return false
   const opts = existing.securityOpts || []
@@ -2069,7 +2069,7 @@ async function startVmRuntimeAdmitted(
       !vm.node_id &&
       !codex &&
       resolveKernelDataplane(vm, resolvedRouting) === 'crag' &&
-      resolveCragKernelVersion(vm, resolvedRouting) === 'v2'
+      resolveCragKernelVersion(vm, resolvedRouting) !== null
     ) {
       const directory = cragSubscriptionPublicDirectory(projectRoot)
       fs.mkdirSync(directory, { mode: 0o755, recursive: true })

@@ -18,6 +18,7 @@ import { kernelBinPath } from '../transport/rust-kernel-supervisor.mjs'
 import { isCodexVm } from './vm-kind.mjs'
 import { isKvmRuntime } from './runtime-kind.mjs'
 import { nativeCliForVm, NATIVE_CLI_FILES } from './native-cli.mjs'
+import { resolveCragKernelVersion } from './slot-engine.mjs'
 import {
   CRAG_CLAUDE_DIR_RE,
   CRAG_CLAUDE_VERSION,
@@ -1178,12 +1179,30 @@ function missingCragPackageResult(projectRoot, slotArch) {
   }
 }
 
+function cragSelfTree(projectRoot) {
+  const root = path.join(projectRoot, 'share', 'crag', 'self')
+  try {
+    const manifest = JSON.parse(fs.readFileSync(path.join(root, 'manifest.json'), 'utf8'))
+    const claude = String(manifest?.officialClaude?.path || '')
+    const claudePath = path.join(root, claude)
+    if (!isFile(path.join(root, 'crag-v2')) || !isFile(claudePath)) {
+      return { ok: false, code: 'crag_self_missing', error: 'self kernel package missing crag-v2 or official Claude' }
+    }
+    return { ok: true, root, claudePath, manifest }
+  } catch (error) {
+    return { ok: false, code: 'crag_self_missing', error: `self kernel package missing: ${error?.message || error}` }
+  }
+}
+
 export function materializeCragV2(projectRoot, vm, { uid = null, gid = null, select = true, ...runtimeOptions } = {}) {
   if (!projectRoot || !vm?.id) {
     return { ok: false, code: 'vm_required', error: 'projectRoot and vm id required' }
   }
   const placement = cragV2PlacementError(vm)
   if (placement) return placement
+  if (resolveCragKernelVersion(vm, runtimeOptions.routing || {}) === 'self') {
+    return materializeCragSelf(projectRoot, vm, { uid, gid, select, ...runtimeOptions })
+  }
   const slotArch = cragSlotArch(projectRoot, vm, runtimeOptions)
   let src
   try {
@@ -1283,6 +1302,65 @@ export function materializeCragV2(projectRoot, vm, { uid = null, gid = null, sel
     glibc_shim: false,
     wrapper: slotNeedsUpdate ? isFile(path.join(dest, WRAP_KERNEL_WRAPPER)) : true,
     kernel_bin: slotNeedsUpdate ? isFile(path.join(dest, CRAG_V2_DIR, CRAG_V2_ENTRY)) : true,
+  }
+}
+
+function materializeCragSelf(projectRoot, vm, { uid = null, gid = null, select = true } = {}) {
+  const pkg = cragSelfTree(projectRoot)
+  if (!pkg.ok) return pkg
+  if (clusterDockerSlot(vm)) {
+    return {
+      ok: true,
+      remote: true,
+      dest: '',
+      src: pkg.root,
+      dataplane: 'crag',
+      kernel_version: 'self',
+      runtime_variant: 'crag-v2',
+      claude_bin: pkg.claudePath,
+      changed: false,
+      kernel_changed: false,
+      glibc_shim: false,
+      wrapper: true,
+      kernel_bin: true,
+    }
+  }
+  const dest = wrapCliHomeDir(projectRoot, vm.id)
+  fs.mkdirSync(dest, { recursive: true })
+  const target = path.join(dest, CRAG_V2_DIR)
+  let changed = false
+  try {
+    const marker = path.join(target, 'crag-v2')
+    const same =
+      isFile(marker) &&
+      fs.readFileSync(marker).equals(fs.readFileSync(path.join(pkg.root, 'crag-v2'))) &&
+      isFile(path.join(target, pkg.manifest.officialClaude.path))
+    if (!same) {
+      fs.rmSync(target, { recursive: true, force: true })
+      fs.cpSync(pkg.root, target, { recursive: true, dereference: false })
+      changed = true
+    }
+  } catch (error) {
+    return { ok: false, code: 'crag_self_stage_failed', error: String(error?.message || error) }
+  }
+  try {
+    if (select) writeCragV2Wrapper(dest)
+  } catch (error) {
+    return { ok: false, code: 'crag_self_stage_failed', error: String(error?.message || error) }
+  }
+  chownTree(dest, uid, gid)
+  return {
+    ok: true,
+    dest,
+    src: pkg.root,
+    dataplane: 'crag',
+    kernel_version: 'self',
+    runtime_variant: 'crag-v2',
+    changed,
+    kernel_changed: select && changed,
+    glibc_shim: false,
+    wrapper: true,
+    kernel_bin: true,
   }
 }
 
