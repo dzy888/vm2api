@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
 import path from 'node:path'
-import { resolveKernelDataplane } from './slot-engine.mjs'
+import { resolveCragKernelVersion, resolveKernelDataplane } from './slot-engine.mjs'
 
 const admissions = new Map()
 const lifecycle = new AsyncLocalStorage()
@@ -17,6 +17,8 @@ export function withCragRuntimeAdmission(vm, projectRoot, options, start) {
   if (!projectRoot || !vm?.id) return start()
   const admission = admissions.get(path.resolve(projectRoot))
   if (!admission || resolveKernelDataplane(vm, options?.routing) !== 'crag') return start()
+  // The self kernel is license-free and does not consume a host CRAG seat.
+  if (resolveCragKernelVersion(vm, options?.routing) === 'self') return start()
   const current = lifecycle.getStore()
   if (current?.active && current.admission === admission && current.id === vm.id) return start()
   return admission(vm, options || {}, async () => {

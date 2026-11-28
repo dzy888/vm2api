@@ -418,7 +418,7 @@ export function resolveSlotClaude(vm, routing = {}, host = {}) {
 export function parseCragKernelVersionPatch(value) {
   if (value == null || value === '') return { ok: true, value: '' }
   const parsed = normalizeCragKernelVersion(value, { inherit: true })
-  if (parsed == null) return { ok: false, error: 'crag_kernel_version must be v2' }
+  if (parsed == null) return { ok: false, error: 'crag_kernel_version must be v2 or self' }
   if (!parsed) return { ok: true, value: '' }
   return { ok: true, value: parsed }
 }

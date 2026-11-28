@@ -2,7 +2,7 @@ import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { runtimeFileOwner } from '../oauth/oauth-credentials.mjs'
-import { resolveKernelDataplane } from './slot-engine.mjs'
+import { resolveCragKernelVersion, resolveKernelDataplane } from './slot-engine.mjs'
 import {
   cragSlotArch,
   cragTargetArch,
@@ -1434,6 +1434,10 @@ export async function redeemCragDeviceVoucher(
 
 export function checkCragLicense(projectRoot, vm, routing = {}, options) {
   if (resolveKernelDataplane(vm, routing) !== 'crag') return { ok: true }
+  // The self kernel is license-free: it never occupies a CRAG seat.
+  if (resolveCragKernelVersion(vm, routing) === 'self') {
+    return { ok: true, license: { valid: true, kind: 'self', scope: 'host' } }
+  }
   const { license } = getCragLicense(projectRoot, vm, options)
   return license.valid ? { ok: true, license } : { ok: false, code: license.code, error: license.message, license }
 }

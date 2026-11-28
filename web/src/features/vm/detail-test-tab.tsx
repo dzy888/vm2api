@@ -30,7 +30,7 @@ type VmTestTabProps = {
   credType: CredType
   isCodex?: boolean
   dataplane?: string | null
-  cragKernelVersion?: 'legacy' | 'v2' | null
+  cragKernelVersion?: 'legacy' | 'v2' | 'self' | null
   result: TestChatResult | null
   running: boolean
   modelsRefreshing: boolean
