@@ -1,0 +1,51 @@
+{
+  "version": 1,
+  "verify_egress": true,
+  "verify_isolated_slots": true,
+  "strict_isolation": true,
+  "strict_isolation_fail_on_unavailable": false,
+  "isolation_startup_grace_seconds": 600,
+  "isolation_retry_initial_seconds": 30,
+  "isolation_retry_max_seconds": 300,
+  "metrics_port": 9465,
+  "metrics_host_ip": "127.0.0.1",
+  "egress_check_url": "https://api.ipify.org",
+  "slots": [
+    {
+      "id": "slot-1",
+      "base_url": "http://magpie-slot-1:3425",
+      "backend": "agy-cli",
+      "model": "agy-cli/gemini-4-flash",
+      "account": "a1@example.test",
+      "gateway_key": "replace-with-slot-1-gateway-key",
+      "gateway_key_id": "replace-with-slot-1-key-id",
+      "admin_key": "replace-with-slot-1-admin-key",
+      "proxy": "socks5h://proxy-slot-1.example.test:1080",
+      "proxy_ip": "192.0.2.10",
+      "egress_report_token": "replace-with-slot-1-egress-report-token",
+      "max_concurrency": 2,
+      "max_rpm": 30,
+      "queue_wait_seconds": 30,
+      "min_interval_ms": 250,
+      "web_port": 3431
+    },
+    {
+      "id": "slot-2",
+      "base_url": "http://magpie-slot-2:3425",
+      "backend": "claude",
+      "model": "claude/claude-sonnet-5-5",
+      "account": "b1@example.test",
+      "gateway_key": "replace-with-slot-2-gateway-key",
+      "gateway_key_id": "replace-with-slot-2-key-id",
+      "admin_key": "replace-with-slot-2-admin-key",
+      "proxy": "socks5h://proxy-slot-2.example.test:1080",
+      "proxy_ip": "192.0.2.11",
+      "egress_report_token": "replace-with-slot-2-egress-report-token",
+      "max_concurrency": 2,
+      "max_rpm": 30,
+      "queue_wait_seconds": 30,
+      "min_interval_ms": 250,
+      "web_port": 3432
+    }
+  ]
+}

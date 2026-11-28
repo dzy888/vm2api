@@ -40,6 +40,9 @@ class Handler(socketserver.StreamRequestHandler):
         self.wfile.write(
             b"HTTP/1.1 200 OK\r\n"
             b"Content-Type: text/event-stream\r\n"
+            b"Retry-After: 7\r\n"
+            b"X-Magpie-Provider: claude\r\n"
+            b"X-Magpie-Model: claude/claude-sonnet-5-5\r\n"
             b"Content-Length: "
             + str(len(SSE)).encode("ascii")
             + b"\r\nConnection: close\r\n\r\n"
@@ -53,8 +56,9 @@ class StreamHandler:
         self.started = False
         self.chunks = []
 
-    def begin_sse(self):
+    def begin_sse(self, extra_headers=None):
         self.started = True
+        self.headers = extra_headers or {}
 
     def write_sse_chunk(self, chunk):
         self.chunks.append(chunk)
@@ -82,6 +86,8 @@ with tempfile.TemporaryDirectory() as temporary:
         state, error = host._stream_magpie_kernel(context, handler)
         assert (state, error) == ("completed", None)
         assert handler.started
+        assert handler.headers["Retry-After"] == "7"
+        assert handler.headers["X-Magpie-Provider"] == "claude"
         assert b"".join(handler.chunks) == SSE
         assert observed["request"] == "POST /internal/v1/accounts/slot-17/messages HTTP/1.1"
         assert observed["headers"]["x-kin-internal-token"] == "0123456789abcdefghijklmn"
@@ -97,6 +103,8 @@ with tempfile.TemporaryDirectory() as temporary:
             "panel test",
             "claude",
             "claude/claude-sonnet-5-5",
+            "claude-user@example.test",
+            "claude-key",
         )
         deadline = time.monotonic() + 3
         result = run.poll()
@@ -105,10 +113,29 @@ with tempfile.TemporaryDirectory() as temporary:
             result = run.poll()
         assert result["state"] == "completed", result
         assert result["text"] == "through-magpie", result
+        assert observed["headers"]["x-magpie-account"] == "claude-user@example.test"
+        assert observed["headers"]["x-magpie-key-id"] == "claude-key"
         run.close()
     finally:
         server.shutdown()
         server.server_close()
         thread.join(timeout=2)
+
+# A Magpie slot answers through the Magpie account's own CLI login, so an
+# expired Google token on the environment must not block the turn.
+plain = host_module.Host.__new__(host_module.Host)
+plain.runs = {}
+plain.active_infers = {}
+plain.terminals = set()
+plain.pending = set()
+plain.ensure_payload = lambda **_kwargs: None
+plain.env_uid = lambda _env: 29001
+expired = {"id": "slot-17", "auth_state": "reauth_required", "auth_method": "oauth"}
+try:
+    plain.operation_account(expired)
+    raise AssertionError("expired environment was admitted on the native path")
+except host_module.Failure:
+    pass
+assert plain.operation_account(expired, require_authorized=False) == (29001, None, None)
 
 print("gemini-magpie-host-bridge: PASS")

@@ -110,12 +110,18 @@ const FAILURES = {
   gemini_inference_failed: [502, 'The Gemini turn failed.'],
   magpie_kernel_unavailable: [503, 'The Magpie kernel socket or internal token is unavailable.'],
   magpie_unavailable: [503, 'The Magpie gateway is unavailable.'],
+  magpie_slot_unavailable: [503, 'This isolated Magpie slot is unavailable.'],
   magpie_slot_not_configured: [503, 'This Gemini slot has no Magpie backend route configured.'],
+  magpie_slot_config_invalid: [500, 'This isolated Magpie slot has invalid configuration.'],
+  magpie_slot_key_unavailable: [503, 'This isolated Magpie slot key is unavailable.'],
+  magpie_slot_isolation_failed: [503, 'This isolated Magpie slot failed strict isolation checks.'],
   magpie_backend_not_allowed: [403, 'This Magpie backend is not enabled for the selected Gemini slot.'],
   magpie_model_invalid: [400, 'The selected Magpie model does not match the slot backend.'],
   magpie_key_not_allowed: [403, 'The selected Magpie gateway key ID is not enabled for this kernel.'],
   magpie_key_unavailable: [503, 'The selected Magpie gateway key is unavailable.'],
+  magpie_account_invalid: [400, 'The selected Magpie account pin is invalid.'],
   magpie_queue_full: [429, 'The Magpie account queue is full. Retry after Magpie concurrency clears.'],
+  magpie_account_resting: [429, 'The Magpie upstream account is resting after a rate limit.'],
   magpie_queue_timeout: [504, 'The request waited too long for the Magpie account concurrency/RPM limit.'],
   gemini_unsupported_turn: [
     400,
@@ -192,6 +198,21 @@ const FAILOVER_ERRORS = new Set([
   'gemini_inference_timeout',
   'gemini_inference_invalid_output',
   'gemini_host_protocol_error',
+  // Magpie lanes: the slot is a pool lane, so another lane may still take
+  // the turn while this one rests or queues.
+  'magpie_queue_full',
+  'magpie_queue_timeout',
+  'magpie_account_resting',
+  'magpie_unavailable',
+  'magpie_slot_unavailable',
+  'magpie_slot_key_unavailable',
+  'magpie_slot_isolation_failed',
+  'magpie_slot_not_configured',
+  'magpie_slot_config_invalid',
+  'magpie_backend_not_allowed',
+  'magpie_model_invalid',
+  'magpie_kernel_unavailable',
+  'magpie_key_unavailable',
 ])
 
 const ACCOUNT_WIDE_COOLDOWN_ERRORS = new Set([
@@ -201,6 +222,11 @@ const ACCOUNT_WIDE_COOLDOWN_ERRORS = new Set([
   'gemini_account_ineligible',
   'gemini_oauth_required',
 ])
+
+const MAGPIE_CONFIG_DRIFT_RETRY_MS = 5 * 60 * 1000
+const MAGPIE_LANE_COOLDOWN_MIN_MS = 60_000
+const MAGPIE_LANE_COOLDOWN_MAX_MS = 5 * 60_000
+const MAGPIE_SAME_SLOT_RETRY_CODES = new Set(['magpie_queue_full', 'magpie_account_resting'])
 
 const CONTENT_OUTPUT_EVENTS = new Set([
   'text',
@@ -618,6 +644,7 @@ export function createGeminiScheduler({
   let hostListCache = null
   let hostListInFlight = null
   let lastEnvironments = Array.isArray(initialEnvironments) ? [...initialEnvironments] : []
+  const magpieLaneCooldowns = new Map()
 
   // Account-scoped outbound `conversation_id` memory for CRAGGemini tool continuations
   // and same-account turn continuity (zero routing/scheduling authority).
@@ -629,6 +656,56 @@ export function createGeminiScheduler({
     effectiveDirectClient?.invalidate?.()
   }
 
+  function isMagpieLaneCooling(envId, timestamp = now()) {
+    const state = magpieLaneCooldowns.get(envId)
+    if (!state) return false
+    if (timestamp < state.until) return true
+    magpieLaneCooldowns.delete(envId)
+    return false
+  }
+
+  function clearMagpieLaneCooldown(envId) {
+    magpieLaneCooldowns.delete(envId)
+  }
+
+  function coolMagpieLane(envId, failureCode, status, retryAfterMs = null) {
+    const quotaOrQueueFailure = ['magpie_queue_full', 'magpie_queue_timeout', 'magpie_account_resting'].includes(failureCode)
+    const persistentFailure =
+      quotaOrQueueFailure ||
+      ['magpie_slot_key_unavailable', 'magpie_key_unavailable', 'magpie_slot_unavailable', 'magpie_unavailable'].includes(failureCode) ||
+      status === 401 ||
+      status === 403 ||
+      (Number.isInteger(status) && status >= 500)
+    if (!persistentFailure) return
+    // An expired cooldown is a fresh sequence: only back-to-back failures
+    // escalate, so a lone failure hours later starts at the floor again.
+    const previous = isMagpieLaneCooling(envId) ? magpieLaneCooldowns.get(envId) : null
+    const failures = previous ? previous.failures + 1 : 1
+    const backoff = Math.min(MAGPIE_LANE_COOLDOWN_MAX_MS, MAGPIE_LANE_COOLDOWN_MIN_MS * 2 ** Math.min(failures - 1, 3))
+    const upstreamDelay = Number.isFinite(retryAfterMs) && retryAfterMs > 0 ? retryAfterMs : 0
+    const cooldownMs = Math.min(MAGPIE_LANE_COOLDOWN_MAX_MS, Math.max(MAGPIE_LANE_COOLDOWN_MIN_MS, backoff, upstreamDelay))
+    magpieLaneCooldowns.set(envId, { failures, until: now() + cooldownMs, reason: failureCode || 'magpie_upstream_failure' })
+    invalidateCatalogCache()
+  }
+
+  function recoverExpiredMagpieConfigDrift(envId, preference) {
+    const unschedulable = preference?.unschedulable
+    if (unschedulable?.reason !== 'magpie_config_invalid' || typeof unschedulable.at !== 'string') return false
+    const markedAt = Date.parse(unschedulable.at)
+    if (!Number.isFinite(markedAt) || now() - markedAt < MAGPIE_CONFIG_DRIFT_RETRY_MS) return false
+    slotPrefs?.clearUnschedulable?.(envId)
+    poolScheduler?.unitCircuit?.reset?.(`gemini:${envId}`)
+    const runtime = resolveSchedulerRuntime()
+    if (runtime?.unrestNode) {
+      void runtime.unrestNode(formatNodeKey('gemini_env', envId)).catch(() => {})
+    }
+    runtime?.enqueueTelemetry?.([
+      { node_key: formatNodeKey('gemini_env', envId), schedulable: true, unschedulable_reason: null },
+    ])
+    invalidateCatalogCache()
+    return true
+  }
+
   function updateCachedEnvironments(rawEnvs, payloadMode = 'legacy_release') {
     if (!Array.isArray(rawEnvs)) return
     const next = []
@@ -636,10 +713,11 @@ export function createGeminiScheduler({
       if (!environment || typeof environment.id !== 'string' || !ID.test(environment.id)) continue
       const envOwner = envOwnerOf(environment.id)
       const pref = slotPrefs?.resolved?.(environment.id) ?? null
+      const magpieBackend = pref?.inference_backend && pref.inference_backend !== 'native'
       const authMethod = environment.auth_method === 'api_key' ? 'api_key' : 'oauth'
       const admission = checkEnvironmentLicense({ ...environment, auth_method: authMethod }, payloadMode)
-      let proxyReady = typeof environment.proxy_id === 'string' && ID.test(environment.proxy_id)
-      if (proxyReady && resolveProxy) {
+      let proxyReady = magpieBackend || (typeof environment.proxy_id === 'string' && ID.test(environment.proxy_id))
+      if (proxyReady && !magpieBackend && resolveProxy) {
         try {
           resolveProxy(environment.proxy_id, envOwner)
         } catch {
@@ -650,8 +728,7 @@ export function createGeminiScheduler({
         ? environment.models.filter((m) => typeof m === 'string' && MODEL.test(m))
         : []
       const healthy =
-        environment.auth_state === 'authorized' &&
-        environment.oauth_imported !== true &&
+        (magpieBackend || (environment.auth_state === 'authorized' && environment.oauth_imported !== true)) &&
         environment.models_discovered === true &&
         models.length > 0
       const schedulable = Boolean(healthy && (!pref || (pref.schedulable !== false && pref.unschedulable == null)))
@@ -1007,15 +1084,21 @@ export function createGeminiScheduler({
       }
       const accounts = []
       const unlicensedAccounts = []
+      const coolingAccounts = []
       for (const environment of view.environments) {
+        let pref = slotPrefs?.resolved?.(environment?.id) ?? null
+        if (recoverExpiredMagpieConfigDrift(environment?.id, pref)) {
+          pref = slotPrefs?.resolved?.(environment?.id) ?? null
+        }
+        const magpieBackend = pref?.inference_backend && pref.inference_backend !== 'native'
         if (
-          environment?.auth_state !== 'authorized' ||
-          environment.oauth_imported === true ||
-          (environment.auth_method === 'oauth' && view.oauth_runtime_issue) ||
+          (!magpieBackend &&
+            (environment?.auth_state !== 'authorized' ||
+              environment.oauth_imported === true ||
+              (environment.auth_method === 'oauth' && view.oauth_runtime_issue))) ||
           typeof environment.id !== 'string' ||
           !ID.test(environment.id) ||
-          typeof environment.proxy_id !== 'string' ||
-          !ID.test(environment.proxy_id) ||
+          (!magpieBackend && (typeof environment.proxy_id !== 'string' || !ID.test(environment.proxy_id))) ||
           environment.models_discovered !== true ||
           !Array.isArray(environment.models)
         )
@@ -1023,9 +1106,12 @@ export function createGeminiScheduler({
         const envOwner = envOwnerOf(environment.id)
         if (!geminiEnvMatchesOwnerScope(envOwner, ownerScope)) continue
         if (Array.isArray(allowedEnvIds) && !allowedEnvIds.includes(environment.id)) continue
-        const pref = slotPrefs?.resolved?.(environment.id) ?? null
         if (pref && (pref.schedulable === false || pref.unschedulable != null)) continue
-        if (resolveProxy) {
+        // A cooling lane stays out of the normal candidates, but is kept as a
+        // fallback: with every lane cooling, refusing outright is worse than
+        // probing one that may already be back.
+        const cooling = magpieBackend && isMagpieLaneCooling(environment.id)
+        if (!magpieBackend && resolveProxy) {
           try {
             resolveProxy(environment.proxy_id, envOwner)
           } catch (error) {
@@ -1051,15 +1137,13 @@ export function createGeminiScheduler({
             })
             continue
           }
-          accounts.push({
+          const accountEntry = {
             id: environment.id,
             proxy_id: environment.proxy_id,
             auth_method: authMethod,
             schedule_level: pref?.schedule_level ?? 5,
             inference_backend: pref?.inference_backend || 'native',
             ...(pref?.magpie_model ? { magpie_model: pref.magpie_model } : {}),
-            ...(pref?.magpie_account ? { magpie_account: pref.magpie_account } : {}),
-            ...(pref?.magpie_key_id ? { magpie_key_id: pref.magpie_key_id } : {}),
             max_concurrency: normalizeConcurrency(
               environment.max_concurrency,
               currentPolicy().pool.max_concurrency_per_account,
@@ -1071,9 +1155,11 @@ export function createGeminiScheduler({
             last_inference: environment.last_inference || null,
             quotas: Array.isArray(environment.account?.quotas) ? environment.account.quotas : [],
             quota_groups: Array.isArray(environment.account?.quota_groups) ? environment.account.quota_groups : [],
-          })
+          }
+          ;(cooling ? coolingAccounts : accounts).push(accountEntry)
         }
       }
+      if (!accounts.length && coolingAccounts.length) accounts.push(...coolingAccounts)
       const publicModels = new Map()
       for (const account of accounts) {
         for (const rawId of account.models) {
@@ -1145,6 +1231,7 @@ export function createGeminiScheduler({
       const allowUnprefixed = allowUnprefixedNonGemini ?? apiKeyRecord?.group_type !== 'all'
       const excludedNodeKeys = new Set()
       const rateLimitRetried = new Set()
+      const magpieSameSlotRetried = new Set()
       let sessionConflictRetried = false
       let pendingRestartResume = null
       let accountSwitches = 0
@@ -1370,7 +1457,12 @@ export function createGeminiScheduler({
           lastUpstreamStatus = null
           let emittedOutput = false
           let attemptConversationId = null
-          const selectionReason = activeExplain?.affinity?.why || (attempts > 1 ? 'failover' : 'rust-scheduler')
+          const selectionReason =
+            attempts > 1
+              ? 'failover'
+              : account.inference_backend && account.inference_backend !== 'native' && isMagpieLaneCooling(id)
+                ? 'cooldown_fallback'
+                : activeExplain?.affinity?.why || 'rust-scheduler'
 
           try {
             attemptsRepoRef?.begin?.({
@@ -1393,15 +1485,16 @@ export function createGeminiScheduler({
             }
             let proxyId = account.proxy_id
             let authMethod = account.auth_method === 'api_key' ? 'api_key' : 'oauth'
-            if (typeof proxyId !== 'string' || !ID.test(proxyId)) {
+            const useMagpie = account.inference_backend && account.inference_backend !== 'native'
+            if (!useMagpie && (typeof proxyId !== 'string' || !ID.test(proxyId))) {
               const listed = await callHost('get', { id })
               proxyId = listed?.proxy_id
               if (listed?.auth_method === 'api_key') authMethod = 'api_key'
               else if (listed?.auth_method === 'oauth') authMethod = 'oauth'
             }
-            if (typeof proxyId !== 'string' || !ID.test(proxyId)) throw fail(502, 'gemini_host_protocol_error')
-            const proxyUrl = resolveProxy ? resolveProxy(proxyId, envOwner) : undefined
-            const egressOptions = resolveProxyEgressOptions ? resolveProxyEgressOptions(proxyId, envOwner) : null
+            if (!useMagpie && (typeof proxyId !== 'string' || !ID.test(proxyId))) throw fail(502, 'gemini_host_protocol_error')
+            const proxyUrl = !useMagpie && resolveProxy ? resolveProxy(proxyId, envOwner) : ''
+            const egressOptions = !useMagpie && resolveProxyEgressOptions ? resolveProxyEgressOptions(proxyId, envOwner) : null
             signal?.throwIfAborted()
             lastAuthMethod = authMethod
             const target = authMethod === 'api_key' ? 'gemini' : 'antigravity'
@@ -1530,8 +1623,6 @@ export function createGeminiScheduler({
                       ? {
                           magpie_backend: account.inference_backend,
                           magpie_model: account.magpie_model,
-                          ...(account.magpie_account ? { magpie_account: account.magpie_account } : {}),
-                          ...(account.magpie_key_id ? { magpie_key_id: account.magpie_key_id } : {}),
                         }
                       : {}),
                     ...(gatewayPolicy ? { gateway_policy: gatewayPolicy } : {}),
@@ -1754,6 +1845,7 @@ export function createGeminiScheduler({
               effectiveParentRequestId,
             )
             recordAccountUsage(apiKeyRecord, resolved.publicId, collected.usage || {})
+            if (account.inference_backend && account.inference_backend !== 'native') clearMagpieLaneCooldown(id)
             poolScheduler?.unitCircuit?.recordSuccess?.(accountKey)
             poolScheduler?.lastUsed?.set?.(accountKey, finishedAt)
 
@@ -1908,6 +2000,57 @@ export function createGeminiScheduler({
                 policy.failover.unschedulable_on_502 === true &&
                 typeof slotPrefs?.markUnschedulable === 'function',
             )
+            const willParkMagpieConfigDrift = Boolean(
+              isMagpieBackend &&
+                failureCode === 'magpie_slot_config_invalid' &&
+                typeof slotPrefs?.markUnschedulable === 'function',
+            )
+            const canRetryMagpieOnSameSlot =
+              isMagpieBackend &&
+              !emittedOutput &&
+              MAGPIE_SAME_SLOT_RETRY_CODES.has(failureCode) &&
+              !magpieSameSlotRetried.has(accountKey) &&
+              attempts < maxAttempts &&
+              Number.isFinite(failure?.retryAfterMs) &&
+              failure.retryAfterMs > 0 &&
+              failure.retryAfterMs <= SHORT_RATE_LIMIT_MAX_MS
+
+            if (canRetryMagpieOnSameSlot) {
+              magpieSameSlotRetried.add(accountKey)
+              try {
+                attemptsRepoRef?.complete?.(requestId, attempts, {
+                  upstreamStatus: attemptUpstreamStatus,
+                  errorScope: 'request',
+                  action: 'retry_same_magpie_slot',
+                  cooldownUntil: null,
+                  downstreamCommitted: false,
+                  terminalState: 'failed_retryable',
+                  usage: error?.usage || null,
+                  ttftMs: error?.timing?.ttftMs ?? null,
+                  latencyMs: attemptLatencyMs,
+                })
+              } catch {}
+              attemptRecords.push({
+                attempt_no: attempts,
+                account_id: id,
+                vm_id: vmId,
+                upstream_model: resolved.upstreamModel,
+                ...(attemptConversationId ? { conversation_id: attemptConversationId } : {}),
+                selection_reason: selectionReason,
+                upstream_status: attemptUpstreamStatus,
+                error_code: failureCode,
+                action: 'retry_same_magpie_slot',
+                latency_ms: attemptLatencyMs,
+              })
+              lastError = attachAttemptMeta(failure)
+              try {
+                await sleep(failure.retryAfterMs, undefined, { signal })
+              } catch (sleepErr) {
+                await releaseActiveLeaseNow({ outcome: 'aborted' })
+                throw attachAttemptMeta(sleepErr)
+              }
+              continue
+            }
 
             if (willMarkUnschedulable502) {
               slotPrefs.markUnschedulable(
@@ -1922,6 +2065,20 @@ export function createGeminiScheduler({
                   node_key: formatNodeKey('gemini_env', id),
                   schedulable: false,
                   unschedulable_reason: failureCode === 'gemini_proxy_error' ? 'proxy_502' : 'upstream_502',
+                },
+              ])
+              invalidateCatalogCache()
+            } else if (willParkMagpieConfigDrift) {
+              slotPrefs.markUnschedulable(id, 'magpie_config_invalid', failure?.message || 'Magpie slot config drift', {
+                upstream_status: attemptUpstreamStatus || 500,
+                error_code: 'magpie_slot_config_invalid',
+              })
+              poolScheduler?.unitCircuit?.reset?.(accountKey)
+              rt.enqueueTelemetry?.([
+                {
+                  node_key: formatNodeKey('gemini_env', id),
+                  schedulable: false,
+                  unschedulable_reason: 'magpie_config_invalid',
                 },
               ])
               invalidateCatalogCache()
@@ -2000,6 +2157,10 @@ export function createGeminiScheduler({
               continue
             }
 
+            if (isMagpieBackend && !willParkMagpieConfigDrift) {
+              coolMagpieLane(id, failureCode, attemptUpstreamStatus, failure?.retryAfterMs)
+            }
+
             if (!emittedOutput && failureCode === 'gemini_session_conflict') {
               clearConversationMemory(effectiveStickyKey)
               clearToolContinuation(continuationCallIds)
@@ -2043,14 +2204,13 @@ export function createGeminiScheduler({
             }
 
             const failureReport = buildGeminiFailureReport(failure, attemptUpstreamStatus)
-            if (!isMagpieBackend && failure?.contentRejected !== true && (FAILOVER_ERRORS.has(failureCode) || willMarkUnschedulable502)) {
+            if (failure?.contentRejected !== true && (FAILOVER_ERRORS.has(failureCode) || willMarkUnschedulable502)) {
               clearConversationMemory(effectiveStickyKey)
             }
             excludedNodeKeys.add(formatNodeKey('gemini_env', id))
 
             const willFailover =
               !emittedOutput &&
-              !isMagpieBackend &&
               failure?.contentRejected !== true &&
               FAILOVER_ERRORS.has(failureCode) &&
               (!isLocalBridgeDisconnect || localBridgeDisconnects < MAX_LOCAL_BRIDGE_DISCONNECT_ATTEMPTS) &&

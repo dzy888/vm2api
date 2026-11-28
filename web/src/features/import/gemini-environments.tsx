@@ -157,8 +157,6 @@ export type GeminiEnvironment = {
   auth_method: 'oauth' | 'api_key'
   inference_backend?: 'native' | 'agy-cli' | 'claude'
   magpie_model?: string | null
-  magpie_account?: string | null
-  magpie_key_id?: string | null
   oauth_imported?: boolean
   kernel_version: string | null
   max_concurrency?: number
@@ -200,7 +198,6 @@ export type GeminiEnvironment = {
   } | null
 }
 
-
 function GeminiKernelModeSelector({ mode }: { mode?: 'self' | 'official' }) {
   const qc = useQueryClient()
   const [busy, setBusy] = useState<'self' | 'official' | null>(null)
@@ -216,7 +213,7 @@ function GeminiKernelModeSelector({ mode }: { mode?: 'self' | 'official' }) {
       toast.success(
         next === 'self'
           ? `已切换为自研内核 ${result.version || ''}`
-          : `已切换为官方内核 ${result.version || ''}`,
+          : `已切换为官方内核 ${result.version || ''}`
       )
       await qc.invalidateQueries({ queryKey: QUERY_KEY })
     } catch (error) {
@@ -246,7 +243,9 @@ function GeminiKernelModeSelector({ mode }: { mode?: 'self' | 'official' }) {
       >
         {busy === 'self' ? '安装中…' : '自研内核'}
       </Button>
-      <span className='text-xs text-muted-foreground'>切换后请重启宿主槽位生效</span>
+      <span className='text-xs text-muted-foreground'>
+        切换后请重启宿主槽位生效
+      </span>
     </div>
   )
 }
@@ -562,8 +561,6 @@ function GeminiBasicPrefs({
     'native' | 'agy-cli' | 'claude'
   >(environment.inference_backend || 'native')
   const [magpieModel, setMagpieModel] = useState(environment.magpie_model || '')
-  const [magpieAccount, setMagpieAccount] = useState(environment.magpie_account || '')
-  const [magpieKeyId, setMagpieKeyId] = useState(environment.magpie_key_id || '')
 
   useEffect(() => {
     setName(environment.name || '')
@@ -584,8 +581,6 @@ function GeminiBasicPrefs({
     )
     setInferenceBackend(environment.inference_backend || 'native')
     setMagpieModel(environment.magpie_model || '')
-    setMagpieAccount(environment.magpie_account || '')
-    setMagpieKeyId(environment.magpie_key_id || '')
   }, [
     environment.id,
     environment.name,
@@ -594,8 +589,6 @@ function GeminiBasicPrefs({
     environment.schedule_level_mode,
     environment.inference_backend,
     environment.magpie_model,
-    environment.magpie_account,
-    environment.magpie_key_id,
   ])
 
   const save = useGeminiMutation({
@@ -607,16 +600,12 @@ function GeminiBasicPrefs({
       }
       if (inferenceBackend === 'native') {
         payload.magpie_model = null
-        payload.magpie_account = null
-        payload.magpie_key_id = null
       } else {
         const model = magpieModel.trim()
         if (!model.startsWith(`${inferenceBackend}/`) || model.length > 140) {
           throw new Error(`Magpie 模型需填写 ${inferenceBackend}/<model>`)
         }
         payload.magpie_model = model
-        payload.magpie_account = magpieAccount.trim() || null
-        payload.magpie_key_id = magpieKeyId.trim() || null
       }
       if (concurrency.trim() !== '') {
         const parsed = Number(concurrency.trim())
@@ -716,32 +705,8 @@ function GeminiBasicPrefs({
                 onChange={(event) => setMagpieModel(event.target.value)}
               />
             </div>
-            <div className='space-y-1.5'>
-              <Label htmlFor={`gemini-pref-magpie-account-${environment.id}`}>
-                Magpie 账号 Pin
-              </Label>
-              <Input
-                id={`gemini-pref-magpie-account-${environment.id}`}
-                value={magpieAccount}
-                placeholder='留空时由 Magpie 路由'
-                disabled={busy || save.isPending}
-                onChange={(event) => setMagpieAccount(event.target.value)}
-              />
-            </div>
-            <div className='space-y-1.5'>
-              <Label htmlFor={`gemini-pref-magpie-key-${environment.id}`}>
-                Magpie gateway key ID
-              </Label>
-              <Input
-                id={`gemini-pref-magpie-key-${environment.id}`}
-                value={magpieKeyId}
-                placeholder='留空使用默认 key'
-                disabled={busy || save.isPending}
-                onChange={(event) => setMagpieKeyId(event.target.value)}
-              />
-            </div>
             <p className='text-xs text-muted-foreground sm:col-span-2'>
-              vm2api 绑定代理不作用于 Magpie 路由；请在 Magpie provider 的 Proxy / Account Proxies 中配置出口。Pin 会固定 Magpie 上游账号并关闭该请求的账号故障转移。
+              账号、gateway key 和出口由内核槽位配置管理。
             </p>
           </>
         ) : null}

@@ -3795,7 +3795,7 @@ class MagpieTestChatRun:
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
 
-    def begin_sse(self):
+    def begin_sse(self, _extra_headers=None):
         return None
 
     def write_sse_chunk(self, chunk):
@@ -3829,6 +3829,8 @@ class MagpieTestChatRun:
         except Failure as error:
             result = {"state": "failed", "text": "", "error": {"code": error.code or "gemini_inference_failed"}}
         except (OSError, ValueError, native_module().NativeFailure):
+            result = {"state": "failed", "text": "", "error": {"code": "gemini_inference_failed"}}
+        except Exception:
             result = {"state": "failed", "text": "", "error": {"code": "gemini_inference_failed"}}
         with self._lock:
             self._result = result
@@ -6420,7 +6422,12 @@ class Host:
         return result
 
     def operation_account(
-        self, env, *, allow_concurrent_infer=False, allow_reauth_probe=False
+        self,
+        env,
+        *,
+        allow_concurrent_infer=False,
+        allow_reauth_probe=False,
+        require_authorized=True,
     ):
         self.ensure_payload(legacy_install=False)
         allowed_states = (
@@ -6428,7 +6435,7 @@ class Host:
             if allow_reauth_probe
             else ("authorized",)
         )
-        if env["auth_state"] not in allowed_states:
+        if require_authorized and env["auth_state"] not in allowed_states:
             code = (
                 "gemini_api_key_invalid"
                 if env.get("auth_method") == "api_key"
@@ -6452,6 +6459,10 @@ class Host:
         ):
             raise Failure(409, "gemini_operation_busy")
         uid = self.env_uid(env)
+        if not require_authorized:
+            # Magpie routes run through the Magpie account's own CLI login;
+            # an expired Google token on this environment must not block them.
+            return uid, None, None
         directory = self.directory / identifier
         if env.get("auth_method") == "api_key":
             key = json.loads(read_root_file(directory / "credential.json", 1024)).get(
@@ -6756,7 +6767,10 @@ class Host:
             or len(prompt.encode()) > 4096
         ):
             raise Failure(400)
-        uid, key, auth = self.operation_account(env, allow_concurrent_infer=True)
+        magpie_backend = body.get("magpie_backend")
+        uid, key, auth = self.operation_account(
+            env, allow_concurrent_infer=True, require_authorized=magpie_backend is None
+        )
         if model not in env.get("call_models", []):
             raise Failure(409, "gemini_model_unavailable")
         identifier = env["id"]
@@ -8830,11 +8844,6 @@ class Host:
         if not isinstance(identifier, str) or identifier not in self.environments:
             raise Failure(404)
         env = self.environments[identifier]
-        if body.get("proxy_id") != env["proxy_id"]:
-            raise Failure(409)
-        proxy_url = body.get("proxy_url")
-        proxy_config(proxy_url)
-        verify_proxy_sha256(body, proxy_url)
         model = body.get("model")
         request_id = body.get("request_id")
         infer_body = body.get("body")
@@ -8854,6 +8863,15 @@ class Host:
                 or not self.magpie_kernel_token_file
             ):
                 raise Failure(503, "magpie_kernel_unavailable")
+            proxy_url = ""
+            egress_options = None
+        else:
+            if body.get("proxy_id") != env["proxy_id"]:
+                raise Failure(409)
+            proxy_url = body.get("proxy_url")
+            proxy_config(proxy_url)
+            verify_proxy_sha256(body, proxy_url)
+            egress_options = normalize_egress_options(body.get("egress_options"))
         if (
             not isinstance(model, str)
             or not MODEL.fullmatch(model)
@@ -8877,7 +8895,9 @@ class Host:
         finally:
             os.close(descriptor)
 
-        uid, key, auth = self.operation_account(env, allow_concurrent_infer=True)
+        uid, key, auth = self.operation_account(
+            env, allow_concurrent_infer=True, require_authorized=magpie_backend is None
+        )
         if request_id in self.active_infers.get(identifier, {}):
             raise Failure(409, "gemini_operation_busy")
         if model not in env.get("call_models", []):
@@ -8921,7 +8941,7 @@ class Host:
             "key": key,
             "auth": auth,
             "proxy_url": proxy_url,
-            "egress_options": normalize_egress_options(body.get("egress_options")),
+            "egress_options": egress_options,
             "model": model,
             "request_id": request_id,
             "infer_body": infer_body,
@@ -9069,12 +9089,94 @@ class Host:
                     upstream_reason=upstream_reason,
                     content_rejected=content_rejected,
                 )
-            handler.begin_sse()
+            forwarded_headers = {}
+            for source, target in (
+                ("Retry-After", "Retry-After"),
+                ("X-Magpie-Provider", "X-Magpie-Provider"),
+                ("X-Magpie-Model", "X-Magpie-Model"),
+            ):
+                value = response.getheader(source)
+                if value and "\r" not in value and "\n" not in value:
+                    forwarded_headers[target] = value[:256]
+            handler.begin_sse(forwarded_headers)
+            pending = bytearray()
+            total = 0
+            saw_finish = False
+            stream_error = None
+
+            def inspect_frame(frame):
+                nonlocal saw_finish, stream_error
+                event = None
+                data = []
+                for line in frame.replace(b"\r\n", b"\n").split(b"\n"):
+                    if line.startswith(b"event:"):
+                        event = line[6:].strip()
+                    elif line.startswith(b"data:"):
+                        data.append(line[5:].lstrip())
+                if not data:
+                    return
+                raw = b"\n".join(data)
+                if raw == b"[DONE]":
+                    saw_finish = True
+                    return
+                try:
+                    payload = json.loads(raw)
+                except (ValueError, RecursionError):
+                    stream_error = ("gemini_inference_invalid_output", "Magpie returned malformed SSE JSON")
+                    return
+                if event == b"error" or (
+                    isinstance(payload, dict) and isinstance(payload.get("error"), dict)
+                ):
+                    err = payload.get("error") if isinstance(payload, dict) else {}
+                    code = err.get("code") if isinstance(err, dict) else None
+                    message = err.get("message") if isinstance(err, dict) else None
+                    if not isinstance(code, str) or not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", code):
+                        code = "gemini_inference_failed"
+                    stream_error = (code, message if isinstance(message, str) else "Magpie stream returned an error")
+                    return
+                if not isinstance(payload, dict):
+                    return
+                response_obj = payload.get("response") if isinstance(payload.get("response"), dict) else payload
+                candidates = response_obj.get("candidates")
+                if isinstance(candidates, list):
+                    saw_finish = saw_finish or any(
+                        isinstance(candidate, dict)
+                        and isinstance(candidate.get("finishReason"), str)
+                        and candidate.get("finishReason") not in ("", "FINISH_REASON_UNSPECIFIED")
+                        for candidate in candidates
+                    )
+
             while True:
                 chunk = response.read1(65536)
                 if not chunk:
                     break
+                total += len(chunk)
+                if total > native_mod.MAX_SSE:
+                    raise Failure(502, "gemini_inference_output_limit")
+                pending.extend(chunk)
+                while True:
+                    lf = pending.find(b"\n\n")
+                    crlf = pending.find(b"\r\n\r\n")
+                    if crlf >= 0 and (lf < 0 or crlf < lf):
+                        boundary, width = crlf, 4
+                    elif lf >= 0:
+                        boundary, width = lf, 2
+                    else:
+                        if len(pending) > native_mod.MAX_FRAME:
+                            raise Failure(502, "gemini_inference_output_limit")
+                        break
+                    inspect_frame(bytes(pending[: boundary + width]))
+                    del pending[: boundary + width]
                 handler.write_sse_chunk(chunk)
+            if pending:
+                inspect_frame(bytes(pending))
+            if stream_error is not None:
+                return "failed", stream_error[0]
+            if not saw_finish:
+                handler.write_sse_chunk(
+                    b"event: error\ndata: {\"status\":502,\"error\":{\"code\":\"gemini_inference_invalid_output\",\"message\":\"Magpie stream ended before finishReason\"}}\n\n"
+                )
+                return "failed", "gemini_inference_invalid_output"
             return "completed", None
         finally:
             connection.close()
@@ -9550,7 +9652,7 @@ class ControlHandler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError, TimeoutError):
             return
 
-    def begin_sse(self):
+    def begin_sse(self, extra_headers=None):
         if self._headers_sent:
             return
         self._headers_sent = True
@@ -9558,6 +9660,16 @@ class ControlHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self.send_header("Cache-Control", "no-store")
         self.send_header("Connection", "close")
+        if isinstance(extra_headers, dict):
+            for name, value in extra_headers.items():
+                if (
+                    isinstance(name, str)
+                    and re.fullmatch(r"[A-Za-z0-9-]{1,64}", name)
+                    and isinstance(value, str)
+                    and "\r" not in value
+                    and "\n" not in value
+                ):
+                    self.send_header(name, value[:256])
         self.end_headers()
 
     def write_sse_chunk(self, chunk):

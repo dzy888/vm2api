@@ -1,0 +1,134 @@
+groups:
+  - name: vm2api-magpie-slots
+    rules:
+      - alert: MagpieSlotUnavailable
+        expr: magpie_kernel_slot_up == 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: Magpie slot {{ $labels.slot }} is unavailable
+          description: The adapter has failed its cached upstream health check for this slot.
+
+      - alert: MagpieAllSlotsDown
+        expr: (count(magpie_kernel_slot_up) > 0) and (count(magpie_kernel_slot_up == 1) == 0)
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: Every Magpie slot is unavailable
+          description: No configured slot answered its health probe; the whole Magpie route is down, not one isolation domain.
+
+      - alert: MagpieSlotEgressCheckFailed
+        expr: magpie_kernel_slot_egress_check == 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: Magpie slot {{ $labels.slot }} egress check failed
+          description: The slot proxy could not reach the configured HTTPS IP echo service during adapter startup.
+
+      - alert: MagpieSlotIsolationNotVerified
+        expr: magpie_kernel_slot_isolation_ok == 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: Magpie slot {{ $labels.slot }} failed its account isolation check
+          description: The provider serves not exactly the pinned account, or the provider proxy differs from the slot proxy. Complete isolation is broken.
+
+      - alert: MagpieSlotIsolationAccountMismatch
+        expr: |
+          (sum by (slot) (increase(magpie_kernel_slot_isolation_mismatch_total[5m])) > 0)
+          and on (slot) (magpie_kernel_slot_isolation_ok == 0)
+        labels:
+          severity: critical
+        annotations:
+          summary: Magpie slot {{ $labels.slot }} has an account or gateway-key scope mismatch
+          description: The management API answered but the configured account or key Accounts allowlist did not match.
+
+      - alert: MagpieSlotIsolationCheckUnavailable
+        expr: |
+          (sum by (slot) (increase(magpie_kernel_slot_isolation_unavailable_total[5m])) > 0)
+          and on (slot) (magpie_kernel_slot_isolation_ok == 0)
+        labels:
+          severity: warning
+        annotations:
+          summary: Magpie slot {{ $labels.slot }} isolation check was unavailable
+          description: The management API timed out or rejected its verification credential.
+
+      - alert: MagpieSlotStrictIsolationRejected
+        expr: sum by (slot) (increase(magpie_kernel_slot_isolation_rejected_total[5m])) > 0
+        labels:
+          severity: critical
+        annotations:
+          summary: Magpie slot {{ $labels.slot }} is refusing requests after isolation failures
+          description: Strict isolation disabled new turns after consecutive failed account or key-scope verification.
+
+      - alert: MagpieSlotConfigDrift
+        expr: sum by (slot) (increase(magpie_kernel_slot_config_invalid_total[5m])) > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: Magpie slot {{ $labels.slot }} rejected requests for config drift
+          description: The vm2api slot preference no longer matches the kernel's slot config (backend, model or account).
+
+      - alert: MagpieSlotRestRejected
+        expr: sum by (slot) (increase(magpie_kernel_slot_rest_rejections_total[5m])) > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: Magpie slot {{ $labels.slot }} rejected requests during account rest
+          description: The pinned account is resting and the slot's queue budget is exhausted.
+
+      - alert: MagpieSlotsShareEgressIP
+        expr: count by (ip) (magpie_kernel_slot_egress_ip_info) > 1
+        labels:
+          severity: critical
+        annotations:
+          summary: Multiple Magpie slots share egress IP {{ $labels.ip }}
+          description: Slot isolation expects each configured slot to have a distinct public exit address.
+
+      - alert: MagpieSlotHighFailureRate
+        expr: |
+          (
+            sum by (slot) (increase(magpie_kernel_slot_turns_total{result="failed"}[5m]))
+            /
+            clamp_min(sum by (slot) (increase(magpie_kernel_slot_turns_total[5m])), 1)
+          ) > 0.2
+          and on (slot) sum by (slot) (increase(magpie_kernel_slot_requests_total[5m])) >= 10
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: Magpie slot {{ $labels.slot }} has a high failure rate
+          description: More than 20 percent of recent turns failed across at least 10 requests.
+
+      - alert: MagpieSlotRateLimited
+        expr: sum by (slot) (increase(magpie_kernel_slot_upstream_responses_total{status="429"}[5m])) > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: Magpie slot {{ $labels.slot }} received upstream 429 responses
+          description: Check the pinned account's quota, provider state and configured RPM limits.
+
+      - alert: MagpieSlotQueueRejected
+        expr: sum by (slot) (increase(magpie_kernel_slot_queue_full_total[5m])) > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: Magpie slot {{ $labels.slot }} rejected queued requests
+          description: The slot's concurrency or RPM limits are saturated.
+
+      - alert: MagpieSlotQueueTimedOut
+        expr: sum by (slot) (increase(magpie_kernel_slot_queue_timeouts_total[5m])) > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: Magpie slot {{ $labels.slot }} queue wait timed out
+          description: Requests are waiting longer than the slot's configured queue budget.

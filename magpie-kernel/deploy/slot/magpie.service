@@ -1,0 +1,35 @@
+[Unit]
+Description=Isolated Magpie gateway and web UI for one vm2api slot
+Wants=network-online.target
+After=network-online.target wg-quick@wg0.service
+Requires=wg-quick@wg0.service
+
+[Service]
+Type=simple
+User=magpie
+Group=magpie
+StateDirectory=magpie
+WorkingDirectory=/var/lib/magpie
+EnvironmentFile=/etc/vm2api-magpie/slot.env
+Environment=HOME=/var/lib/magpie
+Environment=XDG_CONFIG_HOME=/var/lib/magpie/.config
+Environment=XDG_CACHE_HOME=/var/lib/magpie/.cache
+Environment=XDG_DATA_HOME=/var/lib/magpie/.local/share
+Environment=XDG_STATE_HOME=/var/lib/magpie/.local/state
+ExecStartPre=-/usr/local/libexec/vm2api-magpie-egress-report
+ExecStart=/usr/local/bin/magpie serve --web=${MAGPIE_WEB_ADDR}
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=30s
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/magpie
+RestrictSUIDSGID=true
+LockPersonality=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_NETLINK
+
+[Install]
+WantedBy=multi-user.target

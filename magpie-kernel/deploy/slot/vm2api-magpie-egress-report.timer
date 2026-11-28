@@ -1,0 +1,11 @@
+[Unit]
+Description=Refresh this isolated Magpie slot's egress report periodically
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=2min
+AccuracySec=15s
+Unit=vm2api-magpie-egress-report.service
+
+[Install]
+WantedBy=timers.target

@@ -136,12 +136,19 @@ const RUN_ERRORS = {
   ],
   magpie_kernel_unavailable: [503, 'Magpie 内核 socket 或内部令牌不可用，请检查宿主服务配置'],
   magpie_unavailable: [503, 'Magpie 网关不可用，请检查 Magpie 服务状态'],
+  magpie_slot_unavailable: [503, '该隔离 Magpie 槽位不可用，正在尝试其它槽位'],
   magpie_slot_not_configured: [503, '该 Gemini 环境尚未配置 Magpie 后端路由'],
+  magpie_slot_config_invalid: [500, '隔离 Magpie 槽位配置无效'],
+  magpie_slot_key_unavailable: [503, '隔离 Magpie 槽位 gateway key 不可用'],
+  magpie_slot_isolation_failed: [503, '该 Magpie 槽位连续隔离校验失败，已暂停使用'],
+  magpie_kernel_config_managed: [400, 'Magpie 账号和 gateway key ID 由内核槽位配置管理'],
   magpie_backend_not_allowed: [403, '该 Gemini 环境未启用所选 Magpie 后端'],
   magpie_model_invalid: [400, 'Magpie 模型与所选后端不匹配'],
   magpie_key_not_allowed: [403, '该 Magpie gateway key ID 未在内核配置中启用'],
   magpie_key_unavailable: [503, '所选 Magpie gateway key 暂不可用'],
+  magpie_account_invalid: [400, 'Magpie 账号 pin 格式无效'],
   magpie_queue_full: [429, 'Magpie 等待队列已满，请稍后重试'],
+  magpie_account_resting: [429, 'Magpie 上游账号刚限流，正在冷却，请稍后重试'],
   magpie_queue_timeout: [504, '等待 Magpie 账号并发或 RPM 配额超时'],
   gemini_native_tty_unavailable: [503, '宿主机没有可用的虚拟终端资源，请检查宿主机状态并重启 vm2api-gemini 服务'],
   gemini_native_worker_unavailable: [
@@ -792,8 +799,6 @@ function environmentView(
     schedule_level_mode: slotPref?.schedule_level_mode === 'manual' ? 'manual' : 'auto',
     inference_backend: slotPref?.inference_backend || 'native',
     magpie_model: slotPref?.magpie_model || null,
-    magpie_account: slotPref?.magpie_account || null,
-    magpie_key_id: slotPref?.magpie_key_id || null,
     ...(slotPref?.unschedulable
       ? {
           unschedulable: slotPref.unschedulable,
@@ -985,6 +990,18 @@ function boundProxy(proxyPool, environment, options) {
     proxy_id: environment.proxy_id,
     proxy_url: proxyFor(pool, environment.proxy_id, options),
     ...(egressOptions ? { egress_options: egressOptions } : {}),
+  }
+}
+
+/**
+ * A Magpie route does not need the environment's Google proxy; a dead or
+ * removed proxy binding must not block the panel test turn.
+ */
+function optionalBoundProxy(proxyPool, environment, options) {
+  try {
+    return boundProxy(proxyPool, environment, options)
+  } catch {
+    return { proxy_id: environment.proxy_id, proxy_url: '' }
   }
 }
 
@@ -1682,6 +1699,9 @@ export function createGeminiPanelHandler({
         if (!body || typeof body !== 'object' || Array.isArray(body)) {
           return fail(400, 'invalid_request', '无效的配置请求')
         }
+        if (Object.hasOwn(body, 'magpie_account') || Object.hasOwn(body, 'magpie_key_id')) {
+          return fail(400, 'magpie_kernel_config_managed', 'Magpie 账号和 gateway key 由内核槽位配置管理')
+        }
         const prefPatch = {}
         if (Object.hasOwn(body, 'name')) {
           const parsedName = parseGeminiDisplayName(body.name)
@@ -1697,8 +1717,6 @@ export function createGeminiPanelHandler({
         }
         if (Object.hasOwn(body, 'inference_backend')) prefPatch.inference_backend = body.inference_backend
         if (Object.hasOwn(body, 'magpie_model')) prefPatch.magpie_model = body.magpie_model
-        if (Object.hasOwn(body, 'magpie_account')) prefPatch.magpie_account = body.magpie_account
-        if (Object.hasOwn(body, 'magpie_key_id')) prefPatch.magpie_key_id = body.magpie_key_id
         if (Object.hasOwn(body, 'schedulable')) {
           if (typeof body.schedulable !== 'boolean') {
             return fail(400, 'invalid_request', 'schedulable 必须为布尔值')
@@ -1885,12 +1903,15 @@ export function createGeminiPanelHandler({
         if (!validPrompt(prompt)) return fail(400, 'gemini_invalid_prompt')
         const environment = await readEnvironment(callHost, id)
         const slotPref = slotPrefs.resolved(id)
+        const magpie = slotPref.inference_backend !== 'native'
         const result = await callHost('test-chat', {
           id,
-          ...boundProxy(proxyPool, environment, { ownerUserId: envOwnerOf(id) }),
+          ...(magpie
+            ? optionalBoundProxy(proxyPool, environment, { ownerUserId: envOwnerOf(id) })
+            : boundProxy(proxyPool, environment, { ownerUserId: envOwnerOf(id) })),
           model,
           prompt,
-          ...(slotPref.inference_backend !== 'native'
+          ...(magpie
             ? {
                 magpie_backend: slotPref.inference_backend,
                 magpie_model: slotPref.magpie_model,

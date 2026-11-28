@@ -10,14 +10,19 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -25,33 +30,51 @@ const maxRequestBytes = 32 << 20
 
 var slotIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`)
 var modelSegmentPattern = regexp.MustCompile(`^[A-Za-z0-9._~+@-]{1,128}$`)
+var accountPinPattern = regexp.MustCompile(`^[!-~]{1,256}$`)
 
 type Config struct {
-	Socket                  string            `json:"socket"`
-	InternalTokenFile       string            `json:"internal_token_file"`
-	MagpieBaseURL           string            `json:"magpie_base_url"`
-	MagpieAPIKeyFile        string            `json:"magpie_api_key_file"`
-	MagpieAPIKeyFiles       map[string]string `json:"magpie_api_key_files,omitempty"`
-	FirstByteTimeoutSecond  int               `json:"first_byte_timeout_seconds"`
-	StreamIdleTimeoutSecond int               `json:"stream_idle_timeout_seconds"`
-	QueueWaitSecond         int               `json:"queue_wait_seconds"`
-	DefaultMaxConcurrency   int               `json:"default_max_concurrency"`
-	DefaultMaxRPM           int               `json:"default_max_rpm"`
-	DefaultQueueLimit       int               `json:"default_queue_limit"`
-	AllowDynamicSlots       bool              `json:"allow_dynamic_slots"`
-	DefaultAllowedBackends  []string          `json:"default_allowed_backends,omitempty"`
-	Slots                   map[string]Slot   `json:"slots"`
+	Socket                           string          `json:"socket"`
+	InternalTokenFile                string          `json:"internal_token_file"`
+	MetricsAddr                      string          `json:"metrics_addr,omitempty"`
+	MetricsTokenFile                 string          `json:"metrics_token_file,omitempty"`
+	VerifyEgress                     bool            `json:"verify_egress,omitempty"`
+	EgressCheckURL                   string          `json:"egress_check_url,omitempty"`
+	VerifyIsolatedSlots              bool            `json:"verify_isolated_slots,omitempty"`
+	StrictIsolation                  bool            `json:"strict_isolation,omitempty"`
+	StrictIsolationFailOnUnavailable bool            `json:"strict_isolation_fail_on_unavailable,omitempty"`
+	IsolationStartupGraceSeconds     int             `json:"isolation_startup_grace_seconds,omitempty"`
+	IsolationRetryInitialSeconds     int             `json:"isolation_retry_initial_seconds,omitempty"`
+	IsolationRetryMaxSeconds         int             `json:"isolation_retry_max_seconds,omitempty"`
+	RequestTimeoutSecond             int             `json:"request_timeout_seconds,omitempty"` // legacy total timeout
+	FirstByteTimeoutSecond           int             `json:"first_byte_timeout_seconds"`
+	StreamIdleTimeoutSecond          int             `json:"stream_idle_timeout_seconds"`
+	QueueWaitSecond                  int             `json:"queue_wait_seconds"`
+	DefaultMaxConcurrency            int             `json:"default_max_concurrency"`
+	DefaultMaxRPM                    int             `json:"default_max_rpm"`
+	DefaultQueueLimit                int             `json:"default_queue_limit"`
+	DefaultMinIntervalMS             int             `json:"default_min_interval_ms"`
+	Slots                            map[string]Slot `json:"slots"`
 }
 
 type Slot struct {
-	Backend         string   `json:"backend"`
-	Model           string   `json:"model"`
-	AllowedBackends []string `json:"allowed_backends,omitempty"`
-	MagpieAccount   string   `json:"magpie_account,omitempty"`
-	MagpieKeyID     string   `json:"magpie_key_id,omitempty"`
-	MaxConcurrency  int      `json:"max_concurrency,omitempty"`
-	MaxRPM          int      `json:"max_rpm,omitempty"`
-	QueueLimit      int      `json:"queue_limit,omitempty"`
+	BaseURL                 string `json:"base_url"`
+	APIKeyFile              string `json:"api_key_file"`
+	Backend                 string `json:"backend"`
+	Model                   string `json:"model"`
+	Account                 string `json:"account"`
+	Proxy                   string `json:"proxy,omitempty"`
+	AdminKeyFile            string `json:"admin_key_file,omitempty"`
+	GatewayKeyID            string `json:"gateway_key_id,omitempty"`
+	EgressReporterTokenFile string `json:"egress_report_token_file,omitempty"`
+	// Per-slot risk-control overrides. Nil follows the adapter defaults.
+	MaxConcurrency      *int `json:"max_concurrency,omitempty"`
+	MaxRPM              *int `json:"max_rpm,omitempty"`
+	QueueWaitSecond     *int `json:"queue_wait_seconds,omitempty"`
+	MinIntervalMS       *int `json:"min_interval_ms,omitempty"`
+	baseURL             *url.URL
+	apiKey              []byte
+	adminKey            []byte
+	egressReporterToken []byte
 }
 
 type Envelope struct {
@@ -61,59 +84,264 @@ type Envelope struct {
 }
 
 type Kernel struct {
-	config    Config
-	token     []byte
-	apiKey    []byte
-	client    *http.Client
-	transport *http.Transport
-	baseURL   *url.URL
-	limiterMu sync.Mutex
-	limiters  map[string]*upstreamLimiter
+	config        Config
+	startedAt     time.Time
+	token         []byte
+	client        *http.Client
+	transport     *http.Transport
+	limiterMu     sync.Mutex
+	limiters      map[string]*upstreamLimiter
+	metrics       kernelMetrics
+	healthMu      sync.Mutex
+	healthCache   map[string]slotHealth
+	slotMetricsMu sync.Mutex
+	slotMetrics   map[string]*slotMetrics
+	egressMu      sync.Mutex
+	egressChecks  map[string]egressCheck
+	isolationMu   sync.Mutex
+	isolation     map[string]slotIsolation
+}
+
+type slotIsolation struct {
+	checked             time.Time
+	ok                  bool
+	detail              string
+	failureKind         string
+	mismatchFailures    uint32
+	unavailableFailures uint32
+	retrySeconds        int
+	nextCheck           time.Time
+	graceUntil          time.Time
+}
+
+type slotMetrics struct {
+	requests             atomic.Uint64
+	ok                   atomic.Uint64
+	failed               atomic.Uint64
+	inflight             atomic.Int64
+	queueFull            atomic.Uint64
+	queueTimeout         atomic.Uint64
+	restRejected         atomic.Uint64
+	configInvalid        atomic.Uint64
+	isolationRejected    atomic.Uint64
+	isolationMismatches  atomic.Uint64
+	isolationUnavailable atomic.Uint64
+	statusMu             sync.Mutex
+	upstreamCodes        map[int]uint64
+}
+
+type egressCheck struct {
+	ip      string
+	ok      bool
+	checked time.Time
+}
+
+type slotHealth struct {
+	checked time.Time
+	err     string
 }
 
 type upstreamLimiter struct {
-	sem      chan struct{}
-	mu       sync.Mutex
-	requests []time.Time
-	waiters  int
+	sem       chan struct{}
+	mu        sync.Mutex
+	requests  []time.Time
+	waiters   int
+	next      time.Time
+	restUntil time.Time
 }
 
 type limiterSettings struct {
 	maxConcurrency int
 	maxRPM         int
 	queueLimit     int
+	queueWait      time.Duration
+	minInterval    time.Duration
 }
 
-func loadConfig(path string) (Config, []byte, []byte, error) {
+type limiterRejection struct {
+	retryAfter time.Duration
+}
+
+func (e *limiterRejection) Error() string { return "Magpie upstream account is resting" }
+
+type kernelMetrics struct {
+	requests       atomic.Uint64
+	queueWaits     atomic.Uint64
+	queueFull      atomic.Uint64
+	restRejections atomic.Uint64
+	rests          atomic.Uint64
+	streamTimeouts atomic.Uint64
+	readErrors     atomic.Uint64
+	turnsOK        atomic.Uint64
+	turnsFailed    atomic.Uint64
+	inflight       atomic.Int64
+	statusMu       sync.Mutex
+	statuses       map[int]uint64
+}
+
+func (m *kernelMetrics) status(code int) {
+	m.statusMu.Lock()
+	if m.statuses == nil {
+		m.statuses = map[int]uint64{}
+	}
+	m.statuses[code]++
+	m.statusMu.Unlock()
+}
+
+func (k *Kernel) metricsForSlot(slot string) *slotMetrics {
+	k.slotMetricsMu.Lock()
+	defer k.slotMetricsMu.Unlock()
+	if k.slotMetrics == nil {
+		k.slotMetrics = make(map[string]*slotMetrics)
+	}
+	if k.slotMetrics[slot] == nil {
+		k.slotMetrics[slot] = &slotMetrics{}
+	}
+	return k.slotMetrics[slot]
+}
+
+func (m *slotMetrics) status(code int) {
+	m.statusMu.Lock()
+	if m.upstreamCodes == nil {
+		m.upstreamCodes = make(map[int]uint64)
+	}
+	m.upstreamCodes[code]++
+	m.statusMu.Unlock()
+}
+
+func (k *Kernel) setEgressCheck(slotID, ip string, ok bool) {
+	k.egressMu.Lock()
+	if k.egressChecks == nil {
+		k.egressChecks = make(map[string]egressCheck, len(k.config.Slots))
+	}
+	k.egressChecks[slotID] = egressCheck{ip: ip, ok: ok, checked: time.Now()}
+	k.egressMu.Unlock()
+}
+
+func (k *Kernel) egressMonitoringEnabled() bool {
+	if k.config.VerifyEgress {
+		return true
+	}
+	for _, slot := range k.config.Slots {
+		if slot.EgressReporterTokenFile != "" {
+			return true
+		}
+	}
+	return false
+}
+
+const (
+	defaultFirstByteSecond = 90
+	defaultIdleSecond      = 120
+	defaultQueueWaitSecond = 30
+	defaultMaxConcurrency  = 2
+	defaultMaxRPM          = 30
+	defaultQueueLimit      = 16
+	defaultMinIntervalMS   = 250
+	maxRestSecond          = 3600
+	// probeFresh is how long a health, isolation or egress reading stays
+	// trusted. It must outlive the three-minute deep-probe cadence and the
+	// VM reporter's refresh, so a healthy slot does not flap between probes.
+	probeFresh = 10 * time.Minute
+)
+
+func applyDefaults(config Config) Config {
+	if config.IsolationStartupGraceSeconds == 0 {
+		config.IsolationStartupGraceSeconds = 600
+	}
+	if config.IsolationRetryInitialSeconds == 0 {
+		config.IsolationRetryInitialSeconds = 30
+	}
+	if config.IsolationRetryMaxSeconds == 0 {
+		config.IsolationRetryMaxSeconds = 300
+	}
+	if config.VerifyEgress && config.EgressCheckURL == "" {
+		config.EgressCheckURL = "https://api.ipify.org"
+	}
+	if config.FirstByteTimeoutSecond == 0 {
+		if config.RequestTimeoutSecond > 0 {
+			config.FirstByteTimeoutSecond = min(config.RequestTimeoutSecond, 600)
+		} else {
+			config.FirstByteTimeoutSecond = defaultFirstByteSecond
+		}
+	}
+	if config.StreamIdleTimeoutSecond == 0 {
+		if config.RequestTimeoutSecond > 0 {
+			config.StreamIdleTimeoutSecond = config.RequestTimeoutSecond
+		} else {
+			config.StreamIdleTimeoutSecond = defaultIdleSecond
+		}
+	}
+	if config.QueueWaitSecond == 0 {
+		config.QueueWaitSecond = defaultQueueWaitSecond
+	}
+	if config.DefaultMaxConcurrency == 0 {
+		config.DefaultMaxConcurrency = defaultMaxConcurrency
+	}
+	if config.DefaultMaxRPM == 0 {
+		config.DefaultMaxRPM = defaultMaxRPM
+	}
+	if config.DefaultQueueLimit == 0 {
+		config.DefaultQueueLimit = defaultQueueLimit
+	}
+	if config.DefaultMinIntervalMS == 0 {
+		config.DefaultMinIntervalMS = defaultMinIntervalMS
+	}
+	return config
+}
+
+func loadConfig(path string) (Config, []byte, error) {
 	var config Config
 	raw, err := os.ReadFile(path)
 	if err != nil {
-		return config, nil, nil, err
+		return config, nil, err
 	}
-	if err := json.Unmarshal(raw, &config); err != nil {
-		return config, nil, nil, fmt.Errorf("decode config: %w", err)
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&config); err != nil {
+		return config, nil, fmt.Errorf("decode config: %w", err)
 	}
+	config = applyDefaults(config)
 	token, err := readSecret(config.InternalTokenFile)
 	if err != nil {
-		return config, nil, nil, fmt.Errorf("read internal token: %w", err)
+		return config, nil, fmt.Errorf("read internal token: %w", err)
 	}
-	apiKey, err := readSecret(config.MagpieAPIKeyFile)
-	if err != nil {
-		return config, nil, nil, fmt.Errorf("read Magpie key: %w", err)
+	if config.MetricsAddr != "" {
+		metricsToken, tokenErr := readSecret(config.MetricsTokenFile)
+		if tokenErr != nil || len(metricsToken) < 24 {
+			return config, nil, errors.New("metrics_token_file is unavailable or shorter than 24 characters")
+		}
 	}
-	if err := validateConfig(config, token, apiKey); err != nil {
-		return config, nil, nil, err
+	for id, slot := range config.Slots {
+		baseURL, parseErr := url.Parse(slot.BaseURL)
+		if parseErr != nil {
+			return config, nil, fmt.Errorf("slot %s base_url: %w", id, parseErr)
+		}
+		key, keyErr := readSecret(slot.APIKeyFile)
+		if keyErr != nil || len(key) == 0 {
+			return config, nil, fmt.Errorf("slot %s api_key_file is unavailable", id)
+		}
+		var adminKey []byte
+		if slot.AdminKeyFile != "" {
+			adminKey, err = readSecret(slot.AdminKeyFile)
+			if err != nil {
+				return config, nil, fmt.Errorf("slot %s admin_key_file is unavailable", id)
+			}
+		}
+		var reporterToken []byte
+		if slot.EgressReporterTokenFile != "" {
+			reporterToken, err = readSecret(slot.EgressReporterTokenFile)
+			if err != nil {
+				return config, nil, fmt.Errorf("slot %s egress_report_token_file is unavailable", id)
+			}
+		}
+		slot.baseURL, slot.apiKey, slot.adminKey, slot.egressReporterToken = baseURL, key, adminKey, reporterToken
+		config.Slots[id] = slot
 	}
-	if config.DefaultMaxConcurrency == 0 {
-		config.DefaultMaxConcurrency = 2
+	if err := validateConfig(config, token); err != nil {
+		return config, nil, err
 	}
-	if config.DefaultMaxRPM == 0 {
-		config.DefaultMaxRPM = 30
-	}
-	if config.DefaultQueueLimit == 0 {
-		config.DefaultQueueLimit = 16
-	}
-	return config, token, apiKey, nil
+	return config, token, nil
 }
 
 func readSecret(path string) ([]byte, error) {
@@ -127,63 +355,185 @@ func readSecret(path string) ([]byte, error) {
 	return []byte(strings.TrimSpace(string(value))), nil
 }
 
-func validateConfig(config Config, token, apiKey []byte) error {
+func validateConfig(config Config, token []byte) error {
 	if config.Socket == "" || !filepath.IsAbs(config.Socket) {
 		return errors.New("socket must be an absolute path")
 	}
 	if len(token) < 24 {
 		return errors.New("internal token must contain at least 24 characters")
 	}
-	if len(apiKey) == 0 {
-		return errors.New("Magpie API key is empty")
-	}
-	base, err := url.Parse(config.MagpieBaseURL)
-	if err != nil || base.Host == "" || (base.Scheme != "http" && base.Scheme != "https") || base.User != nil {
-		return errors.New("magpie_base_url must be an http(s) URL without credentials")
-	}
-	if config.FirstByteTimeoutSecond < 1 || config.FirstByteTimeoutSecond > 600 || config.StreamIdleTimeoutSecond < 1 || config.StreamIdleTimeoutSecond > 3600 || config.QueueWaitSecond < 1 || config.QueueWaitSecond > 3600 {
+
+	if !inRange(config.FirstByteTimeoutSecond, 1, 600) || !inRange(config.StreamIdleTimeoutSecond, 1, 3600) || !inRange(config.QueueWaitSecond, 1, 3600) {
 		return errors.New("first-byte, stream-idle and queue-wait timeouts must be configured within supported bounds")
 	}
-	if config.DefaultMaxConcurrency < 1 || config.DefaultMaxConcurrency > 1000 || config.DefaultMaxRPM < 1 || config.DefaultMaxRPM > 10000 || config.DefaultQueueLimit < 1 || config.DefaultQueueLimit > 10000 {
-		return errors.New("default concurrency, RPM and queue limits must be positive and bounded")
+	if !inRange(config.DefaultMaxConcurrency, 1, 1000) || !inRange(config.DefaultMaxRPM, 1, 10000) || !inRange(config.DefaultQueueLimit, 1, 10000) || !inRange(config.DefaultMinIntervalMS, 0, 600000) {
+		return errors.New("default concurrency, RPM, queue and pacing limits must be within supported bounds")
 	}
-	if len(config.Slots) == 0 && !config.AllowDynamicSlots {
-		return errors.New("at least one slot backend must be configured")
+	if config.RequestTimeoutSecond != 0 && !inRange(config.RequestTimeoutSecond, 1, 3600) {
+		return errors.New("request_timeout_seconds must be between 1 and 3600")
 	}
-	for _, backend := range config.DefaultAllowedBackends {
-		if backend != "agy-cli" && backend != "claude" {
-			return fmt.Errorf("unsupported default allowed backend %q", backend)
+	if config.MetricsAddr != "" {
+		if !filepath.IsAbs(config.MetricsTokenFile) {
+			return errors.New("metrics_token_file must be an absolute path when metrics_addr is enabled")
+		}
+		host, port, err := net.SplitHostPort(config.MetricsAddr)
+		if err != nil || port == "" {
+			return errors.New("metrics_addr must be host:port")
+		}
+		number, err := strconv.Atoi(port)
+		if err != nil || !inRange(number, 1, 65535) {
+			return errors.New("metrics_addr port must be between 1 and 65535")
+		}
+		if host != "" && host != "0.0.0.0" && host != "::" && net.ParseIP(host) == nil {
+			return errors.New("metrics_addr host must be empty, an IP or 0.0.0.0")
 		}
 	}
-	for keyID, secretPath := range config.MagpieAPIKeyFiles {
-		if !slotIDPattern.MatchString(keyID) || !filepath.IsAbs(secretPath) {
-			return fmt.Errorf("invalid Magpie key mapping %q", keyID)
+	if len(config.Slots) == 0 {
+		return errors.New("slots must contain at least one isolated Magpie slot")
+	}
+	if config.MetricsAddr == "" {
+		for id, slot := range config.Slots {
+			if slot.EgressReporterTokenFile != "" {
+				return fmt.Errorf("slot %s has an egress reporter but metrics_addr is empty", id)
+			}
 		}
 	}
-	if config.AllowDynamicSlots && len(config.DefaultAllowedBackends) == 0 {
-		return errors.New("dynamic slots require default_allowed_backends")
+	if config.VerifyEgress {
+		checkURL, err := url.Parse(config.EgressCheckURL)
+		if err != nil || checkURL.Scheme != "https" || checkURL.Host == "" || checkURL.User != nil {
+			return errors.New("egress_check_url must be an https URL without credentials")
+		}
 	}
+	if config.StrictIsolation && !config.VerifyIsolatedSlots {
+		return errors.New("strict_isolation requires verify_isolated_slots")
+	}
+	if !inRange(config.IsolationStartupGraceSeconds, 1, 86400) ||
+		!inRange(config.IsolationRetryInitialSeconds, 5, 3600) ||
+		!inRange(config.IsolationRetryMaxSeconds, config.IsolationRetryInitialSeconds, 86400) {
+		return errors.New("isolation startup grace and retry intervals are outside supported bounds")
+	}
+	accounts, urls, keys, proxies := map[string]string{}, map[string]string{}, map[string]string{}, map[string]string{}
+	adminKeyFiles, adminKeys := map[string]string{}, map[string]string{}
 	for id, slot := range config.Slots {
 		if !slotIDPattern.MatchString(id) {
 			return fmt.Errorf("invalid slot id %q", id)
 		}
+		if slot.baseURL == nil || slot.baseURL.Host == "" || (slot.baseURL.Scheme != "http" && slot.baseURL.Scheme != "https") || slot.baseURL.User != nil {
+			return fmt.Errorf("slot %s base_url must be an http(s) URL without credentials", id)
+		}
+		if slot.BaseURL == "" {
+			return fmt.Errorf("slot %s base_url is required", id)
+		}
+		if strings.TrimSpace(slot.APIKeyFile) == "" {
+			return fmt.Errorf("slot %s api_key_file is required", id)
+		}
+		if !filepath.IsAbs(slot.APIKeyFile) || len(slot.apiKey) == 0 {
+			return fmt.Errorf("slot %s api_key_file must be an absolute path with a non-empty key", id)
+		}
+		if slot.MaxConcurrency != nil && !inRange(*slot.MaxConcurrency, 1, 1000) {
+			return fmt.Errorf("slot %s max_concurrency must be between 1 and 1000", id)
+		}
+		if slot.MaxRPM != nil && !inRange(*slot.MaxRPM, 1, 10000) {
+			return fmt.Errorf("slot %s max_rpm must be between 1 and 10000", id)
+		}
+		if slot.QueueWaitSecond != nil && !inRange(*slot.QueueWaitSecond, 1, 3600) {
+			return fmt.Errorf("slot %s queue_wait_seconds must be between 1 and 3600", id)
+		}
+		if slot.MinIntervalMS != nil && !inRange(*slot.MinIntervalMS, 0, 600000) {
+			return fmt.Errorf("slot %s min_interval_ms must be between 0 and 600000", id)
+		}
+		if config.VerifyEgress {
+			if slot.EgressReporterTokenFile != "" {
+				if !filepath.IsAbs(slot.EgressReporterTokenFile) || len(slot.egressReporterToken) < 24 {
+					return fmt.Errorf("slot %s egress_report_token_file must be absolute and contain a token", id)
+				}
+			} else {
+				proxyURL, err := url.Parse(slot.Proxy)
+				if err != nil || proxyURL.Hostname() == "" || (proxyURL.Path != "" && proxyURL.Path != "/") || proxyURL.RawQuery != "" || proxyURL.Fragment != "" || !slices.Contains([]string{"http", "https", "socks5", "socks5h"}, proxyURL.Scheme) {
+					return fmt.Errorf("slot %s requires a Magpie egress reporter or a proxy for egress verification", id)
+				}
+				proxyKey := normalizedProxyEndpoint(proxyURL)
+				if previous, ok := proxies[proxyKey]; ok {
+					return fmt.Errorf("slots %s and %s duplicate proxy endpoint", previous, id)
+				}
+				proxies[proxyKey] = id
+			}
+		}
+		if config.VerifyIsolatedSlots && (slot.AdminKeyFile == "" || !filepath.IsAbs(slot.AdminKeyFile) || len(slot.adminKey) < 16) {
+			return fmt.Errorf("slot %s admin_key_file is required for isolated-slot verification", id)
+		}
+		if config.VerifyIsolatedSlots && (slot.GatewayKeyID == "" || !slotIDPattern.MatchString(slot.GatewayKeyID)) {
+			return fmt.Errorf("slot %s gateway_key_id is required for isolated-slot verification", id)
+		}
+		if config.VerifyIsolatedSlots {
+			cleanPath := filepath.Clean(slot.AdminKeyFile)
+			if previous, ok := adminKeyFiles[cleanPath]; ok {
+				return fmt.Errorf("slots %s and %s duplicate admin_key_file", previous, id)
+			}
+			digest := sha256.Sum256(slot.adminKey)
+			if previous, ok := adminKeys[string(digest[:])]; ok {
+				return fmt.Errorf("slots %s and %s duplicate admin key", previous, id)
+			}
+			adminKeyFiles[cleanPath], adminKeys[string(digest[:])] = id, id
+		}
 		if !validSlotRoute(slot.Backend, slot.Model) {
 			return fmt.Errorf("slot %s must use a %s/<model> Magpie model", id, slot.Backend)
 		}
-		for _, backend := range slot.AllowedBackends {
-			if backend != "agy-cli" && backend != "claude" {
-				return fmt.Errorf("slot %s has unsupported allowed backend %q", id, backend)
-			}
+		if !accountPinPattern.MatchString(slot.Account) {
+			return fmt.Errorf("slot %s account must be a printable ASCII identifier", id)
 		}
-		if slot.MaxConcurrency < 0 || slot.MaxConcurrency > 1000 || slot.MaxRPM < 0 || slot.MaxRPM > 10000 || slot.QueueLimit < 0 || slot.QueueLimit > 10000 {
-			return fmt.Errorf("slot %s has invalid limiter settings", id)
+		if previous, ok := accounts[strings.ToLower(slot.Account)]; ok {
+			return fmt.Errorf("slots %s and %s duplicate account", previous, id)
 		}
-		if slot.MagpieKeyID != "" && config.MagpieAPIKeyFiles[slot.MagpieKeyID] == "" {
-			return fmt.Errorf("slot %s references unknown Magpie key ID", id)
+		if previous, ok := urls[normalizedBaseURL(slot.baseURL)]; ok {
+			return fmt.Errorf("slots %s and %s duplicate base_url", previous, id)
 		}
+		if previous, ok := keys[filepath.Clean(slot.APIKeyFile)]; ok {
+			return fmt.Errorf("slots %s and %s duplicate api_key_file", previous, id)
+		}
+		accounts[strings.ToLower(slot.Account)] = id
+		urls[normalizedBaseURL(slot.baseURL)] = id
+		keys[filepath.Clean(slot.APIKeyFile)] = id
 	}
 	return nil
 }
+
+func normalizedProxyEndpoint(proxyURL *url.URL) string {
+	scheme := strings.ToLower(proxyURL.Scheme)
+	host := strings.ToLower(proxyURL.Hostname())
+	port := proxyURL.Port()
+	if port == "" {
+		switch scheme {
+		case "http":
+			port = "80"
+		case "https":
+			port = "443"
+		default:
+			port = "1080"
+		}
+	}
+	return scheme + "://" + net.JoinHostPort(host, port)
+}
+
+func normalizedBaseURL(parsed *url.URL) string {
+	copy := *parsed
+	copy.Scheme = strings.ToLower(copy.Scheme)
+	host := strings.ToLower(copy.Hostname())
+	port := copy.Port()
+	if (copy.Scheme == "http" && port == "80") || (copy.Scheme == "https" && port == "443") {
+		port = ""
+	}
+	if port != "" {
+		copy.Host = net.JoinHostPort(host, port)
+	} else {
+		copy.Host = host
+	}
+	copy.Path = strings.TrimRight(copy.Path, "/")
+	copy.RawQuery, copy.Fragment = "", ""
+	return copy.String()
+}
+
+func inRange(value, low, high int) bool { return value >= low && value <= high }
 
 func validSlotRoute(backend, model string) bool {
 	prefix := backend + "/"
@@ -198,33 +548,286 @@ func validSlotRoute(backend, model string) bool {
 	return true
 }
 
-func newKernel(config Config, token, apiKey []byte) (*Kernel, error) {
-	baseURL, err := url.Parse(config.MagpieBaseURL)
-	if err != nil {
-		return nil, err
-	}
+func newKernel(config Config, token []byte) (*Kernel, error) {
 	transport := &http.Transport{ResponseHeaderTimeout: time.Duration(config.FirstByteTimeoutSecond) * time.Second}
 	return &Kernel{
 		config:    config,
+		startedAt: time.Now(),
 		token:     token,
-		apiKey:    apiKey,
-		baseURL:   baseURL,
 		transport: transport,
 		client:    &http.Client{Transport: transport},
 		limiters:  make(map[string]*upstreamLimiter),
 	}, nil
 }
 
+type magpieAdminProviders struct {
+	Providers []struct {
+		ID      string `json:"id"`
+		Account *struct {
+			User   string `json:"user"`
+			Logins []struct {
+				User string `json:"user"`
+				On   bool   `json:"on"`
+			} `json:"logins"`
+		} `json:"account"`
+		Proxy          string            `json:"proxy"`
+		AccountProxies map[string]string `json:"accountProxies"`
+	} `json:"providers"`
+}
+
+type magpieAdminKeys struct {
+	Keys []struct {
+		ID       string   `json:"id"`
+		Masked   string   `json:"masked,omitempty"`
+		Off      bool     `json:"off"`
+		Accounts []string `json:"accounts"`
+	} `json:"keys"`
+	// AccountNames maps an account's stable id, "<provider>/<id>", to how
+	// it is shown, "<provider>/<user>". A key's Accounts list keeps the id.
+	AccountNames map[string]string `json:"accountNames"`
+}
+
+type isolationMismatchError struct{ detail string }
+
+func (e *isolationMismatchError) Error() string { return e.detail }
+
+func (k *Kernel) verifyIsolatedSlot(ctx context.Context, slotID string) (int, bool, error) {
+	slot := k.config.Slots[slotID]
+	endpoint := strings.TrimRight(slot.BaseURL, "/") + "/v1/magpie/admin/providers"
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return 0, false, errors.New("invalid management endpoint")
+	}
+	request.Header.Set("Authorization", "Bearer "+string(slot.adminKey))
+	response, err := k.client.Do(request)
+	if err != nil {
+		return 0, false, errors.New("management API unavailable or key lacks AdminAny")
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		return 0, false, fmt.Errorf("management API returned HTTP %d", response.StatusCode)
+	}
+	var payload magpieAdminProviders
+	if err := json.NewDecoder(io.LimitReader(response.Body, 2<<20)).Decode(&payload); err != nil {
+		return 0, false, errors.New("management API returned invalid provider data")
+	}
+	accounts := make(map[string]struct{})
+	providerFound := false
+	configuredProxy := ""
+	for _, provider := range payload.Providers {
+		if provider.ID != slot.Backend || provider.Account == nil {
+			continue
+		}
+		providerFound = true
+		if account := strings.ToLower(strings.TrimSpace(provider.Account.User)); account != "" {
+			accounts[account] = struct{}{}
+		}
+		for _, login := range provider.Account.Logins {
+			// Saved but off logins are never taken by routing; only "on" ones
+			// are a second usable account on this instance.
+			if login.On {
+				if account := strings.ToLower(strings.TrimSpace(login.User)); account != "" {
+					accounts[account] = struct{}{}
+				}
+			}
+		}
+		configuredProxy = provider.AccountProxies[strings.ToLower(strings.TrimSpace(slot.Account))]
+		if configuredProxy == "" {
+			configuredProxy = provider.Proxy
+		}
+	}
+	_, pinned := accounts[strings.ToLower(strings.TrimSpace(slot.Account))]
+	ok := providerFound && pinned && len(accounts) == 1
+	if ok && !sameProxyEndpoint(configuredProxy, slot.Proxy) {
+		return len(accounts), false, &isolationMismatchError{detail: "Magpie provider proxy does not match the slot proxy"}
+	}
+	if !ok {
+		return len(accounts), false, nil
+	}
+	keyEndpoint := strings.TrimRight(slot.BaseURL, "/") + "/v1/magpie/admin/gateway-keys"
+	keyRequest, err := http.NewRequestWithContext(ctx, http.MethodGet, keyEndpoint, nil)
+	if err != nil {
+		return len(accounts), false, errors.New("invalid gateway-key management endpoint")
+	}
+	keyRequest.Header.Set("Authorization", "Bearer "+string(slot.adminKey))
+	keyResponse, err := k.client.Do(keyRequest)
+	if err != nil {
+		return len(accounts), false, errors.New("gateway-key management API unavailable")
+	}
+	defer keyResponse.Body.Close()
+	if keyResponse.StatusCode != http.StatusOK {
+		return len(accounts), false, fmt.Errorf("gateway-key management API returned HTTP %d", keyResponse.StatusCode)
+	}
+	var keyPayload magpieAdminKeys
+	if err := json.NewDecoder(io.LimitReader(keyResponse.Body, 1<<20)).Decode(&keyPayload); err != nil {
+		return len(accounts), false, errors.New("gateway-key management API returned invalid data")
+	}
+	allowedAccount := strings.ToLower(strings.TrimSpace(slot.Backend + "/" + slot.Account))
+	for _, key := range keyPayload.Keys {
+		if !strings.EqualFold(key.ID, slot.GatewayKeyID) {
+			continue
+		}
+		if key.Off || len(key.Accounts) != 1 {
+			return len(accounts), false, nil
+		}
+		// A key's Accounts list keeps the account's stable id, not its
+		// email. The provider has exactly one enabled account here, so one
+		// account entry of this provider can only be that account. Where
+		// accountNames shows the id as something that still looks like an
+		// email, compare that too.
+		entry := strings.ToLower(strings.TrimSpace(key.Accounts[0]))
+		pid, ref, cut := strings.Cut(entry, "/")
+		if !cut || pid != strings.ToLower(slot.Backend) || ref == "" || ref == "\x00" || strings.HasPrefix(ref, "!") || strings.HasPrefix(ref, "@") {
+			return len(accounts), false, nil
+		}
+		// A stable id is opaque; a human-readable email is not. When the
+		// list kept an email (some older keys), compare it directly.
+		if strings.Contains(ref, "@") && ref != strings.ToLower(strings.TrimSpace(slot.Account)) {
+			return len(accounts), false, nil
+		}
+		if shown, ok := keyPayload.AccountNames[entry]; ok {
+			shown = strings.ToLower(strings.TrimSpace(shown))
+			if strings.Contains(shown, "@") && shown != allowedAccount {
+				return len(accounts), false, nil
+			}
+		}
+		// The key list masks its secret; the slot's key file must be that
+		// same key, not merely one with the right name in the config.
+		if suffix, ok := maskedSecretSuffix(key.Masked); ok {
+			secret, err := k.slotAPIKey(slot)
+			if err != nil {
+				return len(accounts), false, errors.New("slot gateway key file is unavailable")
+			}
+			if !strings.HasSuffix(string(secret), suffix) {
+				return len(accounts), false, &isolationMismatchError{detail: "slot gateway key file does not match the configured key ID"}
+			}
+		}
+		return len(accounts), true, nil
+	}
+	return len(accounts), false, nil
+}
+
+// maskedSecretSuffix is the visible tail of a masked gateway key, "" when
+// the mask shows none.
+func maskedSecretSuffix(masked string) (string, bool) {
+	masked = strings.TrimSpace(masked)
+	for _, separator := range []string{"…", "..."} {
+		if index := strings.LastIndex(masked, separator); index >= 0 {
+			suffix := strings.TrimSpace(masked[index+len(separator):])
+			return suffix, suffix != ""
+		}
+	}
+	return "", false
+}
+
+// sameProxyEndpoint compares two proxy addresses by scheme/host/port only,
+// so user or password differences do not count. "direct" is taken as-is.
+func sameProxyEndpoint(a, b string) bool {
+	if strings.EqualFold(strings.TrimSpace(a), "direct") || strings.EqualFold(strings.TrimSpace(b), "direct") {
+		return strings.EqualFold(strings.TrimSpace(a), strings.TrimSpace(b))
+	}
+	left, err := url.Parse(a)
+	if err != nil || left.Hostname() == "" {
+		return false
+	}
+	right, err := url.Parse(b)
+	if err != nil || right.Hostname() == "" {
+		return false
+	}
+	// socks5 and socks5h reach the same proxy; only the DNS side differs
+	// (Go treats them alike, curl does not).
+	if strings.EqualFold(left.Scheme, "socks5h") {
+		left.Scheme = "socks5"
+	}
+	if strings.EqualFold(right.Scheme, "socks5h") {
+		right.Scheme = "socks5"
+	}
+	return normalizedProxyEndpoint(left) == normalizedProxyEndpoint(right)
+}
+
+func (k *Kernel) verifySlotEgress(ctx context.Context, slotID string) (string, error) {
+	slot := k.config.Slots[slotID]
+	proxyURL, err := url.Parse(slot.Proxy)
+	if err != nil {
+		return "", errors.New("proxy URL is invalid")
+	}
+	transport := &http.Transport{
+		Proxy:                 http.ProxyURL(proxyURL),
+		TLSHandshakeTimeout:   5 * time.Second,
+		ResponseHeaderTimeout: 5 * time.Second,
+	}
+	defer transport.CloseIdleConnections()
+	client := &http.Client{Transport: transport, Timeout: 8 * time.Second}
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, k.config.EgressCheckURL, nil)
+	if err != nil {
+		return "", errors.New("egress check URL is invalid")
+	}
+	response, err := client.Do(request)
+	if err != nil {
+		return "", errors.New("egress check failed")
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("egress check returned HTTP %d", response.StatusCode)
+	}
+	body, err := io.ReadAll(io.LimitReader(response.Body, 128))
+	if err != nil {
+		return "", errors.New("egress response could not be read")
+	}
+	address := net.ParseIP(strings.TrimSpace(string(body)))
+	if address == nil {
+		return "", errors.New("egress endpoint did not return an IP address")
+	}
+	return address.String(), nil
+}
+
 func (k *Kernel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	authorized, authErr := k.authorized(r)
+	if authErr != nil {
+		writeError(w, http.StatusServiceUnavailable, "magpie_kernel_unavailable", "internal token file is unavailable")
+		return
+	}
 	if r.URL.Path == "/internal/health" && r.Method == http.MethodGet {
-		if !k.authorized(r) {
+		if !authorized {
 			writeError(w, http.StatusUnauthorized, "unauthorized", "invalid internal token")
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "ready": true, "backend": "magpie", "slots": len(k.config.Slots)})
+		if slotID := r.URL.Query().Get("slot"); slotID != "" {
+			if _, exists := k.config.Slots[slotID]; !exists {
+				writeError(w, http.StatusNotFound, "magpie_slot_not_configured", "slot is not configured")
+				return
+			}
+			ready, message := k.upstreamReady(r.Context(), slotID)
+			status := http.StatusOK
+			if !ready {
+				status = http.StatusServiceUnavailable
+			}
+			writeJSON(w, status, map[string]any{"ok": ready, "slot": slotID, "ready": ready, "error": message})
+			return
+		}
+		body := map[string]any{"ok": true, "ready": true, "backend": "magpie", "slots": len(k.config.Slots)}
+		if r.URL.Query().Get("upstream") != "" {
+			ready := true
+			states := map[string]map[string]any{}
+			for id := range k.config.Slots {
+				up, message := k.upstreamReady(r.Context(), id)
+				states[id] = map[string]any{"up": up, "error": message}
+				ready = ready && up
+			}
+			body["ready"], body["slots_ready"] = ready, states
+		}
+		writeJSON(w, http.StatusOK, body)
 		return
 	}
-	if r.Method != http.MethodPost || !k.authorized(r) {
+	if r.URL.Path == "/internal/metrics" && r.Method == http.MethodGet {
+		if !authorized {
+			writeError(w, http.StatusUnauthorized, "unauthorized", "invalid internal token")
+			return
+		}
+		k.writeMetrics(w)
+		return
+	}
+	if r.Method != http.MethodPost || !authorized {
 		status := http.StatusUnauthorized
 		code := "unauthorized"
 		if r.Method != http.MethodPost {
@@ -248,52 +851,46 @@ func (k *Kernel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	slot, ok := k.config.Slots[slotID]
 	if !ok {
-		if !k.config.AllowDynamicSlots {
-			writeError(w, http.StatusNotFound, "magpie_slot_not_configured", "no Magpie backend is configured for this slot")
-			return
-		}
-		slot = Slot{AllowedBackends: k.config.DefaultAllowedBackends}
+		writeError(w, http.StatusNotFound, "magpie_slot_not_configured", "slot is not configured")
+		return
 	}
 	if r.URL.Path != "/internal/v1/messages" && pathSlotID != slotID {
 		writeError(w, http.StatusNotFound, "not_found", "route not found")
 		return
 	}
-	if requestedBackend := r.Header.Get("x-magpie-backend"); requestedBackend != "" {
-		if !backendAllowed(slot, requestedBackend) {
-			writeError(w, http.StatusForbidden, "magpie_backend_not_allowed", "requested backend is not allowed for this slot")
+	if k.config.StrictIsolation {
+		_, exists := k.isolationFor(slotID)
+		if exists && k.isolationRejected(slotID) {
+			k.metricsForSlot(slotID).isolationRejected.Add(1)
+			writeError(w, http.StatusServiceUnavailable, "magpie_slot_isolation_failed", "slot isolation verification failed twice; this slot is disabled")
 			return
 		}
-		requestedModel := r.Header.Get("x-magpie-model")
-		if !validSlotRoute(requestedBackend, requestedModel) {
-			writeError(w, http.StatusBadRequest, "magpie_model_invalid", "requested model must match its Magpie backend")
-			return
-		}
-		slot.Backend = requestedBackend
-		slot.Model = requestedModel
 	}
-	if account := r.Header.Get("x-magpie-account"); account != "" {
-		slot.MagpieAccount = account
+	configInvalid := func(message string) {
+		k.metricsForSlot(slotID).configInvalid.Add(1)
+		writeError(w, http.StatusInternalServerError, "magpie_slot_config_invalid", message)
 	}
-	if keyID := r.Header.Get("x-magpie-key-id"); keyID != "" {
-		if !slotIDPattern.MatchString(keyID) || k.config.MagpieAPIKeyFiles[keyID] == "" {
-			writeError(w, http.StatusForbidden, "magpie_key_not_allowed", "Magpie gateway key ID is not configured")
-			return
-		}
-		slot.MagpieKeyID = keyID
+	if backend := r.Header.Get("x-magpie-backend"); backend != "" && backend != slot.Backend {
+		configInvalid("configured slot backend does not match the vm2api slot preference")
+		return
+	}
+	if model := r.Header.Get("x-magpie-model"); model != "" && model != slot.Model {
+		configInvalid("configured slot model does not match the vm2api slot preference")
+		return
+	}
+	// The account lives in the kernel config now. A stale panel account must
+	// fail loudly instead of being silently ignored.
+	if account := r.Header.Get("x-magpie-account"); account != "" && !strings.EqualFold(account, slot.Account) {
+		configInvalid("configured slot account does not match the vm2api slot preference")
+		return
+	}
+	// The key ID is informational on the vm2api side; only cross-check it
+	// when the caller sends one. An empty header means "no preference".
+	if keyID := r.Header.Get("x-magpie-key-id"); keyID != "" && slot.GatewayKeyID != "" && !strings.EqualFold(keyID, slot.GatewayKeyID) {
+		configInvalid("configured gateway key ID does not match the vm2api slot preference")
+		return
 	}
 	k.proxyTurn(w, r, slotID, slot)
-}
-
-func backendAllowed(slot Slot, backend string) bool {
-	if len(slot.AllowedBackends) == 0 {
-		return backend == slot.Backend
-	}
-	for _, allowed := range slot.AllowedBackends {
-		if allowed == backend {
-			return true
-		}
-	}
-	return false
 }
 
 func accountSlotFromPath(path string) string {
@@ -304,15 +901,51 @@ func accountSlotFromPath(path string) string {
 	return strings.TrimSuffix(strings.TrimPrefix(path, prefix), "/messages")
 }
 
-func (k *Kernel) authorized(r *http.Request) bool {
+func (k *Kernel) authorized(r *http.Request) (bool, error) {
 	supplied := r.Header.Get("x-kin-internal-token")
-	if len(supplied) != len(k.token) {
-		return false
+	// The host re-reads the token file on every turn. Accept the file's
+	// current value so rotation needs no restart, and the value loaded at
+	// start as well so a read racing an atomic replacement still matches.
+	tokens := [][]byte{k.token}
+	if k.config.InternalTokenFile != "" {
+		current, err := readSecret(k.config.InternalTokenFile)
+		if err != nil {
+			return false, err
+		}
+		tokens = append(tokens, current)
 	}
-	return subtle.ConstantTimeCompare([]byte(supplied), k.token) == 1
+	for _, token := range tokens {
+		if len(supplied) == len(token) && subtle.ConstantTimeCompare([]byte(supplied), token) == 1 {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// slotAPIKey reads the slot's key file on every turn, so a rotated key needs
+// no restart. The value loaded at start is the fallback for fixtures.
+func (k *Kernel) slotAPIKey(slot Slot) ([]byte, error) {
+	if strings.TrimSpace(slot.APIKeyFile) == "" {
+		return slot.apiKey, nil
+	}
+	key, err := readSecret(slot.APIKeyFile)
+	if err != nil {
+		return nil, err
+	}
+	if len(key) == 0 {
+		return nil, errors.New("Magpie slot key is empty")
+	}
+	return key, nil
 }
 
 func (k *Kernel) proxyTurn(w http.ResponseWriter, r *http.Request, slotID string, slot Slot) {
+	sm := k.metricsForSlot(slotID)
+	sm.requests.Add(1)
+	sm.inflight.Add(1)
+	defer sm.inflight.Add(-1)
+	k.metrics.requests.Add(1)
+	k.metrics.inflight.Add(1)
+	defer k.metrics.inflight.Add(-1)
 	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBytes)
 	var envelope Envelope
 	decoder := json.NewDecoder(r.Body)
@@ -336,7 +969,7 @@ func (k *Kernel) proxyTurn(w http.ResponseWriter, r *http.Request, slotID string
 	if envelope.Stream {
 		operation = "streamGenerateContent"
 	}
-	upstreamURL := *k.baseURL
+	upstreamURL := *slot.baseURL
 	upstreamURL.Path = strings.TrimRight(upstreamURL.Path, "/") + "/v1beta/models/" + slot.Model + ":" + operation
 	query := upstreamURL.Query()
 	if envelope.Stream {
@@ -345,60 +978,73 @@ func (k *Kernel) proxyTurn(w http.ResponseWriter, r *http.Request, slotID string
 	upstreamURL.RawQuery = query.Encode()
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
-	keyScope := slot.MagpieKeyID
-	if keyScope == "" {
-		keyScope = "default"
-	}
-	limiterKey := "key:" + keyScope
-	if slot.MagpieAccount != "" {
-		limiterKey = "account:" + strings.ToLower(slot.MagpieAccount)
-	}
+	limiterKey := "slot:" + slotID
 	settings := k.slotLimiterSettings(slot)
+	magpieKey, err := k.slotAPIKey(slot)
+	if err != nil {
+		k.metrics.turnsFailed.Add(1)
+		sm.failed.Add(1)
+		writeError(w, http.StatusServiceUnavailable, "magpie_slot_key_unavailable", "isolated Magpie slot key is unavailable")
+		return
+	}
 	if err := k.acquireUpstream(ctx, limiterKey, settings); err != nil {
-		status, code := http.StatusServiceUnavailable, "magpie_queue_timeout"
-		if errors.Is(err, errQueueFull) {
-			status, code = http.StatusTooManyRequests, "magpie_queue_full"
-		}
-		writeError(w, status, code, "Magpie upstream account is at its configured concurrency/RPM limit")
+		k.writeLimiterError(w, r, slotID, err)
 		return
 	}
 	defer k.releaseUpstream(limiterKey)
 	started := time.Now()
+	requestID := envelope.RequestID
+	if len(requestID) > 128 {
+		requestID = requestID[:128]
+	}
 	upstream, err := http.NewRequestWithContext(ctx, http.MethodPost, upstreamURL.String(), bytes.NewReader(encoded))
 	if err != nil {
-		writeError(w, http.StatusBadGateway, "magpie_request_failed", "could not construct Magpie request")
+		writeError(w, http.StatusInternalServerError, "magpie_slot_config_invalid", "slot URL could not construct a Magpie request")
 		return
 	}
 	upstream.Header.Set("Content-Type", "application/json")
 	upstream.Header.Set("Accept", "text/event-stream, application/json")
-	magpieKey := k.apiKey
-	if slot.MagpieKeyID != "" {
-		magpieKey, err = readSecret(k.config.MagpieAPIKeyFiles[slot.MagpieKeyID])
-		if err != nil || len(magpieKey) == 0 {
-			writeError(w, http.StatusServiceUnavailable, "magpie_key_unavailable", "Magpie gateway key could not be read")
-			return
-		}
-	}
+	// Each slot owns exactly one account, one Magpie origin and one gateway key.
 	upstream.Header.Set("X-Goog-Api-Key", string(magpieKey))
-	if slot.MagpieAccount != "" {
-		upstream.Header.Set("X-Magpie-Account", slot.MagpieAccount)
+	upstream.Header.Set("X-Magpie-Account", slot.Account)
+	if session := sessionFromBody(body); session != "" {
+		upstream.Header.Set("X-Magpie-Session", session)
 	}
-	upstream.Header.Set("X-Magpie-Session", sessionFromBody(body, envelope.RequestID))
-	upstream.Header.Set("X-Magpie-Request-ID", envelope.RequestID)
-	if envelope.RequestID != "" {
-		upstream.Header.Set("X-Request-Id", envelope.RequestID)
+	if requestID != "" {
+		upstream.Header.Set("X-Magpie-Request-ID", requestID)
+		upstream.Header.Set("X-Request-Id", requestID)
 	}
 	response, err := k.client.Do(upstream)
 	if err != nil {
-		k.logTurn(envelope.RequestID, slotID, slot, 0, "magpie_unavailable", time.Since(started))
-		writeError(w, http.StatusBadGateway, "magpie_unavailable", "Magpie gateway request failed")
+		k.metrics.turnsFailed.Add(1)
+		sm.failed.Add(1)
+		k.logTurn(requestID, slotID, slot, 0, "magpie_slot_unavailable", time.Since(started))
+		writeError(w, http.StatusServiceUnavailable, "magpie_slot_unavailable", "isolated Magpie slot is unavailable")
 		return
 	}
 	defer response.Body.Close()
+	k.metrics.status(response.StatusCode)
+	sm.status(response.StatusCode)
+	switch {
+	case response.StatusCode == http.StatusOK:
+		k.clearRest(limiterKey)
+	case response.StatusCode == http.StatusTooManyRequests || response.StatusCode == http.StatusServiceUnavailable:
+		rest := retryAfterHeader(response)
+		if rest == 0 {
+			rest = 5 * time.Second
+		}
+		if rest > 0 {
+			k.noteRest(limiterKey, rest)
+			k.metrics.rests.Add(1)
+		}
+	}
 	for _, name := range []string{"Content-Type", "Cache-Control", "X-Request-Id", "Retry-After"} {
 		if value := response.Header.Get(name); value != "" {
 			w.Header().Set(name, value)
 		}
+	}
+	if requestID != "" && w.Header().Get("X-Request-Id") == "" {
+		w.Header().Set("X-Request-Id", requestID)
 	}
 	if provider := response.Header.Get("X-Magpie-Provider"); provider != "" {
 		w.Header().Set("X-Magpie-Provider", provider)
@@ -409,11 +1055,13 @@ func (k *Kernel) proxyTurn(w http.ResponseWriter, r *http.Request, slotID string
 	if !envelope.Stream {
 		payload, readErr := io.ReadAll(io.LimitReader(response.Body, maxRequestBytes+1))
 		if readErr != nil || len(payload) > maxRequestBytes {
-			k.logTurn(envelope.RequestID, slotID, slot, http.StatusBadGateway, "magpie_response_invalid", time.Since(started))
-			writeError(w, http.StatusBadGateway, "magpie_response_invalid", "Magpie returned an incomplete or oversized response")
+			k.metrics.turnsFailed.Add(1)
+			sm.failed.Add(1)
+			k.logTurn(requestID, slotID, slot, http.StatusBadGateway, "magpie_response_invalid", time.Since(started))
+			writeError(w, http.StatusBadGateway, "magpie_slot_unavailable", "isolated Magpie slot returned an incomplete or oversized response")
 			return
 		}
-		k.logTurn(envelope.RequestID, slotID, slot, response.StatusCode, responseErrorCode(payload), time.Since(started))
+		k.finishTurn(requestID, slotID, slot, response.StatusCode, responseErrorCode(payload), started)
 		w.WriteHeader(response.StatusCode)
 		_, _ = w.Write(payload)
 		return
@@ -450,41 +1098,93 @@ func (k *Kernel) proxyTurn(w http.ResponseWriter, r *http.Request, slotID string
 			if _, writeErr := w.Write(buf[:n]); writeErr != nil {
 				return
 			}
-			if envelope.Stream && canFlush {
+			if canFlush {
 				flusher.Flush()
 			}
 		}
 		if readErr != nil {
 			if !errors.Is(readErr, io.EOF) {
+				k.metrics.turnsFailed.Add(1)
+				sm.failed.Add(1)
 				if ctx.Err() != nil && r.Context().Err() == nil && !sawError {
+					k.metrics.streamTimeouts.Add(1)
 					frame := []byte("event: error\ndata: {\"status\":504,\"error\":{\"code\":\"gemini_inference_timeout\",\"message\":\"Magpie stream exceeded first-byte or idle timeout\"}}\n\n")
 					_, _ = w.Write(frame)
 					if canFlush {
 						flusher.Flush()
 					}
 				}
-				k.logTurn(envelope.RequestID, slotID, slot, http.StatusBadGateway, "magpie_stream_read_error", time.Since(started))
+				k.metrics.readErrors.Add(1)
+				k.logTurn(requestID, slotID, slot, http.StatusBadGateway, "magpie_stream_read_error", time.Since(started))
 				return
 			}
 			if !sawFinish && !sawError {
+				k.metrics.turnsFailed.Add(1)
+				sm.failed.Add(1)
 				frame := []byte("event: error\ndata: {\"status\":502,\"error\":{\"code\":\"gemini_inference_invalid_output\",\"message\":\"Magpie stream ended before finishReason\"}}\n\n")
 				_, _ = w.Write(frame)
 				if canFlush {
 					flusher.Flush()
 				}
-				k.logTurn(envelope.RequestID, slotID, slot, http.StatusBadGateway, "gemini_inference_invalid_output", time.Since(started))
+				k.logTurn(requestID, slotID, slot, http.StatusBadGateway, "gemini_inference_invalid_output", time.Since(started))
 			} else {
-				k.logTurn(envelope.RequestID, slotID, slot, response.StatusCode, "", time.Since(started))
+				if sawError {
+					k.metrics.turnsFailed.Add(1)
+					sm.failed.Add(1)
+				} else {
+					k.metrics.turnsOK.Add(1)
+					sm.ok.Add(1)
+				}
+				k.logTurn(requestID, slotID, slot, response.StatusCode, "", time.Since(started))
 			}
 			return
 		}
 	}
 }
 
+func (k *Kernel) writeLimiterError(w http.ResponseWriter, r *http.Request, slotID string, err error) {
+	sm := k.metricsForSlot(slotID)
+	var rejection *limiterRejection
+	switch {
+	case errors.Is(err, errQueueFull):
+		k.metrics.queueFull.Add(1)
+		sm.queueFull.Add(1)
+		w.Header().Set("Retry-After", "1")
+		writeError(w, http.StatusTooManyRequests, "magpie_queue_full", "Magpie upstream account is at its configured concurrency/RPM limit")
+	case errors.As(err, &rejection):
+		k.metrics.restRejections.Add(1)
+		sm.restRejected.Add(1)
+		seconds := int(math.Ceil(rejection.retryAfter.Seconds()))
+		if seconds < 1 {
+			seconds = 1
+		}
+		w.Header().Set("Retry-After", strconv.Itoa(seconds))
+		writeError(w, http.StatusTooManyRequests, "magpie_account_resting", "Magpie upstream account is resting after a rate limit")
+	case r.Context().Err() != nil && !errors.Is(err, context.DeadlineExceeded):
+		writeError(w, http.StatusServiceUnavailable, "magpie_queue_timeout", "client went away while waiting for the Magpie account")
+	default:
+		sm.queueTimeout.Add(1)
+		w.Header().Set("Retry-After", "1")
+		writeError(w, http.StatusGatewayTimeout, "magpie_queue_timeout", "request waited too long for the Magpie account concurrency/RPM limit")
+	}
+}
+
+func (k *Kernel) finishTurn(requestID, slotID string, slot Slot, status int, code string, started time.Time) {
+	sm := k.metricsForSlot(slotID)
+	k.logTurn(requestID, slotID, slot, status, code, time.Since(started))
+	if code == "" && status < 400 {
+		k.metrics.turnsOK.Add(1)
+		sm.ok.Add(1)
+	} else {
+		k.metrics.turnsFailed.Add(1)
+		sm.failed.Add(1)
+	}
+}
+
 func (k *Kernel) logTurn(requestID, slotID string, slot Slot, status int, code string, elapsed time.Duration) {
 	accountHash := ""
-	if slot.MagpieAccount != "" {
-		hash := sha256.Sum256([]byte(strings.ToLower(slot.MagpieAccount)))
+	if slot.Account != "" {
+		hash := sha256.Sum256([]byte(strings.ToLower(slot.Account)))
 		accountHash = fmt.Sprintf("%x", hash[:8])
 	}
 	log.Printf("magpie_turn request_id=%q slot=%q backend=%q model=%q account_hash=%q status=%d error=%q duration_ms=%d", requestID, slotID, slot.Backend, slot.Model, accountHash, status, code, elapsed.Milliseconds())
@@ -505,15 +1205,24 @@ func responseErrorCode(payload []byte) string {
 var errQueueFull = errors.New("Magpie upstream queue is full")
 
 func (k *Kernel) slotLimiterSettings(slot Slot) limiterSettings {
-	settings := limiterSettings{maxConcurrency: k.config.DefaultMaxConcurrency, maxRPM: k.config.DefaultMaxRPM, queueLimit: k.config.DefaultQueueLimit}
-	if slot.MaxConcurrency > 0 {
-		settings.maxConcurrency = slot.MaxConcurrency
+	settings := limiterSettings{
+		maxConcurrency: k.config.DefaultMaxConcurrency,
+		maxRPM:         k.config.DefaultMaxRPM,
+		queueLimit:     k.config.DefaultQueueLimit,
+		queueWait:      time.Duration(k.config.QueueWaitSecond) * time.Second,
+		minInterval:    time.Duration(k.config.DefaultMinIntervalMS) * time.Millisecond,
 	}
-	if slot.MaxRPM > 0 {
-		settings.maxRPM = slot.MaxRPM
+	if slot.MaxConcurrency != nil {
+		settings.maxConcurrency = *slot.MaxConcurrency
 	}
-	if slot.QueueLimit > 0 {
-		settings.queueLimit = slot.QueueLimit
+	if slot.MaxRPM != nil {
+		settings.maxRPM = *slot.MaxRPM
+	}
+	if slot.QueueWaitSecond != nil {
+		settings.queueWait = time.Duration(*slot.QueueWaitSecond) * time.Second
+	}
+	if slot.MinIntervalMS != nil {
+		settings.minInterval = time.Duration(*slot.MinIntervalMS) * time.Millisecond
 	}
 	return settings
 }
@@ -529,6 +1238,12 @@ func (k *Kernel) getLimiter(key string, settings limiterSettings) *upstreamLimit
 	return limiter
 }
 
+func (k *Kernel) limiterFor(key string) *upstreamLimiter {
+	k.limiterMu.Lock()
+	defer k.limiterMu.Unlock()
+	return k.limiters[key]
+}
+
 func (k *Kernel) acquireUpstream(ctx context.Context, key string, settings limiterSettings) error {
 	limiter := k.getLimiter(key, settings)
 	select {
@@ -541,7 +1256,8 @@ func (k *Kernel) acquireUpstream(ctx context.Context, key string, settings limit
 		}
 		limiter.waiters++
 		limiter.mu.Unlock()
-		timer := time.NewTimer(time.Duration(k.config.QueueWaitSecond) * time.Second)
+		k.metrics.queueWaits.Add(1)
+		timer := time.NewTimer(settings.queueWait)
 		defer timer.Stop()
 		select {
 		case limiter.sem <- struct{}{}:
@@ -560,7 +1276,12 @@ func (k *Kernel) acquireUpstream(ctx context.Context, key string, settings limit
 			return context.DeadlineExceeded
 		}
 	}
+	if err := limiter.waitRest(ctx, settings.queueWait); err != nil {
+		k.releaseUpstream(key)
+		return err
+	}
 	if settings.maxRPM > 0 {
+		deadline := time.Now().Add(settings.queueWait)
 		for {
 			limiter.mu.Lock()
 			now := time.Now()
@@ -573,10 +1294,37 @@ func (k *Kernel) acquireUpstream(ctx context.Context, key string, settings limit
 			if len(limiter.requests) < settings.maxRPM {
 				limiter.requests = append(limiter.requests, now)
 				limiter.mu.Unlock()
-				return nil
+				break
 			}
 			wait := time.Until(limiter.requests[0].Add(time.Minute))
 			limiter.mu.Unlock()
+			if wait <= 0 {
+				wait = time.Millisecond
+			}
+			if time.Now().Add(wait).After(deadline) {
+				k.releaseUpstream(key)
+				return context.DeadlineExceeded
+			}
+			timer := time.NewTimer(wait)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				k.releaseUpstream(key)
+				return ctx.Err()
+			case <-timer.C:
+			}
+		}
+	}
+	if settings.minInterval > 0 {
+		limiter.mu.Lock()
+		now := time.Now()
+		next := limiter.next
+		if next.Before(now) {
+			next = now
+		}
+		limiter.next = next.Add(settings.minInterval)
+		limiter.mu.Unlock()
+		if wait := time.Until(next); wait > 0 {
 			timer := time.NewTimer(wait)
 			select {
 			case <-ctx.Done():
@@ -590,12 +1338,89 @@ func (k *Kernel) acquireUpstream(ctx context.Context, key string, settings limit
 	return nil
 }
 
-func (k *Kernel) releaseUpstream(key string) {
-	k.limiterMu.Lock()
-	limiter := k.limiters[key]
-	k.limiterMu.Unlock()
+// waitRest waits for a resting upstream account, bounded by the queue wait.
+// A rest longer than the budget is reported at once so the caller can retry.
+func (l *upstreamLimiter) waitRest(ctx context.Context, budget time.Duration) error {
+	l.mu.Lock()
+	until := l.restUntil
+	l.mu.Unlock()
+	remaining := time.Until(until)
+	if remaining <= 0 {
+		return nil
+	}
+	if remaining > budget {
+		return &limiterRejection{retryAfter: remaining}
+	}
+	timer := time.NewTimer(remaining)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+	}
+	l.mu.Lock()
+	until = l.restUntil
+	l.mu.Unlock()
+	if remaining = time.Until(until); remaining > 0 {
+		return &limiterRejection{retryAfter: remaining}
+	}
+	return nil
+}
+
+func (k *Kernel) noteRest(key string, rest time.Duration) {
+	if rest > maxRestSecond*time.Second {
+		rest = maxRestSecond * time.Second
+	}
+	limiter := k.limiterFor(key)
 	if limiter == nil {
 		return
+	}
+	limiter.mu.Lock()
+	if until := time.Now().Add(rest); until.After(limiter.restUntil) {
+		limiter.restUntil = until
+	}
+	limiter.mu.Unlock()
+}
+
+func (k *Kernel) clearRest(key string) {
+	limiter := k.limiterFor(key)
+	if limiter == nil {
+		return
+	}
+	limiter.mu.Lock()
+	limiter.restUntil = time.Time{}
+	limiter.mu.Unlock()
+}
+
+func retryAfterHeader(response *http.Response) time.Duration {
+	raw := strings.TrimSpace(response.Header.Get("Retry-After"))
+	if raw == "" {
+		return 0
+	}
+	seconds, err := strconv.Atoi(raw)
+	if err != nil || seconds <= 0 {
+		return 0
+	}
+	if seconds > maxRestSecond {
+		seconds = maxRestSecond
+	}
+	return time.Duration(seconds) * time.Second
+}
+
+func (k *Kernel) releaseUpstream(key string) {
+	limiter := k.limiterFor(key)
+	if limiter == nil {
+		return
+	}
+	limiter.mu.Lock()
+	waiters := limiter.waiters
+	limiter.mu.Unlock()
+	if waiters > 0 {
+		// Stagger the slot freed under contention so the next turns do not
+		// leave in one burst.
+		if jitter := rand.N(80 * time.Millisecond); jitter > 0 {
+			time.Sleep(jitter)
+		}
 	}
 	select {
 	case <-limiter.sem:
@@ -603,7 +1428,7 @@ func (k *Kernel) releaseUpstream(key string) {
 	}
 }
 
-func sessionFromBody(body map[string]json.RawMessage, fallback string) string {
+func sessionFromBody(body map[string]json.RawMessage) string {
 	for _, key := range []string{"conversation_id", "conversationId"} {
 		var id string
 		if json.Unmarshal(body[key], &id) == nil && strings.TrimSpace(id) != "" {
@@ -613,13 +1438,10 @@ func sessionFromBody(body map[string]json.RawMessage, fallback string) string {
 			return id
 		}
 	}
-	if fallback == "" {
-		return "vm2api-magpie-default"
-	}
-	if len(fallback) > 128 {
-		return fallback[:128]
-	}
-	return fallback
+	// No conversation id: leave the header off so Magpie derives the
+	// conversation from how it opens. A per-turn request id would make every
+	// turn its own conversation and defeat affinity.
+	return ""
 }
 
 func takeSSEFrame(pending []byte) ([]byte, []byte, bool) {
@@ -671,7 +1493,348 @@ func sseFrameHasFinish(frame []byte) bool {
 }
 
 func sseFrameIsError(frame []byte) bool {
-	return bytes.Contains(frame, []byte("event: error"))
+	if bytes.Contains(frame, []byte("event: error")) {
+		return true
+	}
+	for _, line := range bytes.Split(frame, []byte("\n")) {
+		line = bytes.TrimSpace(bytes.TrimSuffix(line, []byte("\r")))
+		if !bytes.HasPrefix(line, []byte("data:")) {
+			continue
+		}
+		value := bytes.TrimSpace(bytes.TrimPrefix(line, []byte("data:")))
+		var payload struct {
+			Error json.RawMessage `json:"error"`
+		}
+		if json.Unmarshal(value, &payload) == nil && len(payload.Error) > 0 && !bytes.Equal(payload.Error, []byte("null")) {
+			return true
+		}
+	}
+	return false
+}
+
+// upstreamReady probes one isolated Magpie and caches the result by slot.
+func (k *Kernel) upstreamReady(ctx context.Context, slotID string) (bool, string) {
+	slot, ok := k.config.Slots[slotID]
+	if !ok {
+		return false, "slot is not configured"
+	}
+	k.healthMu.Lock()
+	if cached, exists := k.healthCache[slotID]; exists && time.Since(cached.checked) < 10*time.Second {
+		ready, message := cached.err == "", cached.err
+		k.healthMu.Unlock()
+		return ready, message
+	}
+	k.healthMu.Unlock()
+	probeURL := *slot.baseURL
+	probeURL.Path = strings.TrimRight(probeURL.Path, "/") + "/v1/models"
+	probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, probeURL.String(), nil)
+	if err != nil {
+		k.setHealth(slotID, err.Error())
+		return false, err.Error()
+	}
+	key, err := k.slotAPIKey(slot)
+	if err != nil {
+		k.setHealth(slotID, "slot key is unavailable")
+		return false, "slot key is unavailable"
+	}
+	req.Header.Set("X-Goog-Api-Key", string(key))
+	req.Header.Set("X-Magpie-Account", slot.Account)
+	response, err := k.client.Do(req)
+	if err != nil {
+		k.setHealth(slotID, err.Error())
+		return false, err.Error()
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 64*1024))
+	response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		message := fmt.Sprintf("Magpie models returned %d", response.StatusCode)
+		k.setHealth(slotID, message)
+		return false, message
+	}
+	k.setHealth(slotID, "")
+	return true, ""
+}
+
+func (k *Kernel) setHealth(slotID, message string) {
+	k.healthMu.Lock()
+	if k.healthCache == nil {
+		k.healthCache = make(map[string]slotHealth)
+	}
+	k.healthCache[slotID] = slotHealth{checked: time.Now(), err: message}
+	k.healthMu.Unlock()
+}
+
+func (k *Kernel) setIsolation(slotID string, ok bool, detail string) {
+	k.recordIsolation(slotID, ok, detail, "mismatch")
+}
+
+func (k *Kernel) recordIsolation(slotID string, ok bool, detail, failureKind string) {
+	now := time.Now()
+	k.isolationMu.Lock()
+	if k.isolation == nil {
+		k.isolation = make(map[string]slotIsolation)
+	}
+	previous := k.isolation[slotID]
+	state := slotIsolation{checked: now, ok: ok, detail: detail, graceUntil: previous.graceUntil}
+	if state.graceUntil.IsZero() {
+		state.graceUntil = k.startedAt.Add(time.Duration(k.config.IsolationStartupGraceSeconds) * time.Second)
+	}
+	if ok {
+		state.nextCheck = now.Add(deepProbeEvery)
+	} else {
+		failures := uint32(1)
+		if failureKind == "unavailable" {
+			if previous.failureKind == failureKind {
+				failures += previous.unavailableFailures
+			}
+			state.unavailableFailures = failures
+		} else {
+			failureKind = "mismatch"
+			if previous.failureKind == failureKind {
+				failures += previous.mismatchFailures
+			}
+			state.mismatchFailures = failures
+		}
+		state.failureKind = failureKind
+		delay := k.config.IsolationRetryInitialSeconds
+		for index := uint32(1); index < failures && delay < k.config.IsolationRetryMaxSeconds; index++ {
+			if delay > k.config.IsolationRetryMaxSeconds/2 {
+				delay = k.config.IsolationRetryMaxSeconds
+				break
+			}
+			delay *= 2
+		}
+		state.retrySeconds = min(delay, k.config.IsolationRetryMaxSeconds)
+		state.nextCheck = now.Add(time.Duration(state.retrySeconds) * time.Second)
+	}
+	k.isolation[slotID] = state
+	k.isolationMu.Unlock()
+	if !ok {
+		metrics := k.metricsForSlot(slotID)
+		if failureKind == "unavailable" {
+			metrics.isolationUnavailable.Add(1)
+		} else {
+			metrics.isolationMismatches.Add(1)
+		}
+	}
+}
+
+func (k *Kernel) claimIsolationProbe(slotID string) bool {
+	now := time.Now()
+	k.isolationMu.Lock()
+	defer k.isolationMu.Unlock()
+	if k.isolation == nil {
+		k.isolation = make(map[string]slotIsolation)
+	}
+	state, exists := k.isolation[slotID]
+	if exists && !state.nextCheck.IsZero() && now.Before(state.nextCheck) {
+		return false
+	}
+	if state.graceUntil.IsZero() {
+		state.graceUntil = k.startedAt.Add(time.Duration(k.config.IsolationStartupGraceSeconds) * time.Second)
+	}
+	state.nextCheck = now.Add(time.Duration(k.config.IsolationRetryInitialSeconds) * time.Second)
+	k.isolation[slotID] = state
+	return true
+}
+
+func (k *Kernel) isolationRejected(slotID string) bool {
+	if !k.config.StrictIsolation {
+		return false
+	}
+	state, exists := k.isolationFor(slotID)
+	now := time.Now()
+	if !exists {
+		return !now.Before(k.startedAt.Add(time.Duration(k.config.IsolationStartupGraceSeconds) * time.Second))
+	}
+	if now.Before(state.graceUntil) {
+		return false
+	}
+	return state.mismatchFailures >= 2 || (k.config.StrictIsolationFailOnUnavailable && state.unavailableFailures >= 2)
+}
+
+func (k *Kernel) isolationFor(slotID string) (slotIsolation, bool) {
+	k.isolationMu.Lock()
+	defer k.isolationMu.Unlock()
+	state, exists := k.isolation[slotID]
+	return state, exists
+}
+
+// probeSlots checks every slot once, concurrently. Health runs every tick;
+// the account-set and egress checks run on their own slower cadence.
+// logSharedEgress warns when two isolated slots exit through one address.
+func (k *Kernel) logSharedEgress() {
+	if !k.egressMonitoringEnabled() {
+		return
+	}
+	k.egressMu.Lock()
+	byIP := make(map[string][]string, len(k.egressChecks))
+	for slotID, check := range k.egressChecks {
+		if check.ok && check.ip != "" && time.Since(check.checked) < probeFresh {
+			byIP[check.ip] = append(byIP[check.ip], slotID)
+		}
+	}
+	k.egressMu.Unlock()
+	for ip, slots := range byIP {
+		if len(slots) > 1 {
+			log.Printf("magpie-kernel duplicate egress warning ip=%s slots=%v", ip, slots)
+		}
+	}
+}
+
+func (k *Kernel) probeSlots(ctx context.Context, health, isolation, egress bool) {
+	sem := make(chan struct{}, 8)
+	var probes sync.WaitGroup
+	for slotID := range k.config.Slots {
+		probes.Add(1)
+		go func(slotID string) {
+			defer probes.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			slotCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+			defer cancel()
+			if health {
+				k.upstreamReady(slotCtx, slotID)
+			}
+			if isolation && k.config.VerifyIsolatedSlots && k.claimIsolationProbe(slotID) {
+				count, matches, err := k.verifyIsolatedSlot(slotCtx, slotID)
+				switch {
+				case err != nil:
+					var mismatch *isolationMismatchError
+					failureKind := "unavailable"
+					if errors.As(err, &mismatch) {
+						failureKind = "mismatch"
+					}
+					k.recordIsolation(slotID, false, err.Error(), failureKind)
+					log.Printf("magpie-kernel isolation verification warning slot=%s kind=%s error=%q", slotID, failureKind, err)
+				case !matches:
+					detail := fmt.Sprintf("expected exactly the pinned account, saw %d", count)
+					k.recordIsolation(slotID, false, detail, "mismatch")
+					log.Printf("magpie-kernel isolation verification warning slot=%s detail=%q", slotID, detail)
+				default:
+					k.recordIsolation(slotID, true, "", "")
+				}
+			}
+			if egress && k.config.VerifyEgress {
+				if k.config.Slots[slotID].EgressReporterTokenFile != "" {
+					return
+				}
+				ip, err := k.verifySlotEgress(slotCtx, slotID)
+				if err != nil {
+					k.setEgressCheck(slotID, "", false)
+					log.Printf("magpie-kernel egress verification warning slot=%s error=%q", slotID, err)
+					return
+				}
+				k.setEgressCheck(slotID, ip, true)
+			}
+		}(slotID)
+	}
+	probes.Wait()
+}
+
+func (k *Kernel) writeMetrics(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+	fmt.Fprintf(w, "# TYPE magpie_kernel_inflight gauge\nmagpie_kernel_inflight %d\n", k.metrics.inflight.Load())
+	fmt.Fprintf(w, "# TYPE magpie_kernel_requests_total counter\nmagpie_kernel_requests_total %d\n", k.metrics.requests.Load())
+	fmt.Fprintf(w, "# TYPE magpie_kernel_turns_total counter\nmagpie_kernel_turns_total{result=\"ok\"} %d\nmagpie_kernel_turns_total{result=\"failed\"} %d\n", k.metrics.turnsOK.Load(), k.metrics.turnsFailed.Load())
+	fmt.Fprintf(w, "# TYPE magpie_kernel_queue_waits_total counter\nmagpie_kernel_queue_waits_total %d\n", k.metrics.queueWaits.Load())
+	fmt.Fprintf(w, "# TYPE magpie_kernel_queue_full_total counter\nmagpie_kernel_queue_full_total %d\n", k.metrics.queueFull.Load())
+	fmt.Fprintf(w, "# TYPE magpie_kernel_account_rests_total counter\nmagpie_kernel_account_rests_total %d\n", k.metrics.rests.Load())
+	fmt.Fprintf(w, "# TYPE magpie_kernel_rest_rejections_total counter\nmagpie_kernel_rest_rejections_total %d\n", k.metrics.restRejections.Load())
+	fmt.Fprintf(w, "# TYPE magpie_kernel_stream_timeouts_total counter\nmagpie_kernel_stream_timeouts_total %d\n", k.metrics.streamTimeouts.Load())
+	fmt.Fprintf(w, "# TYPE magpie_kernel_stream_read_errors_total counter\nmagpie_kernel_stream_read_errors_total %d\n", k.metrics.readErrors.Load())
+	k.metrics.statusMu.Lock()
+	fmt.Fprint(w, "# TYPE magpie_kernel_upstream_responses_total counter\n")
+	for code, count := range k.metrics.statuses {
+		fmt.Fprintf(w, "magpie_kernel_upstream_responses_total{status=\"%d\"} %d\n", code, count)
+	}
+	k.metrics.statusMu.Unlock()
+	k.limiterMu.Lock()
+	fmt.Fprint(w, "# TYPE magpie_kernel_limiter_waiters gauge\n")
+	for key, limiter := range k.limiters {
+		limiter.mu.Lock()
+		fmt.Fprintf(w, "magpie_kernel_limiter_waiters{scope=%q} %d\n", key, limiter.waiters)
+		limiter.mu.Unlock()
+	}
+	k.limiterMu.Unlock()
+	k.slotMetricsMu.Lock()
+	fmt.Fprint(w, "# TYPE magpie_kernel_slot_requests_total counter\n# TYPE magpie_kernel_slot_inflight gauge\n# TYPE magpie_kernel_slot_turns_total counter\n# TYPE magpie_kernel_slot_up gauge\n# TYPE magpie_kernel_slot_queue_full_total counter\n# TYPE magpie_kernel_slot_queue_timeouts_total counter\n# TYPE magpie_kernel_slot_rest_rejections_total counter\n# TYPE magpie_kernel_slot_config_invalid_total counter\n# TYPE magpie_kernel_slot_isolation_rejected_total counter\n# TYPE magpie_kernel_slot_isolation_mismatch_total counter\n# TYPE magpie_kernel_slot_isolation_unavailable_total counter\n# TYPE magpie_kernel_slot_upstream_responses_total counter\n")
+	for slotID := range k.config.Slots {
+		metrics := k.slotMetrics[slotID]
+		var requests, okCount, failed, queueFull, queueTimeout, restRejected, configInvalid, isolationRejected, isolationMismatches, isolationUnavailable uint64
+		var inflightCount int64
+		if metrics != nil {
+			requests, okCount, failed, inflightCount = metrics.requests.Load(), metrics.ok.Load(), metrics.failed.Load(), metrics.inflight.Load()
+			queueFull, queueTimeout, restRejected = metrics.queueFull.Load(), metrics.queueTimeout.Load(), metrics.restRejected.Load()
+			configInvalid = metrics.configInvalid.Load()
+			isolationRejected = metrics.isolationRejected.Load()
+			isolationMismatches = metrics.isolationMismatches.Load()
+			isolationUnavailable = metrics.isolationUnavailable.Load()
+		}
+		fmt.Fprintf(w, "magpie_kernel_slot_requests_total{slot=%q} %d\n", slotID, requests)
+		fmt.Fprintf(w, "magpie_kernel_slot_inflight{slot=%q} %d\n", slotID, inflightCount)
+		fmt.Fprintf(w, "magpie_kernel_slot_turns_total{slot=%q,result=\"ok\"} %d\n", slotID, okCount)
+		fmt.Fprintf(w, "magpie_kernel_slot_turns_total{slot=%q,result=\"failed\"} %d\n", slotID, failed)
+		fmt.Fprintf(w, "magpie_kernel_slot_queue_full_total{slot=%q} %d\n", slotID, queueFull)
+		fmt.Fprintf(w, "magpie_kernel_slot_queue_timeouts_total{slot=%q} %d\n", slotID, queueTimeout)
+		fmt.Fprintf(w, "magpie_kernel_slot_rest_rejections_total{slot=%q} %d\n", slotID, restRejected)
+		fmt.Fprintf(w, "magpie_kernel_slot_config_invalid_total{slot=%q} %d\n", slotID, configInvalid)
+		fmt.Fprintf(w, "magpie_kernel_slot_isolation_rejected_total{slot=%q} %d\n", slotID, isolationRejected)
+		fmt.Fprintf(w, "magpie_kernel_slot_isolation_mismatch_total{slot=%q} %d\n", slotID, isolationMismatches)
+		fmt.Fprintf(w, "magpie_kernel_slot_isolation_unavailable_total{slot=%q} %d\n", slotID, isolationUnavailable)
+		if metrics != nil {
+			metrics.statusMu.Lock()
+			for code, count := range metrics.upstreamCodes {
+				fmt.Fprintf(w, "magpie_kernel_slot_upstream_responses_total{slot=%q,status=\"%d\"} %d\n", slotID, code, count)
+			}
+			metrics.statusMu.Unlock()
+		}
+		k.healthMu.Lock()
+		health, exists := k.healthCache[slotID]
+		up := exists && health.err == "" && time.Since(health.checked) < 10*time.Second
+		k.healthMu.Unlock()
+		if up {
+			fmt.Fprintf(w, "magpie_kernel_slot_up{slot=%q} 1\n", slotID)
+		} else {
+			fmt.Fprintf(w, "magpie_kernel_slot_up{slot=%q} 0\n", slotID)
+		}
+	}
+	k.slotMetricsMu.Unlock()
+	if k.egressMonitoringEnabled() {
+		k.egressMu.Lock()
+		defer k.egressMu.Unlock()
+		fmt.Fprint(w, "# TYPE magpie_kernel_slot_egress_check gauge\n# TYPE magpie_kernel_slot_egress_ip_info gauge\n")
+		for slotID := range k.config.Slots {
+			check, exists := k.egressChecks[slotID]
+			fresh := exists && time.Since(check.checked) < probeFresh
+			if fresh && check.ok {
+				fmt.Fprintf(w, "magpie_kernel_slot_egress_check{slot=%q} 1\n", slotID)
+				fmt.Fprintf(w, "magpie_kernel_slot_egress_ip_info{slot=%q,ip=%q} 1\n", slotID, check.ip)
+			} else {
+				fmt.Fprintf(w, "magpie_kernel_slot_egress_check{slot=%q} 0\n", slotID)
+			}
+		}
+	}
+	if k.config.VerifyIsolatedSlots {
+		fmt.Fprint(w, "# TYPE magpie_kernel_slot_isolation_ok gauge\n")
+		for slotID := range k.config.Slots {
+			state, exists := k.isolationFor(slotID)
+			graceUntil := k.startedAt.Add(time.Duration(k.config.IsolationStartupGraceSeconds) * time.Second)
+			if exists {
+				graceUntil = state.graceUntil
+			}
+			if time.Now().Before(graceUntil) && (!exists || !state.ok) {
+				continue
+			}
+			if exists && state.ok && time.Since(state.checked) < probeFresh {
+				fmt.Fprintf(w, "magpie_kernel_slot_isolation_ok{slot=%q} 1\n", slotID)
+			} else {
+				fmt.Fprintf(w, "magpie_kernel_slot_isolation_ok{slot=%q} 0\n", slotID)
+			}
+		}
+	}
 }
 
 func writeJSON(w http.ResponseWriter, status int, body any) {

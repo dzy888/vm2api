@@ -1,0 +1,15 @@
+#!/bin/sh
+set -eu
+
+: "${MAGPIE_EGRESS_REPORT_URL:?set the kernel reporter URL for this slot}"
+: "${MAGPIE_EGRESS_REPORT_TOKEN:?set the slot's egress reporter token}"
+check_url=${MAGPIE_EGRESS_CHECK_URL:-https://api.ipify.org}
+ip=$(/usr/bin/curl --fail --silent --show-error --max-time 12 --url "$check_url" | /usr/bin/tr -d '\r\n')
+case "$ip" in
+  *[!0-9a-fA-F:.]*|'') exit 1 ;;
+esac
+/usr/bin/curl --fail --silent --show-error --max-time 8 \
+  -H "Authorization: Bearer $MAGPIE_EGRESS_REPORT_TOKEN" \
+  -H 'Content-Type: application/json' \
+  --data-binary "{\"ip\":\"$ip\"}" \
+  "$MAGPIE_EGRESS_REPORT_URL"
