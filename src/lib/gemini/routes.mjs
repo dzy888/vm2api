@@ -1413,6 +1413,10 @@ async function installSelfKernel(projectRoot) {
   let version
   try {
     version = await installGeminiPayload(selfDir, currentDir, pem)
+    // The payload installer only stages manifest files; carry the self marker
+    // so `isSelfKernel` keeps reporting the installed kernel as self-made.
+    const note = path.join(selfDir, 'unpack-note.md')
+    if (fs.existsSync(note)) fs.copyFileSync(note, path.join(currentDir, 'unpack-note.md'))
   } catch (error) {
     if (hadCurrent && !fs.existsSync(currentDir)) fs.renameSync(backup, currentDir)
     throw error

@@ -19,6 +19,15 @@ export function isSelfKernel(projectRoot) {
   } catch {
     present = false
   }
+  if (!present) {
+    // Fallback for installs that dropped the note: the operator-selected mode.
+    try {
+      present =
+        fs.readFileSync(path.join(projectRoot, 'share', 'gemini', 'kernel-mode'), 'utf8').trim() === 'self'
+    } catch {
+      present = false
+    }
+  }
   cached = { key: marker, present, at: now }
   return present
 }
