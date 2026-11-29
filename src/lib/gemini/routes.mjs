@@ -1500,6 +1500,14 @@ export function createGeminiPanelHandler({
           })
         }
       }
+      if (req.method === 'POST' && pathname === `${PANEL_PATH}/kernel-self/install`) {
+        try {
+          const version = await installSelfKernel(projectRoot)
+          return ok({ version })
+        } catch (error) {
+          return fail(400, error?.code || 'gemini_self_install_failed', error?.message || '自研内核安装失败')
+        }
+      }
       if (req.method === 'POST' && pathname === `${PANEL_PATH}/daemon-action`) {
         const body = await readBody(req, 4096)
         const action = typeof body?.action === 'string' ? body.action.trim() : ''
