@@ -2644,6 +2644,7 @@ export function createPanelHandler(ctx) {
             .map((summary) => getVm(projectRoot, summary.id) || summary)
             .filter((vm) => vm.status !== 'disabled' && vm.status !== 'dead')
           const manifestIds = new Set(normalized.map((slot) => slot.id))
+          const warnings = []
           for (const slot of normalized) {
             const accountOwner = existingByAccount.get(slot.account.toLowerCase())
             if (accountOwner && accountOwner !== slot.id && manifestIds.has(accountOwner)) {
@@ -2666,6 +2667,33 @@ export function createPanelHandler(ctx) {
                   code: 'duplicate_magpie_account',
                   message: `账号已由原生 Claude 槽 ${nativeOwner.id} 使用`,
                 },
+              })
+            }
+            const otherKernelOwner = existingAccounts.find((vm) => {
+              if (!vm.magpie_slot || vm.id === slot.id) return false
+              if (vm.unschedulable?.reason === 'magpie_slot_removed') return false
+              if (path.resolve(String(vm.runtime?.kernel_socket || '')) === kernelPath) return false
+              return (
+                String(vm.magpie_account || '')
+                  .trim()
+                  .toLowerCase() === slot.account.toLowerCase()
+              )
+            })
+            if (otherKernelOwner) {
+              if (body.strict_accounts === true) {
+                return json(res, 409, {
+                  ok: false,
+                  error: {
+                    code: 'duplicate_magpie_account_cross_kernel',
+                    message: `账号已绑定到其他内核槽位 ${otherKernelOwner.id}`,
+                  },
+                })
+              }
+              warnings.push({
+                code: 'duplicate_magpie_account_cross_kernel',
+                account: slot.account,
+                slot_id: slot.id,
+                other_slot_id: otherKernelOwner.id,
               })
             }
             const file = path.join(vmDir, `${slot.id}.json`)
@@ -2765,7 +2793,15 @@ export function createPanelHandler(ctx) {
             }
           }
           notifySchedulerConfigChanged('magpie_claude_slots_sync')
-          return json(res, 200, panel.ok({ synced: normalized.length, items: normalized.map((slot) => slot.id) }))
+          return json(
+            res,
+            200,
+            panel.ok({
+              synced: normalized.length,
+              items: normalized.map((slot) => slot.id),
+              warnings,
+            }),
+          )
         })
       }
       if (p === '/api/panel/pools' || p.startsWith('/api/panel/pools/') || p.startsWith('/api/panel/scheduler/')) {

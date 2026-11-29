@@ -668,6 +668,22 @@ func TestStaleAccountPreferenceFailsClosed(t *testing.T) {
 	}
 }
 
+func TestStaleModelPreferenceFailsClosed(t *testing.T) {
+	f := newSlotFixture(t)
+	req := httptest.NewRequest(http.MethodPost, "/internal/v1/accounts/slot-agy/messages", strings.NewReader(`{"request_id":"r","stream":false,"body":{"contents":[]}}`))
+	req.Header.Set("X-Kin-Internal-Token", string(f.kernel.token))
+	req.Header.Set("X-Craggemini-Account", "slot-agy")
+	req.Header.Set("X-Magpie-Model", "agy-cli/gemini-4-pro")
+	res := httptest.NewRecorder()
+	f.kernel.ServeHTTP(res, req)
+	if res.Code != http.StatusInternalServerError || !strings.Contains(res.Body.String(), "magpie_slot_config_invalid") {
+		t.Fatalf("status=%d body=%s", res.Code, res.Body.String())
+	}
+	if got := len(f.seen["agy"]); got != 0 {
+		t.Fatalf("stale model reached upstream: requests=%d", got)
+	}
+}
+
 func TestStrictIsolationRejectsSlotAfterTwoConsecutiveFailedProbes(t *testing.T) {
 	f := newSlotFixture(t)
 	f.kernel.config.VerifyIsolatedSlots = true

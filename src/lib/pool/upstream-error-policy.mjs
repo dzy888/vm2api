@@ -571,10 +571,14 @@ function classifyUpstreamResultRaw(
     )
   ) {
     const retryAfterHeader = header(result.headers, 'retry-after')
-    const retryAfterSeconds = Number(retryAfterHeader)
-    const retryAfterAt = Number.isFinite(retryAfterSeconds)
-      ? now + retryAfterSeconds * 1000
-      : Date.parse(String(retryAfterHeader || ''))
+    const retryAfterSeconds =
+      retryAfterHeader == null || String(retryAfterHeader).trim() === '' ? NaN : Number(retryAfterHeader)
+    const retryAfterAt =
+      retryAfterHeader == null || String(retryAfterHeader).trim() === ''
+        ? NaN
+        : Number.isFinite(retryAfterSeconds)
+          ? now + retryAfterSeconds * 1000
+          : Date.parse(String(retryAfterHeader))
     const retrySameAccount =
       ['magpie_queue_full', 'magpie_account_resting'].includes(magpieCode) &&
       Number.isFinite(retryAfterAt) &&
@@ -597,6 +601,8 @@ function classifyUpstreamResultRaw(
       magpie_model_invalid: 300_000,
       magpie_key_not_allowed: 300_000,
       magpie_account_invalid: 60_000,
+      slot_required: 60_000,
+      slot_mismatch: 60_000,
     }
     const cooldownUntil = retryAfterCooldown || (slotCooldownMs[magpieCode] ? now + slotCooldownMs[magpieCode] : null)
     const effectiveCooldownUntil = retrySameAccount ? null : cooldownUntil

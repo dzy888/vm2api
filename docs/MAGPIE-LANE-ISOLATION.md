@@ -127,7 +127,9 @@
   - Gemini body 仍可用于 `claude` 槽（兼容现有 Gemini 车道），迁移期不中断；Claude 账号应改由 `/v1/messages` 调用。
 - vm2api 侧：Magpie 槽位在 `runtime.kernel_socket` 和 `runtime.worker_socket` 都指向内核 socket，`runtime.worker_token_file` 指向内部 token，并在槽记录上带 `magpie_slot`；Rust hop 与 `go-worker-client` 会下发 `x-craggemini-account`，内核据此选槽。
 - 面板同步按 `runtime.kernel_socket` 分组，POST 清单是该内核的完整 Claude 槽集合；空清单必须显式带 `replace: true`。不同 kernel socket 的同步互不停用，已移除槽须重新同步后才能重新调度。
-- 原生 Claude 槽即使处于 stopped 状态，仍视为已占用账号；请先移除或禁用该原生槽，再把同一账号登记到 Magpie。跨独立 kernel socket 的账号重复不会由单次同步自动发现，部署清单需保持账号全局唯一。
+- 同账号跨 kernel socket 重复登记会在同步响应 `warnings` 中报告；传 `strict_accounts: true` 时返回 409。原生 Claude 槽即使处于 stopped 状态，仍视为已占用账号；请先移除或禁用该原生槽，再把同一账号登记到 Magpie。部署清单仍应保持账号全局唯一。
+- `/internal/health?slot=` 检查的是 Magpie `/v1/models` 可达性，不证明 CLI 账号仍登录。账号登出时该端点可能继续返回 200；真实推理遇到 401 后，vm2api 会只冷却对应 Magpie 槽 60 秒并保留上游错误。
+- Magpie 内核只解码 `request_id`、`stream`、`body` 和 `headers`，不实现 cli-node 的顶层 `prompt_spec` 编译，也不读取顶层 `cache_ttl`。因此 Magpie 槽不会应用 vm2api 的 `official`、`official_full`、`zero`、`custom` persona、环境注入段或缓存 TTL；请求 body 中已有的 system 文本仍会转发，其余提示词行为由 Magpie CLI/provider 默认值决定。当前不能视为与原生 cli-node persona/缓存行为等价。
 - `verify_isolated_slots` + 每槽 `admin_key_file`、`gateway_key_id`：启动时及每 3 分钟确认 provider 只启用固定账号、该 gateway key 的 Accounts 白名单只含该 provider 的一个启用账号（Magpie 存的是稳定 id，不是邮箱），且 provider/账号代理与槽位出口一致。明确不匹配与管理接口不可达分别计数。
 - `strict_isolation` 开启后有默认 10 分钟首启宽限；确认账号/key/proxy 不匹配连续两次后拒绝该槽新请求。管理 API 不可达默认只告警，可用 `strict_isolation_fail_on_unavailable` 选择 fail closed。失败后 30 秒复检并指数退避，最长 5 分钟；校验恢复自动放行。可用 manifest 的 `isolation_startup_grace_seconds`、`isolation_retry_initial_seconds`、`isolation_retry_max_seconds` 调整。
 - 出口可由内核经代理检查，或由 Magpie 容器/VM 自己报告实际公网 IP。VM 的独立公网出口可将槽位 proxy 设为 `direct`，systemd 启动时及每 2 分钟的 timer 会通过 WireGuard 上报该 VM 实测 IP；仍需每槽独立 egress reporter token。读数 10 分钟内有效，停止上报会转为 `egress_check=0`；重复出口 IP 会告警。reporter 需要非空 `metrics_addr`。

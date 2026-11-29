@@ -78,9 +78,13 @@ The account type picked at import decides the protocol, and the adapter carries 
 
 A Gemini body still works on a Claude slot (the session carries `contents`), so the existing Gemini lane keeps serving while a deployment moves its Claude accounts onto the Claude lane. The body itself is forwarded unchanged apart from the routed model; there is no cross-protocol conversion in the adapter.
 
+The adapter's request envelope currently decodes `request_id`, `stream`, `body` and `headers`; it does not implement cli-node's top-level `prompt_spec` compiler or decode the top-level `cache_ttl` field. On Magpie slots, vm2api persona presets (`official`, `official_full`, `zero`, `custom`), injected environment blocks and cache TTL are therefore not applied by this adapter. System text already present in the request body is still forwarded. Prompt behavior otherwise follows the Magpie CLI/provider defaults, so do not assume Magpie has parity with native cli-node persona or cache configuration.
+
 `GET /internal/health?slot=<id>` actively checks one slot's `/v1/models` with a 10-second cache and returns 404 for an unknown slot. `/internal/health?upstream=1` checks all slots and reports each result. A background loop refreshes slot health every 20 seconds and isolation/egress readings every 3 minutes. Failed isolation checks retry after 30 seconds with exponential backoff up to 5 minutes, independent of scrapes. Authenticated `GET /internal/metrics` exports per-slot request, inflight, outcome, upstream status, queue rejection, rest rejection, config drift, strict-isolation rejection, egress, isolation result and separate mismatch/unavailable counters. Generated Compose exposes `GET /metrics` with a separate bearer token on host loopback for Prometheus scraping. Logs include request ID, slot, backend, model and an account hash, not the account identifier.
 
 `-healthcheck` checks adapter liveness only, so one isolated slot being down does not mark the whole kernel unhealthy; `-healthcheck-slots` adds every slot. Configure the same runtime config and secret paths for the service and healthcheck. `metrics_addr` is validated as `host:port`.
+
+The slot health probe checks Magpie `/v1/models` reachability, not CLI sign-in state. A Magpie account can return 200 from `/v1/models` after its CLI login expires. In that case inference receives the upstream 401, vm2api cools only that slot for 60 seconds, and preserves the upstream error; health may still report the Magpie service as reachable.
 
 Prometheus alert rules, scrape guidance and a Grafana dashboard are in `deploy/monitoring/`. The scrape listener requires the generated bearer token and should stay on host loopback. Gateway key files and the internal token are re-read on every turn, so they can be rotated without a restart.
 
@@ -106,7 +110,7 @@ POST the Claude entries from the generated manifest to `/api/panel/vms/magpie-sl
 
 GET the same path to inspect synchronized records. Only Claude slots are accepted. Each POST is the complete slot set for the specified `worker_socket`, so include every Claude slot served by that kernel. An empty `slots` value requires `"replace": true`. Syncing another kernel socket only updates that kernel's slots. The upstream API keys stay in kernel secret files and are not copied to vm2api. This API registers the existing local kernel socket as a running scheduler slot. It does not create or start Magpie instances.
 
-Email duplicate checks also include stopped native Claude slots until they are disabled or removed. Keep upstream accounts unique across kernel instances as well. The API scopes uniqueness and removal by socket, but cannot discover duplicate accounts held by another independent service process.
+Email duplicate checks also include stopped native Claude slots until they are disabled or removed. A duplicate account found on another kernel socket in this vm2api project appears in the response `warnings`; add `"strict_accounts": true` to reject the sync with HTTP 409. The API scopes removal by socket, while account warnings compare all registered Magpie slots in this project. Keep upstream accounts unique across separately managed vm2api projects too, since those registries cannot see one another.
 
 The endpoint is administrator-only. Its socket and token paths are read by the vm2api process, so use files owned by the service account with restrictive permissions and never point them at unrelated local sockets or files.
 

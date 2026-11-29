@@ -64,6 +64,8 @@ test('Magpie errors do not become account RPM cooldowns or circuit failures', ()
     ['magpie_model_invalid', 400],
     ['magpie_key_not_allowed', 403],
     ['magpie_account_invalid', 400],
+    ['slot_required', 400],
+    ['slot_mismatch', 400],
     ['magpie_queue_timeout', 504],
   ]) {
     const policy = classifyUpstreamResult({
@@ -101,6 +103,23 @@ test('short Magpie queue/rest Retry-After retries the same isolated slot once; l
   assert.equal(long.decision.action, 'next_unit')
   assert.ok(long.cooldownUntil > Date.now())
   assert.equal(long.circuit, false)
+
+  const missingRetryAfter = classifyUpstreamResult({
+    ok: false,
+    status: 429,
+    body: { error: { code: 'magpie_queue_full', message: 'queue full' } },
+  })
+  assert.equal(missingRetryAfter.retrySameAccount, false)
+  assert.equal(missingRetryAfter.decision.action, 'next_unit')
+
+  const emptyRetryAfter = classifyUpstreamResult({
+    ok: false,
+    status: 429,
+    headers: { 'retry-after': '' },
+    body: { error: { code: 'magpie_queue_full', message: 'queue full' } },
+  })
+  assert.equal(emptyRetryAfter.retrySameAccount, false)
+  assert.equal(emptyRetryAfter.decision.action, 'next_unit')
 })
 
 test('Magpie persistent slot failures receive lane-scoped bounded cooldowns', () => {

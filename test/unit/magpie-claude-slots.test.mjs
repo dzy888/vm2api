@@ -337,11 +337,63 @@ test('Magpie sync scope is isolated by kernel socket across repeated deployments
     return response
   }
   assert.equal((await sync(first, 'slot-one')).status, 200)
-  assert.equal((await sync(second, 'slot-two')).status, 200)
+  const secondSync = await sync(second, 'slot-two')
+  assert.equal(secondSync.status, 200)
+  assert.deepEqual(secondSync.body.data.warnings, [
+    {
+      code: 'duplicate_magpie_account_cross_kernel',
+      account: 'same@example.test',
+      slot_id: 'slot-two',
+      other_slot_id: 'slot-one',
+    },
+  ])
   assert.equal(getVm(project, 'slot-one').schedulable, true)
   assert.equal(getVm(project, 'slot-two').schedulable, true)
   assert.equal(getVm(project, 'slot-one').runtime.kernel_socket, first.socketPath)
   assert.equal(getVm(project, 'slot-two').runtime.kernel_socket, second.socketPath)
+
+  const strict = setup(project, {
+    worker_socket: second.socketPath,
+    worker_token_file: second.tokenPath,
+    strict_accounts: true,
+    slots: [{ id: 'slot-three', backend: 'claude', model: 'claude/claude-sonnet-5-5', account: 'SAME@example.test' }],
+  })
+  await strict.handle(
+    { method: 'POST', url: '/api/panel/vms/magpie-slots' },
+    {},
+    new URL('http://localhost/api/panel/vms/magpie-slots'),
+  )
+  assert.equal(strict.response.status, 409)
+  assert.equal(strict.response.body.error.code, 'duplicate_magpie_account_cross_kernel')
+  assert.equal(getVm(project, 'slot-three'), null)
+
+  const removeFirstKernel = setup(project, {
+    worker_socket: first.socketPath,
+    worker_token_file: first.tokenPath,
+    replace: true,
+    slots: {},
+  })
+  await removeFirstKernel.handle(
+    { method: 'POST', url: '/api/panel/vms/magpie-slots' },
+    {},
+    new URL('http://localhost/api/panel/vms/magpie-slots'),
+  )
+  assert.equal(removeFirstKernel.response.status, 200)
+  assert.equal(getVm(project, 'slot-one').unschedulable.reason, 'magpie_slot_removed')
+
+  const migrateToThirdKernel = setup(project, {
+    worker_socket: second.socketPath,
+    worker_token_file: second.tokenPath,
+    slots: [{ id: 'slot-three', backend: 'claude', model: 'claude/claude-sonnet-5-5', account: 'same@example.test' }],
+    strict_accounts: true,
+  })
+  await migrateToThirdKernel.handle(
+    { method: 'POST', url: '/api/panel/vms/magpie-slots' },
+    {},
+    new URL('http://localhost/api/panel/vms/magpie-slots'),
+  )
+  assert.equal(migrateToThirdKernel.response.status, 200, JSON.stringify(migrateToThirdKernel.response.body))
+  assert.equal(getVm(project, 'slot-three').schedulable, true)
 })
 
 test('Magpie sync requires an explicit slots property and explicit replace for an empty manifest', async (t) => {
