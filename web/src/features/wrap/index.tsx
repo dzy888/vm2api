@@ -55,11 +55,12 @@ import {
   type KernelTarget,
 } from './queries'
 
-const KERNEL_NAMES = {
+const KERNEL_NAMES: Record<KernelId, string> = {
   'cli-node': 'cli-node',
   crag: 'CRAG',
-  'gemini-self': '自研Gemini内核',
-} as const
+  'gemini-self': '自研 Gemini 内核',
+  'crag-self': '自研 Claude 内核',
+}
 const LICENSE_LABELS: Record<CragLicenseStatus['status'], string> = {
   valid: '授权有效',
   unlicensed: '未授权',
@@ -112,6 +113,7 @@ export function WrapSamplePage() {
     'cli-node': 'latest',
     crag: 'latest',
     'gemini-self': 'latest',
+    'crag-self': 'latest',
   })
   const [drafts, setDrafts] = useState<Record<string, KernelId>>({})
   const [confirm, setConfirm] = useState<ConfirmState | null>(null)
@@ -583,7 +585,7 @@ export function WrapSamplePage() {
                   ) : null}
                 </div>
                 <div className='flex flex-wrap gap-2'>
-                  {product.id === 'gemini-self' ? null : (
+                  {product.self ? null : (
                   <Select
                     value={selectedTags[product.id]}
                     disabled={!canEdit || busy}
@@ -648,17 +650,23 @@ export function WrapSamplePage() {
                     </SelectContent>
                   </Select>
                   )}
-                  {product.id === 'gemini-self' ? (
-                    <Button
-                      className='h-11'
-                      aria-label='安装自研 Gemini 内核'
-                      disabled={!canEdit || busy}
-                      loading={installSelf.isPending}
-                      onClick={() => installSelf.mutate()}
-                    >
-                      <Download aria-hidden='true' />
-                      安装自研内核
-                    </Button>
+                  {product.self ? (
+                    product.id === 'gemini-self' ? (
+                      <Button
+                        className='h-11'
+                        aria-label='安装自研 Gemini 内核'
+                        disabled={!canEdit || busy}
+                        loading={installSelf.isPending}
+                        onClick={() => installSelf.mutate()}
+                      >
+                        <Download aria-hidden='true' />
+                        安装自研内核
+                      </Button>
+                    ) : (
+                      <span className='inline-flex h-11 items-center rounded-md border border-dashed px-3 text-base text-muted-foreground sm:text-sm'>
+                        随宿主部署 · 在槽位详情切换
+                      </span>
+                    )
                   ) : (
                   <>
                   <Button

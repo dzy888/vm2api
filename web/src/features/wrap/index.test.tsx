@@ -31,6 +31,7 @@ const state = vi.hoisted(() => ({
   hostEnabled: false,
   hostInterval: undefined as number | false | undefined,
   cragPin: undefined as { tag: string; label?: string } | null | undefined,
+  cragSelf: false,
   values: [] as unknown[],
   cursor: 0,
   buttons: [] as ButtonProps[],
@@ -104,6 +105,17 @@ vi.mock('@tanstack/react-query', async (importOriginal) => ({
                 payload_tag: 'payload-2026.11.16-crag-3.0.8',
               },
               { id: 'cli-node', paid: false, ready: true, version: '1.4.131' },
+              ...(state.cragSelf
+                ? [
+                    {
+                      id: 'crag-self',
+                      paid: false,
+                      self: true,
+                      ready: true,
+                      version: '3.1.27',
+                    },
+                  ]
+                : []),
             ],
             crag_pin: state.cragPin,
             licenses: state.licenses,
@@ -173,6 +185,7 @@ beforeEach(() => {
   state.hostEnabled = false
   state.hostInterval = undefined
   state.cragPin = { tag: 'payload-2026.11.21-crag-3.1.12' }
+  state.cragSelf = false
   state.values = []
   state.cursor = 0
   state.buttons = []
@@ -750,5 +763,13 @@ describe('one-click CRAG upgrade to the pinned payload', () => {
     const html = render(cragVm)
     expect(html).toContain('CRAGGemini')
     expect(html).toContain('宿主服务')
+  })
+
+  it('names the local Claude self kernel and hides remote pull controls', () => {
+    state.cragSelf = true
+    const html = render(cragVm)
+    expect(html).toContain('自研 Claude 内核')
+    expect(html).toContain('随宿主部署')
+    expect(html).not.toContain('undefined')
   })
 })

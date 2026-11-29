@@ -2,7 +2,7 @@ import { queryOptions } from '@tanstack/react-query'
 import type { CragLicenseStatus } from '@/types/panel-vm'
 import { ApiError, api, isApiError } from '@/lib/api'
 
-export type KernelId = 'cli-node' | 'crag' | 'gemini-self'
+export type KernelId = 'cli-node' | 'crag' | 'gemini-self' | 'crag-self'
 
 export type KernelProduct = {
   id: KernelId

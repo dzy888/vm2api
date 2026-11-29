@@ -628,7 +628,7 @@ export function validateInferenceRoutingPatch(body = {}) {
   if (Object.prototype.hasOwnProperty.call(body.inference, 'crag_kernel_version')) {
     const parsed = parseCragKernelVersionPatch(body.inference.crag_kernel_version)
     if (!parsed.ok) errors.push(parsed.error)
-    else if (!parsed.value) errors.push('inference.crag_kernel_version 必须是 v2')
+    else if (!parsed.value) errors.push('inference.crag_kernel_version 必须是 v2 或 self')
   }
   return errors
 }

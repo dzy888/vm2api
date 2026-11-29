@@ -138,7 +138,7 @@ test('crag kernel version is native v2, including a stored legacy pin', () => {
   assert.equal(patch.patch.dataplane, 'crag')
   assert.equal(patch.patch.crag_kernel_version, 'v2')
   assert.deepEqual(validateInferenceRoutingPatch({ inference: { crag_kernel_version: '' } }), [
-    'inference.crag_kernel_version 必须是 v2',
+    'inference.crag_kernel_version 必须是 v2 或 self',
   ])
 })
 
