@@ -27,8 +27,8 @@ type slotFixture struct {
 }
 
 type seenRequest struct {
-	key, account, model, session string
-	body                         map[string]json.RawMessage
+	key, auth, path, account, model, session, beta string
+	body                                           map[string]json.RawMessage
 }
 
 func newSlotFixture(t *testing.T) *slotFixture {
@@ -42,7 +42,7 @@ func newSlotFixture(t *testing.T) *slotFixture {
 			var model string
 			_ = json.Unmarshal(body["model"], &model)
 			fixture.mu.Lock()
-			fixture.seen[name] = append(fixture.seen[name], seenRequest{key: r.Header.Get("X-Goog-Api-Key"), account: r.Header.Get("X-Magpie-Account"), model: model, session: r.Header.Get("X-Magpie-Session"), body: body})
+			fixture.seen[name] = append(fixture.seen[name], seenRequest{key: r.Header.Get("X-Goog-Api-Key"), auth: r.Header.Get("Authorization"), path: r.URL.Path, account: r.Header.Get("X-Magpie-Account"), model: model, session: r.Header.Get("X-Magpie-Session"), beta: r.Header.Get("anthropic-beta"), body: body})
 			failed := fixture.fail[name]
 			fixture.mu.Unlock()
 			if failed {
@@ -51,6 +51,19 @@ func newSlotFixture(t *testing.T) *slotFixture {
 				return
 			}
 			w.Header().Set("Content-Type", "application/json")
+			if r.URL.Path == "/v1/messages" {
+				var stream bool
+				_ = json.Unmarshal(body["stream"], &stream)
+				if !stream {
+					_, _ = io.WriteString(w, `{"type":"message","role":"assistant","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn"}`)
+					return
+				}
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = io.WriteString(w, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\"}}\n\n")
+				_, _ = io.WriteString(w, "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n")
+				_, _ = io.WriteString(w, "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+				return
+			}
 			if strings.Contains(r.URL.Path, "streamGenerateContent") {
 				w.Header().Set("Content-Type", "text/event-stream")
 				_, _ = io.WriteString(w, "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"ok\"}]},\"finishReason\":\"STOP\"}]}\n\n")
@@ -97,21 +110,177 @@ func slotRequest(kernel *Kernel, slot, requestID, body string) *httptest.Respons
 
 func TestSlotsRouteToTheirOwnOriginKeyAndAccount(t *testing.T) {
 	f := newSlotFixture(t)
-	body := `{"request_id":"r1","stream":false,"body":{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}}`
-	for _, id := range []string{"slot-agy", "slot-claude"} {
-		if res := slotRequest(f.kernel, id, "r1", body); res.Code != http.StatusOK {
-			t.Fatalf("%s: status=%d body=%s", id, res.Code, res.Body.String())
-		}
+	geminiBody := `{"request_id":"r1","stream":false,"body":{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}}`
+	// A Claude Code account is addressed with Anthropic Messages, a Gemini
+	// account with Gemini contents; each keeps its own origin, key and account.
+	anthropicBody := `{"request_id":"r1","stream":false,"body":{"model":"claude-ignored","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}}`
+	if res := slotRequest(f.kernel, "slot-agy", "r1", geminiBody); res.Code != http.StatusOK {
+		t.Fatalf("agy: status=%d body=%s", res.Code, res.Body.String())
+	}
+	if res := slotRequest(f.kernel, "slot-claude", "r1", anthropicBody); res.Code != http.StatusOK {
+		t.Fatalf("claude: status=%d body=%s", res.Code, res.Body.String())
 	}
 	if len(f.seen["agy"]) != 1 || len(f.seen["claude"]) != 1 {
 		t.Fatalf("requests crossed origins: %+v", f.seen)
 	}
-	if got := f.seen["agy"][0]; got.key != "agy-key" || got.account != "agy@example.test" || got.model != "agy-cli/gemini-4-flash" {
+	if got := f.seen["agy"][0]; got.key != "agy-key" || got.account != "agy@example.test" || got.model != "agy-cli/gemini-4-flash" || got.path != "/v1beta/models/agy-cli/gemini-4-flash:generateContent" {
 		t.Fatalf("agy route leaked or mismatched: %+v", got)
 	}
-	if got := f.seen["claude"][0]; got.key != "claude-key" || got.account != "claude@example.test" || got.model != "claude/claude-sonnet-5-5" {
+	if got := f.seen["claude"][0]; got.auth != "Bearer claude-key" || got.key != "" || got.account != "claude@example.test" || got.model != "claude/claude-sonnet-5-5" || got.path != "/v1/messages" {
 		t.Fatalf("claude route leaked or mismatched: %+v", got)
 	}
+}
+
+func TestInternalHealthSelectsSlotFromWorkerHeader(t *testing.T) {
+	f := newSlotFixture(t)
+	f.kernel.setHealth("slot-claude", "")
+	req := httptest.NewRequest(http.MethodGet, "/internal/health", nil)
+	req.Header.Set("X-Kin-Internal-Token", string(f.kernel.token))
+	req.Header.Set("X-Craggemini-Account", "slot-claude")
+	res := httptest.NewRecorder()
+	f.kernel.ServeHTTP(res, req)
+	if res.Code != http.StatusOK {
+		t.Fatalf("health status=%d body=%s", res.Code, res.Body.String())
+	}
+	var body map[string]any
+	if err := json.Unmarshal(res.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if body["slot"] != "slot-claude" || body["ready"] != true {
+		t.Fatalf("health did not identify requested slot: %v", body)
+	}
+	if body["classifier_request_context"] != true || body["count_tokens_v1"] != true {
+		t.Fatalf("per-slot health omitted supported capabilities: %v", body)
+	}
+}
+
+func TestInternalHealthAdvertisesClassifierAndCountTokensSupport(t *testing.T) {
+	f := newSlotFixture(t)
+	req := httptest.NewRequest(http.MethodGet, "/internal/health", nil)
+	req.Header.Set("X-Kin-Internal-Token", string(f.kernel.token))
+	res := httptest.NewRecorder()
+	f.kernel.ServeHTTP(res, req)
+	var body map[string]any
+	if err := json.Unmarshal(res.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if body["classifier_request_context"] != true || body["count_tokens_v1"] != true {
+		t.Fatalf("kernel health omitted supported capabilities: %v", body)
+	}
+}
+
+func TestAnthropicCountTokensRoutesToMagpieAndReturnsJSON(t *testing.T) {
+	f := newSlotFixture(t)
+	var upstreamPath string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamPath = r.URL.Path
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"input_tokens":17}`)
+	}))
+	t.Cleanup(upstream.Close)
+	slot := f.kernel.config.Slots["slot-claude"]
+	slot.BaseURL, slot.baseURL = upstream.URL, mustURL(t, upstream.URL)
+	f.kernel.config.Slots["slot-claude"] = slot
+	req := httptest.NewRequest(http.MethodPost, "/internal/v1/messages/count_tokens", strings.NewReader(
+		`{"request_id":"count-1","stream":false,"body":{"model":"claude-sonnet-5-5","messages":[{"role":"user","content":"hi"}]}}`,
+	))
+	req.Header.Set("X-Kin-Internal-Token", string(f.kernel.token))
+	req.Header.Set("X-Craggemini-Account", "slot-claude")
+	res := httptest.NewRecorder()
+	f.kernel.ServeHTTP(res, req)
+	if res.Code != http.StatusOK || upstreamPath != "/v1/messages/count_tokens" || res.Body.String() != `{"input_tokens":17}` {
+		t.Fatalf("status=%d path=%q body=%s", res.Code, upstreamPath, res.Body.String())
+	}
+}
+
+func TestAnthropicTurnsStreamToAndFromTheClaudeProtocol(t *testing.T) {
+	f := newSlotFixture(t)
+	body := `{"request_id":"req-9","stream":true,"headers":{"session-id":"sess-9","anthropic-beta":"context-1m-2025-08-07"},"body":{"model":"anything","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}}`
+	res := slotRequest(f.kernel, "slot-claude", "req-9", body)
+	if res.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", res.Code, res.Body.String())
+	}
+	if !strings.Contains(res.Body.String(), "message_stop") {
+		t.Fatalf("stream was not forwarded: %s", res.Body.String())
+	}
+	got := f.seen["claude"][0]
+	if got.path != "/v1/messages" || got.auth != "Bearer claude-key" || got.session != "sess-9" || got.model != "claude/claude-sonnet-5-5" || got.beta != "context-1m-2025-08-07" {
+		t.Fatalf("anthropic hop mismatched: %+v", got)
+	}
+	var stream bool
+	if err := json.Unmarshal(got.body["stream"], &stream); err != nil || !stream {
+		t.Fatalf("upstream body stream=%q err=%v", got.body["stream"], err)
+	}
+	if f.kernel.metricsForSlot("slot-claude").ok.Load() != 1 {
+		t.Fatalf("a complete Anthropic stream was not counted as a successful turn")
+	}
+}
+
+func TestAnthropicStreamJSONErrorPreservesStatusAndBody(t *testing.T) {
+	f := newSlotFixture(t)
+	const payload = `{"type":"error","error":{"type":"api_error","code":"magpie_queue_full","message":"busy"}}`
+	limited := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Retry-After", "1")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = io.WriteString(w, payload)
+	}))
+	t.Cleanup(limited.Close)
+	slot := f.kernel.config.Slots["slot-claude"]
+	slot.BaseURL, slot.baseURL = limited.URL, mustURL(t, limited.URL)
+	f.kernel.config.Slots["slot-claude"] = slot
+	body := `{"request_id":"req-limited","stream":true,"body":{"max_tokens":16,"messages":[{"role":"user","content":"hi"}]}}`
+	res := slotRequest(f.kernel, "slot-claude", "req-limited", body)
+	if res.Code != http.StatusTooManyRequests {
+		t.Fatalf("status=%d body=%s", res.Code, res.Body.String())
+	}
+	if got := res.Header().Get("Content-Type"); !strings.Contains(got, "application/json") {
+		t.Fatalf("content type=%q", got)
+	}
+	if got := res.Header().Get("Retry-After"); got != "1" {
+		t.Fatalf("retry-after=%q", got)
+	}
+	if got := res.Body.String(); got != payload {
+		t.Fatalf("JSON error body was altered: %q", got)
+	}
+}
+
+func TestAnthropicStreamWithoutMessageStopFails(t *testing.T) {
+	f := newSlotFixture(t)
+	truncated := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "event: message_start\ndata: {\"type\":\"message_start\"}\n\n")
+	}))
+	t.Cleanup(truncated.Close)
+	slot := f.kernel.config.Slots["slot-claude"]
+	slot.BaseURL, slot.baseURL = truncated.URL, mustURL(t, truncated.URL)
+	f.kernel.config.Slots["slot-claude"] = slot
+	body := `{"request_id":"req-10","stream":true,"body":{"max_tokens":16,"messages":[{"role":"user","content":"hi"}]}}`
+	res := slotRequest(f.kernel, "slot-claude", "req-10", body)
+	if !strings.Contains(res.Body.String(), "magpie_stream_incomplete") {
+		t.Fatalf("truncated Anthropic stream was not reported: %s", res.Body.String())
+	}
+	if f.kernel.metricsForSlot("slot-claude").failed.Load() != 1 {
+		t.Fatalf("a truncated Anthropic stream was not counted as a failed turn")
+	}
+}
+
+func TestAnthropicTurnsNeedAClaudeSlot(t *testing.T) {
+	f := newSlotFixture(t)
+	body := `{"request_id":"r","stream":false,"body":{"max_tokens":16,"messages":[{"role":"user","content":"hi"}]}}`
+	res := slotRequest(f.kernel, "slot-agy", "r", body)
+	if res.Code != http.StatusBadRequest || !strings.Contains(res.Body.String(), "magpie_protocol_mismatch") {
+		t.Fatalf("status=%d body=%s", res.Code, res.Body.String())
+	}
+}
+
+func mustURL(t *testing.T, raw string) *url.URL {
+	t.Helper()
+	parsed, err := url.Parse(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return parsed
 }
 
 func TestUnknownSlotIsNotDynamicallyRouted(t *testing.T) {

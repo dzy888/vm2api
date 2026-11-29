@@ -17,6 +17,7 @@ import { headerHardBlocked, listQuotaFromHeaders } from '../pool/quota-window.mj
 import {
   evaluateCredentialEligibility,
   evaluateProxySync,
+  isMagpieRuntimeSlot,
   isCredentialRuntimeBlocked,
   slotHasBoundProxy,
 } from '../pool/schedule-eligibility.mjs'
@@ -82,12 +83,15 @@ export function claudeNodeGate({
   now = Date.now(),
 } = {}) {
   if (!vm) return null
+  const magpieRuntime = isMagpieRuntimeSlot(vm)
   // PS238 checkEligibility: accounts row disabled.
   if (account && account.status && account.status !== 'active') return 'account_disabled'
-  // schedule-eligibility evaluateSlotGate: SOCKS is mandatory.
-  if (!slotHasBoundProxy(vm)) return 'proxy_required'
-  const sync = evaluateProxySync({ vm, workerProxyEndpoint, egressMode })
-  if (!sync.ok) return sync.reason
+  // Magpie owns the upstream proxy and egress for managed runtime slots.
+  if (!magpieRuntime) {
+    if (!slotHasBoundProxy(vm)) return 'proxy_required'
+    const sync = evaluateProxySync({ vm, workerProxyEndpoint, egressMode })
+    if (!sync.ok) return sync.reason
+  }
   if (kernelFaulted) return 'kernel_faulted'
   const dataPath = vmNodeDataPath(vm)
   const workerStatus = health === undefined ? null : health

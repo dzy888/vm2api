@@ -4,8 +4,10 @@ import {
   FailoverRunner as RawFailoverRunner,
   opaque429Tracker,
   sessionCircuitDedupe,
+  vmTimeoutTracker,
 } from '../../src/lib/pool/failover-runner.mjs'
 import { SchedulerApiError } from '../../src/lib/transport/scheduler-client.mjs'
+import { kernelFaults } from '../../src/lib/transport/rust-kernel-client.mjs'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -339,6 +341,20 @@ function success(text = 'ok') {
     },
   }
 }
+
+test('a verified Magpie turn clears a stale kernel fault and silent-timeout counter', () => {
+  const vmId = 'magpie-healthy-after-timeout'
+  kernelFaults.set(vmId, 'consecutive_timeouts: stale')
+  vmTimeoutTracker.recordTimeout(vmId)
+  const runner = new RawFailoverRunner({ scheduler: {} })
+  runner.noteUnitHealth(
+    { vmId, vm: { id: vmId, magpie_slot: 'slot-a' }, accountId: 'magpie:a@example.test' },
+    { scope: 'success', action: 'complete' },
+    success(),
+  )
+  assert.equal(kernelFaults.has(vmId), false)
+  assert.equal(vmTimeoutTracker.counts.has(vmId), false)
+})
 
 test('slot OAuth load failure skips the bad VM without retrying or parking its account', async () => {
   const scheduler = new Scheduler([candidate(1), candidate(2)])
@@ -2824,6 +2840,22 @@ test('a quarantined session is not counted toward the per-VM kernel circuit', as
   const { send } = poisonHarness()
   for (let i = 0; i < 6; i += 1) await send(turnBody())
   assert.ok((vmTimeoutTracker.counts.get('vm-01')?.count || 0) < 3, 'refused requests never reach the tracker')
+})
+
+test('verified Magpie success clears a kernel timeout fault even though watchdog skips that runtime', () => {
+  vmTimeoutTracker.reset()
+  const id = 'magpie-healthy-after-timeout'
+  kernelFaults.set(id, 'consecutive_timeouts: stale')
+  vmTimeoutTracker.recordTimeout(id)
+  const runner = new RawFailoverRunner({ scheduler: {} })
+  runner.noteUnitHealth(
+    { vmId: id, vm: { id, magpie_slot: 'slot-a' }, accountId: 'magpie:a@example.test' },
+    { scope: 'success', action: 'complete' },
+    success(),
+  )
+  assert.equal(kernelFaults.has(id), false)
+  assert.equal(vmTimeoutTracker.counts.has(id), false)
+  vmTimeoutTracker.reset()
 })
 
 // --- per-VM size ceiling in the runner --------------------------------------

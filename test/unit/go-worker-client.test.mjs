@@ -515,6 +515,42 @@ async function fixture(handler) {
   }
 }
 
+unixTest('Magpie worker health probe sends the managed slot selector', async (t) => {
+  let seenSlot = null
+  const fx = await fixture((req, res) => {
+    seenSlot = req.headers['x-craggemini-account']
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({ ok: true, ready: true, slot: seenSlot }))
+  })
+  t.after(() => fx.close())
+  fx.exec.vm.magpie_slot = 'slot-claude'
+  const health = await workerHealth(fx.exec)
+  assert.equal(seenSlot, 'slot-claude')
+  assert.equal(health.ok, true)
+  assert.equal(health.slot, 'slot-claude')
+})
+
+unixTest('Magpie Claude queue errors preserve status and code for caller failover', async (t) => {
+  let seenSlot = null
+  const fx = await fixture((req, res) => {
+    seenSlot = req.headers['x-craggemini-account']
+    res.writeHead(429, { 'content-type': 'application/json', 'retry-after': '1' })
+    res.end(JSON.stringify({ type: 'error', error: { type: 'api_error', code: 'magpie_queue_full', message: 'busy' } }))
+  })
+  t.after(() => fx.close())
+  fx.exec.vm.magpie_slot = 'slot-claude'
+  const result = await streamGoWorker({
+    exec: fx.exec,
+    body: { model: 'claude-sonnet-5-5', stream: true, messages: [{ role: 'user', content: 'hi' }] },
+    onEvent() {},
+  })
+  assert.equal(seenSlot, 'slot-claude')
+  assert.equal(result.ok, false)
+  assert.equal(result.status, 429)
+  assert.equal(result.body.error.code, 'magpie_queue_full')
+  assert.equal(result.headers['retry-after'], '1')
+})
+
 function writeData(res, event) {
   res.write(`data: ${JSON.stringify(event)}\n\n`)
 }

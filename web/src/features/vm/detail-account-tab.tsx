@@ -168,7 +168,16 @@ export function VmAccountTab(props: VmAccountTabProps) {
                   {fmtExpiresAt(vm.chatgpt_subscription_active_until)}
                 </Field>
               ) : null}
-              {credType === 'apikey' ? (
+              {credType === 'magpie' ? (
+                <>
+                  <Field label='上游账号' compact>
+                    <span className='font-mono text-xs break-all'>{vm.magpie_account || '—'}</span>
+                  </Field>
+                  <Field label='Magpie 模型' compact>
+                    <span className='font-mono text-xs break-all'>{vm.magpie_model || '—'}</span>
+                  </Field>
+                </>
+              ) : credType === 'apikey' ? (
                 <Field label='Key' compact>
                   {vm.has_token ? '已写入' : '—'}
                 </Field>
@@ -185,7 +194,7 @@ export function VmAccountTab(props: VmAccountTabProps) {
                   </Field>
                 </>
               )}
-              {gpt ? null : (
+              {gpt || credType === 'magpie' ? null : (
                 <Field label='上游认证' compact>
                   <div className='flex items-center gap-1'>
                     <span>{authSchemeLabel(authSchemeOf(vm))}</span>
@@ -198,8 +207,10 @@ export function VmAccountTab(props: VmAccountTabProps) {
                   </div>
                 </Field>
               )}
-              <Field label={gpt ? 'ChatGPT 账号' : 'UUID'} compact>
-                {gpt ? (
+              <Field label={credType === 'magpie' ? '上游账号' : gpt ? 'ChatGPT 账号' : 'UUID'} compact>
+                {credType === 'magpie' ? (
+                  <span className='font-mono text-xs break-all'>{vm.magpie_account || '—'}</span>
+                ) : gpt ? (
                   // 详情面管理员审阅用：完整邮箱，不做脱敏
                   <span className='text-sm break-all'>
                     {slotRawEmail(vm) ||
@@ -211,12 +222,12 @@ export function VmAccountTab(props: VmAccountTabProps) {
                   </span>
                 )}
               </Field>
-              <Field label='Org' compact>
-                <span className='font-mono text-xs'>
-                  {String(vm.org_uuid || '—')}
-                </span>
-              </Field>
-              {gpt ? null : (
+              {credType === 'magpie' ? null : (
+                <Field label='Org' compact>
+                  <span className='font-mono text-xs'>{String(vm.org_uuid || '—')}</span>
+                </Field>
+              )}
+              {gpt || credType === 'magpie' ? null : (
                 <Field label='来源' compact>
                   {String(vm.oauth_source || '—')}
                 </Field>
@@ -335,7 +346,7 @@ export function VmAccountTab(props: VmAccountTabProps) {
         </div>
       </div>
 
-      {gpt || !perms.admin ? null : officialCc ? (
+      {gpt || credType === 'magpie' || !perms.admin ? null : officialCc ? (
         <OfficialCcCard
           vmId={id}
           blockedReason={remote ? REMOTE_UNSUPPORTED_TEXT : ''}

@@ -107,6 +107,7 @@ export function bookedMiB(vm, routing, policy) {
 export function bookedByMachine(vms, routing, policy) {
   const out = new Map()
   for (const vm of vms || []) {
+    if (vm?.magpie_slot) continue
     const key = vm?.node_id ? String(vm.node_id) : LOCAL_PLACEMENT
     out.set(key, (out.get(key) || 0) + bookedMiB(vm, routing, policy))
   }

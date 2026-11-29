@@ -327,6 +327,14 @@ export function validateKernelTargets(projectRoot, targets) {
     if (!vm || vm.id !== target.id) {
       return { ok: false, status: 404, code: 'vm_not_found', error: '所选虚拟机不存在' }
     }
+    if (vm.magpie_slot) {
+      return {
+        ok: false,
+        status: 409,
+        code: 'magpie_runtime_external',
+        error: 'Magpie 槽由外部内核管理，不能安装或更新 vm2api 内核',
+      }
+    }
   }
   return { ok: true }
 }

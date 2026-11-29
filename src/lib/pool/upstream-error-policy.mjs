@@ -525,6 +525,16 @@ function classifyUpstreamResultRaw(
   const reset = resetFromHeaders(result.headers, now)
 
   const hay = `${code} ${message} ${workerCode}`
+  if (result.magpie_slot && status === 401) {
+    return {
+      scope: 'slot',
+      action: 'continue-and-cooldown',
+      reason: code || workerCode || 'magpie_auth_failed',
+      cooldownUntil: now + 60_000,
+      retrySameAccount: false,
+      circuit: false,
+    }
+  }
   if (code === 'license_crag_host_over_quota' && result.upstreamExecutions === 0 && !result.committed) {
     return continueWithoutCooldown({ scope: 'worker', reason: code, retrySameAccount: false })
   }
@@ -552,6 +562,51 @@ function classifyUpstreamResultRaw(
       reason: code || workerCode,
       cooldownUntil: null,
       retrySameAccount: false,
+    }
+  }
+  const magpieCode = String(result?.body?.error?.code || result?.code || '')
+  if (
+    /^(?:magpie_(?:kernel_unavailable|kernel_config_managed|backend_not_allowed|model_invalid|key_not_allowed|account_invalid|queue_full|account_resting|slot_unavailable|slot_key_unavailable|key_unavailable|slot_not_configured|slot_config_invalid|slot_isolation_failed|protocol_mismatch|queue_timeout)|slot_(?:required|mismatch))$/.test(
+      magpieCode,
+    )
+  ) {
+    const retryAfterHeader = header(result.headers, 'retry-after')
+    const retryAfterSeconds = Number(retryAfterHeader)
+    const retryAfterAt = Number.isFinite(retryAfterSeconds)
+      ? now + retryAfterSeconds * 1000
+      : Date.parse(String(retryAfterHeader || ''))
+    const retrySameAccount =
+      ['magpie_queue_full', 'magpie_account_resting'].includes(magpieCode) &&
+      Number.isFinite(retryAfterAt) &&
+      retryAfterAt >= now &&
+      retryAfterAt - now <= 5000
+    const retryAfterCooldown =
+      magpieCode === 'magpie_account_resting' && Number.isFinite(retryAfterAt) && retryAfterAt > now
+        ? retryAfterAt
+        : null
+    const slotCooldownMs = {
+      magpie_slot_unavailable: 60_000,
+      magpie_slot_key_unavailable: 300_000,
+      magpie_key_unavailable: 300_000,
+      magpie_slot_not_configured: 60_000,
+      magpie_slot_config_invalid: 300_000,
+      magpie_slot_isolation_failed: 300_000,
+      magpie_kernel_unavailable: 60_000,
+      magpie_kernel_config_managed: 300_000,
+      magpie_backend_not_allowed: 300_000,
+      magpie_model_invalid: 300_000,
+      magpie_key_not_allowed: 300_000,
+      magpie_account_invalid: 60_000,
+    }
+    const cooldownUntil = retryAfterCooldown || (slotCooldownMs[magpieCode] ? now + slotCooldownMs[magpieCode] : null)
+    const effectiveCooldownUntil = retrySameAccount ? null : cooldownUntil
+    return {
+      scope: 'slot',
+      action: effectiveCooldownUntil ? 'continue-and-cooldown' : 'continue',
+      reason: magpieCode,
+      cooldownUntil: effectiveCooldownUntil,
+      retrySameAccount,
+      circuit: false,
     }
   }
   // The caller is a third-party client and the seat has no extra usage.

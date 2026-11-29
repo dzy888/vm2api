@@ -814,6 +814,11 @@ export class FailoverRunner {
 
   noteUnitHealth(selected, policy, result, { sessionKey = null } = {}) {
     const circuit = this.scheduler?.unitCircuit
+    const vmId = selected?.vmId
+    if (selected?.vm?.magpie_slot && verifiedSuccess(result)) {
+      kernelFaults.delete(vmId)
+      vmTimeoutTracker.reset(vmId)
+    }
     if (circuit && selected?.accountId) {
       if (policy?.circuit) {
         if (countsTowardCircuit(policy, sessionKey, selected.accountId)) circuit.recordFailure(selected.accountId)
@@ -823,7 +828,6 @@ export class FailoverRunner {
       } else circuit.releaseProbe?.(selected.accountId)
     }
 
-    const vmId = selected?.vmId
     if (vmId && result?.clusterDeliveryUnconfirmed !== true) {
       if (verifiedSuccess(result)) {
         vmTimeoutTracker.recordSuccess(vmId)
@@ -1553,6 +1557,7 @@ export class FailoverRunner {
           noteHop(result)
           if (result) {
             result.committed = result.committed || committed
+            if (selected?.vm?.magpie_slot) result.magpie_slot = selected.vm.magpie_slot
             if (result.attemptStartedAt == null) result.attemptStartedAt = attemptStarted
             if (result.attemptResetGenerations == null && attemptResetGenerations) {
               result.attemptResetGenerations = attemptResetGenerations

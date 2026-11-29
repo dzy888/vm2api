@@ -52,6 +52,23 @@ test('fleet roll reloads then collects every target', async () => {
   fs.rmSync(root, { recursive: true, force: true })
 })
 
+test('fleet update reports Magpie lanes as skipped, not failed', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-fleet-magpie-'))
+  writeSlot(root, 'slot-magpie', {
+    magpie_slot: 'slot-a',
+    magpie_account: 'a@example.test',
+    runtime_type: 'magpie-kernel',
+    runtime: { type: 'magpie-kernel', kernel_socket: '/run/kernel.sock' },
+  })
+  const report = await runFleetUpdate(root, { action: 'roll' })
+  assert.equal(report.total, 1)
+  assert.equal(report.ok_count, 1)
+  assert.equal(report.skipped_count, 1)
+  assert.equal(report.failed_count, 0)
+  assert.equal(report.items[0].skip_reason, 'external_magpie_kernel')
+  fs.rmSync(root, { recursive: true, force: true })
+})
+
 test('fleet reload awaits engine-aware runtime and passes routing', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-fleet-rust-'))
   writeSlot(root, 'vm-13', { inference_engine: 'rust' })

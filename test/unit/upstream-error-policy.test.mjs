@@ -48,6 +48,98 @@ test('CRAG host capacity rejections stop without an account or egress cooldown',
   }
 })
 
+test('Magpie errors do not become account RPM cooldowns or circuit failures', () => {
+  for (const [code, status] of [
+    ['magpie_queue_full', 429],
+    ['magpie_account_resting', 429],
+    ['magpie_slot_unavailable', 503],
+    ['magpie_slot_key_unavailable', 503],
+    ['magpie_slot_not_configured', 404],
+    ['magpie_slot_config_invalid', 500],
+    ['magpie_slot_isolation_failed', 503],
+    ['magpie_kernel_unavailable', 503],
+    ['magpie_protocol_mismatch', 400],
+    ['magpie_kernel_config_managed', 400],
+    ['magpie_backend_not_allowed', 403],
+    ['magpie_model_invalid', 400],
+    ['magpie_key_not_allowed', 403],
+    ['magpie_account_invalid', 400],
+    ['magpie_queue_timeout', 504],
+  ]) {
+    const policy = classifyUpstreamResult({
+      ok: false,
+      status,
+      body: { type: 'error', error: { type: 'api_error', code, message: code } },
+    })
+    assert.ok(['continue', 'continue-and-cooldown'].includes(policy.action), code)
+    assert.equal(policy.scope, 'slot', code)
+    assert.equal(policy.reason, code)
+    assert.equal(policy.action === 'continue-and-cooldown', Number(policy.cooldownUntil) > Date.now())
+    assert.equal(policy.circuit, false)
+  }
+})
+
+test('short Magpie queue/rest Retry-After retries the same isolated slot once; longer rests switch slots', () => {
+  const short = classifyUpstreamResult({
+    ok: false,
+    status: 429,
+    headers: { 'retry-after': '1' },
+    body: { error: { code: 'magpie_queue_full', message: 'queue full' } },
+  })
+  assert.equal(short.retrySameAccount, true)
+  assert.equal(short.decision.action, 'retry_same')
+  assert.equal(short.cooldownUntil, null)
+  assert.equal(short.circuit, false)
+
+  const long = classifyUpstreamResult({
+    ok: false,
+    status: 429,
+    headers: { 'retry-after': '30' },
+    body: { error: { code: 'magpie_account_resting', message: 'resting' } },
+  })
+  assert.equal(long.retrySameAccount, false)
+  assert.equal(long.decision.action, 'next_unit')
+  assert.ok(long.cooldownUntil > Date.now())
+  assert.equal(long.circuit, false)
+})
+
+test('Magpie persistent slot failures receive lane-scoped bounded cooldowns', () => {
+  const now = Date.now()
+  const unavailable = classifyUpstreamResult(
+    {
+      ok: false,
+      status: 503,
+      body: { error: { code: 'magpie_slot_unavailable', message: 'connection failed' } },
+    },
+    { now },
+  )
+  assert.equal(unavailable.scope, 'slot')
+  assert.equal(unavailable.action, 'continue-and-cooldown')
+  assert.equal(unavailable.cooldownUntil, now + 60_000)
+  assert.equal(unavailable.circuit, false)
+})
+
+test('Magpie 401 keeps upstream auth errors slot-scoped instead of invalidating local OAuth', () => {
+  const now = Date.now()
+  const policy = classifyUpstreamResult(
+    {
+      ok: false,
+      status: 401,
+      magpie_slot: 'slot-claude',
+      body: {
+        type: 'error',
+        error: { type: 'authentication_error', code: 'oauth_revoked', message: 'upstream rejected' },
+      },
+    },
+    { now },
+  )
+  assert.equal(policy.scope, 'slot')
+  assert.equal(policy.action, 'continue-and-cooldown')
+  assert.equal(policy.reason, 'oauth_revoked')
+  assert.equal(policy.cooldownUntil, now + 60_000)
+  assert.equal(policy.circuit, false)
+})
+
 test('a locally rejected CRAG quota hop can move to another slot without cooling down', () => {
   const code = 'license_crag_host_over_quota'
   const rejected = {

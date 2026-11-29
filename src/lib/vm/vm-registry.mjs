@@ -89,7 +89,7 @@ export function summarizeVm(vm, projectRoot = null, routing = null) {
     name: vm.name,
     status: vm.status || 'unknown',
     kernel: vm.kernel || null,
-    runtime_type: runtimeKind(vm),
+    runtime_type: vm.magpie_slot ? 'magpie-kernel' : runtimeKind(vm),
     migration_pending: ['running', 'needs_attention'].includes(vm.slot_migration?.status),
     machine: vm.machine || null,
     inference_engine: vm.inference_engine || null,
@@ -117,9 +117,12 @@ export function summarizeVm(vm, projectRoot = null, routing = null) {
     note: vm.note || null,
     platform: kind.platform,
     family: kind.family,
+    magpie_slot: vm.magpie_slot || null,
+    magpie_account: vm.magpie_account || null,
+    magpie_model: vm.magpie_model || null,
     codex_kernel: kind.kind === 'codex',
     email: kind.kind === 'codex' ? codex?.email || vm.email || null : vm.claude?.email || vm.email || null,
-    account_uuid: kind.kind === 'codex' ? null : vm.claude?.account_uuid || null,
+    account_uuid: kind.kind === 'codex' ? null : vm.claude?.account_uuid || vm.account_uuid || null,
     org_uuid: kind.kind === 'codex' ? codex?.chatgpt_account_id || null : vm.claude?.org_uuid || null,
     has_token: kind.kind === 'codex' ? !!codex?.has_token : hasAccessPresence(vm.claude),
     expires_at: kind.kind === 'codex' ? codex?.expires_at || null : vm.claude?.expires_at || null,
@@ -200,7 +203,7 @@ export function summarizeVm(vm, projectRoot = null, routing = null) {
     proxy_id: vm.proxy?.id || null,
     proxy_cli_enabled: !!vm.proxy_cli_enabled,
     created_at: vm.created_at || null,
-    runtime: vm.runtime || null,
+    runtime: vm.magpie_slot ? { type: 'magpie-kernel' } : vm.runtime || null,
     ip: vm.runtime?.ip || null,
     pid: vm.runtime?.pid || null,
     container: vm.runtime?.container || null,
@@ -555,6 +558,8 @@ export function vmHasClaudeCredential(vm) {
  */
 export function vmHasSchedulableCredential(vm, projectRoot = null) {
   if (!vm) return false
+  if (typeof vm.magpie_slot === 'string' && vm.magpie_slot && vm.magpie_account && vm.runtime?.kernel_socket)
+    return true
   if (!isCodexVm(vm)) {
     if (!vmHasClaudeCredential(vm)) return false
     // An expired access token with a recorded refresh failure is not a live

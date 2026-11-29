@@ -157,6 +157,9 @@ export function peekRustHealth(exec, ttlMs, now = Date.now()) {
 
 export function resolveHopEngine(vm, _routing = {}, { rustReady = null, binPath = null } = {}) {
   const wanted = 'rust'
+  if (vm?.magpie_slot) {
+    return { engine: 'rust', wanted, reason: 'external_magpie_kernel', fallback: false }
+  }
   // A baked slot image carries its own kernel; the host binary only matters for local mounts.
   const bin = slotHost(vm).bakedKernel ? 'image' : binPath != null ? String(binPath).trim() : kernelBinPath()
   if (rustReady === true) {
@@ -202,9 +205,10 @@ function credentialEnsureFailure(result, ensured) {
   const rawError = ensured?.error
   const error = rawError && typeof rawError === 'object' ? rawError : {}
   const blob = `${error.code || ''} ${error.message || ''} ${typeof rawError === 'string' ? rawError : ''}`
-  const fatal = /invalid_grant|oauth_revoked|token has been revoked|token_revoked|invalidated oauth token|refresh_token_missing/i.test(
-    blob,
-  )
+  const fatal =
+    /invalid_grant|oauth_revoked|token has been revoked|token_revoked|invalidated oauth token|refresh_token_missing/i.test(
+      blob,
+    )
   const revoked = /token has been revoked|token_revoked|invalidated oauth token|oauth_revoked/i.test(blob)
   return {
     ...result,
@@ -242,7 +246,7 @@ async function prepareRust(exec, { ensure, routing, slotWaitMs, slotWaitDeadline
     clearRustHealthCache(cacheKey(exec))
     return CLUSTER_RECONNECTING
   }
-  if (exec?.homeDir && slotHost(exec.vm).kind === 'local' && !isCrsMock()) {
+  if (!exec?.vm?.magpie_slot && exec?.homeDir && slotHost(exec.vm).kind === 'local' && !isCrsMock()) {
     const expectsOAuth =
       credentialModeOfVm(exec.vm) === CREDENTIAL_OAUTH && hasCredentialPresence(exec.vm?.claude || {})
     try {
@@ -499,6 +503,7 @@ async function runHop({ mode, opts }) {
       !opts.signal?.aborted &&
       !isClientCancelledResult(result) &&
       result.clusterDeliveryUnconfirmed !== true &&
+      !sendOpts.exec?.vm?.magpie_slot &&
       isNeedsRefreshResult(result)
     ) {
       const rejection = await checkRustInferenceAdmission(sendOpts)

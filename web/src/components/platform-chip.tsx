@@ -107,6 +107,7 @@ const LANE_CLASS: Record<CredEndpoint, string> = {
   oauth:
     'border-[color:var(--tier-pro-border)] bg-[color:var(--tier-pro-badge-bg)] text-[color:var(--tier-pro-fg)]',
   api: 'border-[color:var(--lane-api-border)] bg-[color:var(--lane-api-bg)] text-[color:var(--lane-api-fg)]',
+  magpie: 'border-sky-500/40 bg-sky-500/10 text-sky-700 dark:text-sky-300',
   none: 'border-border/70 text-muted-foreground',
 }
 

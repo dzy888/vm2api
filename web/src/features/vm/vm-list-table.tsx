@@ -335,7 +335,7 @@ function QuotaCell({
   const t = windowTiming(w, now)
   const full = w.pct >= 100
   const hot = w.pct >= 90
-  const left = vm.has_token ? resetCountdown(w.reset, now) : null
+  const left = vm.has_token && !vm.magpie_slot ? resetCountdown(w.reset, now) : null
   const eta = full ? (left ? `${left}恢复` : '已满') : left || '未开窗'
   return (
     <div
@@ -636,7 +636,7 @@ function ProdCell({ vm }: { vm: Vm }) {
         )}
       >
         <span>
-          {vm.gemini ? '宿主机' : vm.runtime_type === 'kvm' ? 'kvm' : 'vm'}
+          {vm.magpie_slot ? 'Magpie' : vm.gemini ? '宿主机' : vm.runtime_type === 'kvm' ? 'kvm' : 'vm'}
         </span>
         <span aria-hidden>·</span>
         <span>{registration === 'none' ? '无凭证' : registration}</span>

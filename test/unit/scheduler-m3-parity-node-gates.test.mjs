@@ -38,6 +38,26 @@ test('claudeNodeGate: healthy slot passes', () => {
   assert.equal(claudeNodeGate({ vm: slot(), health: { ok: true, engine: 'rust' }, now: NOW }), null)
 })
 
+test('claudeNodeGate: managed Magpie slot uses its kernel health and does not require VM proxy or OAuth', () => {
+  const managed = {
+    id: 'slot-claude',
+    platform: 'anthropic',
+    family: 'claude',
+    status: 'running',
+    schedulable: true,
+    magpie_slot: 'slot-claude',
+    magpie_account: 'claude@example.test',
+    account_uuid: 'magpie:claude@example.test',
+    claude: { account_uuid: 'magpie:claude@example.test' },
+    runtime: {
+      worker_socket: '/run/magpie/kernel.sock',
+      worker_token_file: '/run/secrets/internal-token',
+    },
+  }
+  assert.equal(claudeNodeGate({ vm: managed, health: { ok: true, ready: true }, now: NOW }), null)
+  assert.equal(claudeNodeGate({ vm: managed, health: { ok: false, ready: false }, now: NOW }), 'worker_unhealthy')
+})
+
 test('claudeNodeGate: accounts row disabled -> account_disabled (238 PS:2190)', () => {
   assert.equal(claudeNodeGate({ vm: slot(), account: { status: 'disabled' }, now: NOW }), 'account_disabled')
   assert.equal(claudeNodeGate({ vm: slot(), account: { status: 'active' }, now: NOW }), null)

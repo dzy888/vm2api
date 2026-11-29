@@ -140,6 +140,16 @@ export function reconcileOfficialFingerprints(projectRoot) {
   for (const name of listVmRecordFiles(vmsDir)) {
     const vmId = name.slice(0, -5)
     const vmPath = path.join(vmsDir, name)
+    try {
+      const vm = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
+      if (vm?.magpie_slot) {
+        summary.skipped += 1
+        continue
+      }
+    } catch {
+      summary.skipped += 1
+      continue
+    }
     const homeDir = path.join(vmsDir, vmId, 'cli-home')
     summary.scanned += 1
     const result = applyOfficialFingerprintToVm(vmPath, homeDir)

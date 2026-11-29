@@ -78,6 +78,7 @@ export function identityDrift(before, after) {
 }
 
 export async function preflightLocalResize({ projectRoot, vm, memory, routing, jobId, docker = dockerRun, meminfo }) {
+  if (vm?.magpie_slot) throw migrationError('migration_unsupported', 'Magpie 槽没有 vm2api 管理的容器内存限制')
   if (vm.node_id) throw migrationError('migration_unsupported', '本机扩容只适用于主控本机的槽')
   if (process.platform !== 'linux' && !meminfo)
     throw migrationError('migration_unsupported', '本机扩容仅支持 Linux 主控')
@@ -94,7 +95,7 @@ export async function preflightLocalResize({ projectRoot, vm, memory, routing, j
     throw migrationError('migration_image_missing', '无法确认原槽的基础镜像')
   const { total, available } = hostMemory(meminfo)
   const reserved = listVms(projectRoot, routing)
-    .filter((v) => !v.node_id && v.id !== vm.id && v.status === 'running')
+    .filter((v) => !v.magpie_slot && !v.node_id && v.id !== vm.id && v.status === 'running')
     .reduce((sum, v) => sum + parseMemoryBytes(slotMemory(v, routing)) + (v.runtime_type === 'kvm' ? OVERHEAD : 0), 0)
   assertMigrationCapacity({
     total,

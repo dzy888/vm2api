@@ -620,7 +620,7 @@ export async function handleUserCountTokens(req, res, deps) {
   }
   const outboundBody = officialTraffic ? parsed.body : sanitizeThirdPartyCountTokensBody(parsed.body, { routing })
   const caps = slotCapabilitiesForCountTokens(peeked, deps)
-  if (caps.includes('count_tokens_v1')) {
+  if (caps.includes('count_tokens_v1') || peeked.vm?.magpie_slot) {
     const kernelHeaders = {}
     if (officialTraffic) {
       const callerHeaders = extractCragCallerHeaders(req?.headers, { includeUserAgent: true })

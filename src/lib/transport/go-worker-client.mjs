@@ -163,6 +163,24 @@ async function workerRequest(
       return
     }
     const requestHeaders = { ...headers }
+    // One Magpie kernel serves every slot on one socket; a Magpie-backed slot
+    // names itself so the kernel picks its own key, account and model.
+    const magpieSlot = typeof exec?.vm?.magpie_slot === 'string' ? exec.vm.magpie_slot.trim() : ''
+    if (magpieSlot) {
+      requestHeaders['x-craggemini-account'] = magpieSlot
+      if (
+        requestPath === '/internal/v1/messages' ||
+        requestPath === '/internal/v1/messages/count_tokens' ||
+        /^\/internal\/v1\/accounts\/[^/]+\/messages(?:\/count_tokens)?$/.test(requestPath || '')
+      ) {
+        if (typeof exec.vm.magpie_model === 'string' && exec.vm.magpie_model.trim()) {
+          requestHeaders['x-magpie-model'] = exec.vm.magpie_model.trim()
+        }
+        if (typeof exec.vm.magpie_account === 'string' && exec.vm.magpie_account.trim()) {
+          requestHeaders['x-magpie-account'] = exec.vm.magpie_account.trim()
+        }
+      }
+    }
     if (payload) {
       const hasContentType = Object.keys(requestHeaders).some((key) => key.toLowerCase() === 'content-type')
       if (!hasContentType) requestHeaders['content-type'] = 'application/json'
@@ -2797,20 +2815,31 @@ export async function countTokensViaKernel(exec, { body, headers = {}, timeoutMs
   }
   const base = workerPaths(exec)
   const kernelSocket =
-    exec?.vm?.runtime?.kernel_socket || (base.runDir ? path.join(base.runDir, 'kernel.sock') : base.socketPath)
+    exec?.vm?.runtime?.kernel_socket ||
+    (exec?.vm?.magpie_slot ? exec?.vm?.runtime?.worker_socket : null) ||
+    (base.runDir ? path.join(base.runDir, 'kernel.sock') : base.socketPath)
   const kernelExec = {
     ...exec,
     vm: {
       ...(exec?.vm || {}),
       runtime: {
         ...(exec?.vm?.runtime || {}),
+        kernel_socket: kernelSocket,
         worker_socket: kernelSocket,
         worker_token_file: base.tokenPath,
         worker_run_dir: base.runDir,
       },
     },
   }
-  const outboundBody = rectifyCrag321Request(body, { strictPassthrough: true, countTokens: true })
+  const countTokensBody = rectifyCrag321Request(body, { strictPassthrough: true, countTokens: true })
+  const outboundBody = exec?.vm?.magpie_slot
+    ? {
+        request_id: randomUUID(),
+        stream: false,
+        body: countTokensBody,
+        headers,
+      }
+    : countTokensBody
   try {
     const response = await workerRequest(kernelExec, {
       method: 'POST',

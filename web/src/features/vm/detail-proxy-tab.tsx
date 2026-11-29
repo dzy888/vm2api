@@ -95,6 +95,24 @@ export function VmProxyTab(props: VmProxyTabProps) {
       )
     : free
 
+  if (vm.magpie_slot) {
+    return (
+      <TabsContent value='proxy' className='space-y-3 pt-4'>
+        <Card>
+          <CardHeader className='pb-2'>
+            <CardTitle className='text-sm'>Magpie 出口</CardTitle>
+          </CardHeader>
+          <CardContent className='space-y-2 text-xs text-muted-foreground'>
+            <p>该槽的代理、DNS 解析和出口 IP 由独立 Magpie 实例管理。</p>
+            <Field label='槽位'>{vm.magpie_slot}</Field>
+            <Field label='模型'>{vm.magpie_model || '—'}</Field>
+            <Field label='代理探测'>由 Magpie 内核出口指标提供</Field>
+          </CardContent>
+        </Card>
+      </TabsContent>
+    )
+  }
+
   return (
     <TabsContent value='proxy' className='space-y-3 pt-4'>
       <Card>

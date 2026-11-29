@@ -82,6 +82,36 @@ test('Claude sync without a reachable slot records the failure and changes nothi
   assert.deepEqual(getModelPolicy().models, before)
 })
 
+test('Magpie models are included without consuming the native catalog sample budget', async (t) => {
+  const root = withDb(t, 'policy_only')
+  seedClaudeVm(root, 'vm-1')
+  seedClaudeVm(root, 'vm-2')
+  seedClaudeVm(root, 'vm-3')
+  fs.writeFileSync(
+    path.join(root, 'vms', 'magpie-slot.json'),
+    JSON.stringify({
+      id: 'magpie-slot',
+      status: 'running',
+      magpie_slot: 'slot-a',
+      magpie_account: 'magpie@example.test',
+      magpie_model: 'claude/claude-opus-6-preview',
+      runtime_type: 'magpie-kernel',
+      runtime: { kernel_socket: '/run/kernel.sock', worker_socket: '/run/kernel.sock' },
+    }),
+  )
+  const called = []
+  const status = await syncClaudeCatalog({
+    projectRoot: root,
+    runOauth: async (exec) => {
+      called.push(exec.vmId)
+      return { ok: true, status: 200, body: { data: [{ id: `claude-native-${exec.vmId}` }] } }
+    },
+  })
+  assert.equal(status.status, 'ok')
+  assert.deepEqual(called, ['vm-1', 'vm-2', 'vm-3'])
+  assert.ok(Object.hasOwn(getModelPolicy().models, 'claude-opus-6-preview'))
+})
+
 test('a GPT id new to the policy starts disabled; known ids keep their switch', (t) => {
   withDb(t)
   new SettingsRepo().set('gpt_model_policy', {

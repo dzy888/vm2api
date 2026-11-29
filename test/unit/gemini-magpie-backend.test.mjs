@@ -401,6 +401,89 @@ test('Magpie persistent slot errors cool the lane before later turns', async () 
   assert.deepEqual(attempts, ['env-b'])
 })
 
+test('Magpie 401 sign-out cools the lane without local OAuth refresh or account circuit', async () => {
+  let clock = Date.now()
+  const slotPrefs = createGeminiSlotPrefs({ now: () => clock })
+  slotPrefs.patch('env-a', { inference_backend: 'claude', magpie_model: 'claude/claude-sonnet-5-5' })
+  slotPrefs.patch('env-b', { inference_backend: 'claude', magpie_model: 'claude/claude-sonnet-5-5' })
+  const environments = ['env-a', 'env-b'].map((id) => ({
+    id,
+    auth_state: 'authorized',
+    auth_method: 'oauth',
+    models_discovered: true,
+    models: ['gemini-4-neon'],
+    capabilities: ['streaming', 'multi_turn'],
+    account: { state: 'ok', quotas: [], quota_groups: [] },
+  }))
+  const attempts = []
+  const scheduler = createGeminiScheduler({
+    schedulerRuntime: createMockSchedulerRuntime(),
+    slotPrefs,
+    callHost: async (operation) => (operation === 'list' ? { payload_state: 'installed', environments } : {}),
+    callHostStream: async (_operation, payload) => {
+      attempts.push(payload.id)
+      if (payload.id === 'env-a') {
+        return sseResponse(JSON.stringify({ error: { code: 'oauth_revoked', message: 'upstream sign-out' } }), {
+          statusCode: 401,
+          contentType: 'application/json',
+        })
+      }
+      return sseResponse(
+        `data: ${JSON.stringify({ candidates: [{ content: { role: 'model', parts: [{ text: 'ok' }] }, finishReason: 'STOP' }] })}\n\n`,
+      )
+    },
+    now: () => clock,
+  })
+
+  assert.equal((await scheduler.complete({ model: 'gemini-4-neon', text: 'fail over sign-out' })).account_id, 'env-b')
+  attempts.length = 0
+  assert.equal((await scheduler.complete({ model: 'gemini-4-neon', text: 'stay on other lane' })).account_id, 'env-b')
+  assert.deepEqual(attempts, ['env-b'])
+  assert.deepEqual(scheduler.cooldownSnapshot(), { groups: {}, models: {}, accounts: {} })
+})
+
+test('Magpie upstream 401 cools only the lane and bypasses local OAuth cooldown', async () => {
+  const slotPrefs = createGeminiSlotPrefs()
+  slotPrefs.patch('env-a', { inference_backend: 'agy-cli', magpie_model: 'agy-cli/gemini-4-flash' })
+  slotPrefs.patch('env-b', { inference_backend: 'claude', magpie_model: 'claude/claude-sonnet-5-5' })
+  const environments = ['env-a', 'env-b'].map((id) => ({
+    id,
+    auth_state: 'authorized',
+    auth_method: 'oauth',
+    models_discovered: true,
+    models: ['gemini-4-neon'],
+    capabilities: ['streaming', 'multi_turn'],
+    account: { state: 'ok', quotas: [], quota_groups: [] },
+  }))
+  const attempts = []
+  const scheduler = createGeminiScheduler({
+    schedulerRuntime: createMockSchedulerRuntime(),
+    slotPrefs,
+    callHost: async (operation) => (operation === 'list' ? { payload_state: 'installed', environments } : {}),
+    callHostStream: async (_operation, payload) => {
+      attempts.push(payload.id)
+      if (payload.id === 'env-a') {
+        return sseResponse(
+          JSON.stringify({ error: { code: 'oauth_revoked', message: 'upstream account signed out' } }),
+          {
+            statusCode: 401,
+            contentType: 'application/json',
+          },
+        )
+      }
+      return sseResponse(
+        `data: ${JSON.stringify({ candidates: [{ content: { role: 'model', parts: [{ text: 'healthy lane' }] }, finishReason: 'STOP' }] })}\n\n`,
+      )
+    },
+  })
+
+  assert.equal((await scheduler.complete({ model: 'gemini-4-neon', text: 'try another lane' })).account_id, 'env-b')
+  attempts.length = 0
+  assert.equal((await scheduler.complete({ model: 'gemini-4-neon', text: 'use healthy lane' })).account_id, 'env-b')
+  assert.deepEqual(attempts, ['env-b'])
+  assert.deepEqual(scheduler.cooldownSnapshot(), { groups: {}, models: {}, accounts: {} })
+})
+
 test('Magpie cooldown escalation restarts after an expired cooldown', async () => {
   let clock = Date.now()
   const slotPrefs = createGeminiSlotPrefs({ now: () => clock })

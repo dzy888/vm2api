@@ -151,6 +151,59 @@ test('resolveHopEngine prefers vm rust over routing go', () => {
   assert.equal(hit.wanted, 'rust')
 })
 
+unixTest('Magpie 401 retains its upstream error and never invokes OAuth credential refresh', async (t) => {
+  let ensureCalls = 0
+  const previous = process.env.KIN_KERNEL_BIN
+  process.env.KIN_KERNEL_BIN = '/bin/true'
+  t.after(() => {
+    if (previous == null) delete process.env.KIN_KERNEL_BIN
+    else process.env.KIN_KERNEL_BIN = previous
+  })
+  const fx = await kernelFixture(async (req, res) => {
+    if (req.url === '/internal/health') {
+      assert.equal(req.headers['x-craggemini-account'], 'slot-claude')
+      res.end(
+        JSON.stringify({
+          ok: true,
+          ready: true,
+          slot: 'slot-claude',
+          classifier_request_context: true,
+          count_tokens_v1: true,
+        }),
+      )
+      return
+    }
+    const envelope = await readPostedEnvelope(req)
+    assert.deepEqual(envelope.request_context, { purpose: 'auto_mode_classifier' })
+    res.writeHead(401, { 'content-type': 'application/json' })
+    res.end(
+      JSON.stringify({
+        type: 'error',
+        error: { type: 'authentication_error', code: 'oauth_revoked', message: 'upstream account rejected' },
+      }),
+    )
+  })
+  t.after(() => fx.close())
+  fx.exec.vm.magpie_slot = 'slot-claude'
+  fx.exec.vm.magpie_account = 'a@example.test'
+  fx.exec.vm.runtime.worker_socket = fx.exec.vm.runtime.kernel_socket
+  const result = await dispatchStreamInference({
+    exec: fx.exec,
+    body: { model: 'claude-sonnet-5-5', stream: true, messages: [{ role: 'user', content: 'hi' }] },
+    cliHop: true,
+    requestContext: { purpose: 'auto_mode_classifier' },
+    ensureCredential: async () => {
+      ensureCalls++
+      return { ok: false, code: 'credential_required' }
+    },
+    onEvent() {},
+  })
+  assert.equal(result.status, 401, JSON.stringify(result))
+  assert.equal(result.body.error.code, 'oauth_revoked')
+  assert.equal(result.body.error.message, 'upstream account rejected')
+  assert.equal(ensureCalls, 0)
+})
+
 test('resolveHopEngine keeps rust cli-hop for setup-token slots', () => {
   const hit = resolveHopEngine(
     { inference_engine: 'rust', claude: { mode: 'setup-token' } },

@@ -232,6 +232,9 @@ export function authorizePanelRoute(method, path, role) {
   if (/^\/api\/panel\/vms\/[^/]+\/migration(?:\/|$)/.test(p)) {
     return { ok: false, role: r, code: 'forbidden', message: '只有管理员可以迁移槽位' }
   }
+  if (p === '/api/panel/vms/magpie-slots') {
+    return { ok: false, role: r, code: 'forbidden', message: '只有管理员可以管理 Magpie 槽位' }
+  }
 
   // Kernel cache, license inventory and installation are operator-only, like /wrap-cli.
   if (p === '/api/panel/kernels' || p.startsWith('/api/panel/kernels/')) {

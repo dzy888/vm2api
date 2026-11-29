@@ -66,6 +66,16 @@ test('bookedByMachine: unknown plan books the reserve, or the limit when larger,
   assert.equal(booked.get('n1'), 4096)
 })
 
+test('bookedByMachine excludes external Magpie runtime slots', () => {
+  const policy = normalizeAutoPlacement({ slot_reserve_memory: '4g' })
+  const booked = bookedByMachine(
+    [slot('2g'), { ...slot('2g'), id: 'magpie', magpie_slot: 'slot-a', runtime_type: 'magpie-kernel' }],
+    null,
+    policy,
+  )
+  assert.equal(booked.get('local'), 4096)
+})
+
 test('bookedMiB: a known plan books its target, not the reserve', () => {
   const policy = normalizeAutoPlacement({ slot_reserve_memory: '4g' })
   // Pro targets 2g, Max 5x 4g, Max 20x 8g; a recorded limit above the target still counts.

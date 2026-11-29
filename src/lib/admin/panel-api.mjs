@@ -400,7 +400,7 @@ function circuitViewFor(vm, projectRoot) {
 }
 
 /** POST /vms/:id/circuit/reset — operator closes a tripped Claude unit circuit. */
-export function resetVmCircuit({ cfg, poolScheduler = null, id } = {}) {
+export function resetVmCircuit({ cfg, poolScheduler = null, kernelWatchdog = null, id } = {}) {
   const vm = getVm(cfg?.paths?.project, id)
   if (!vm) {
     return fail(
@@ -414,6 +414,8 @@ export function resetVmCircuit({ cfg, poolScheduler = null, id } = {}) {
   }
   const accountId = accountIdOf(vm, cfg.paths.project)
   if (accountId) unitCircuit.reset(accountId)
+  kernelWatchdog?.reset?.(id)
+  kernelFaults.delete(id)
   try {
     poolScheduler?.notifyCapacity?.(accountId)
   } catch {}
@@ -2156,12 +2158,14 @@ function enrichVm(v, accountQuota, active, extras = {}) {
     nodes: extras.clusterNodes || [],
   })
   const expiresAt = normalizePanelExpiresAt(v.expires_at, workerCred?.expires_at)
+  const magpieRuntime = typeof v.magpie_slot === 'string' && !!v.magpie_slot
   const hasToken = isCodex ? !!(v.has_token || v.has_refresh) : !!(v.has_token || workerCred?.has_access)
+  const hasSchedulableCredential = hasToken || magpieRuntime
   const tierKey = isCodex
     ? 'codex'
     : inferClaudeTier(
         {
-          has_token: hasToken,
+          has_token: hasSchedulableCredential,
           account_tier: v.account_tier,
           account_tier_source: v.account_tier_source,
           rate_limit_tier: v.rate_limit_tier,
@@ -2205,7 +2209,7 @@ function enrichVm(v, accountQuota, active, extras = {}) {
   const availability = evaluateAccount({
     vm: v,
     account: isCodex ? {} : acc || {},
-    hasToken,
+    hasToken: hasSchedulableCredential,
     hasRefresh: !!(v.has_refresh || workerCred?.has_refresh),
     schedulable: v.schedulable !== false,
     scheduleDisabledReason: v.schedule_disabled_reason || null,
@@ -2312,7 +2316,10 @@ function enrichVm(v, accountQuota, active, extras = {}) {
     status: v.status,
     active: v.id === active,
     kernel: v.kernel || null,
-    runtime_type: runtimeKind(v),
+    runtime_type: magpieRuntime ? 'magpie-kernel' : runtimeKind(v),
+    magpie_slot: v.magpie_slot || null,
+    magpie_account: v.magpie_account || null,
+    magpie_model: v.magpie_model || null,
     machine: v.machine || null,
     inference_engine: v.inference_engine || null,
     persona_preset: v.persona_preset || null,
@@ -2352,8 +2359,9 @@ function enrichVm(v, accountQuota, active, extras = {}) {
     has_session_key: !!v.has_session_key,
     proxy: merged.proxy,
     proxy_id: merged.proxy?.id || v.proxy_id || v.proxy?.id || null,
-    proxy_configured: merged.proxy_configured,
-    can_import_credential: merged.can_import_credential,
+    proxy_configured: magpieRuntime || merged.proxy_configured,
+    proxy_external: magpieRuntime,
+    can_import_credential: magpieRuntime ? false : merged.can_import_credential,
     proxy_cli_enabled: !!v.proxy_cli_enabled,
     seed_policy: v.seed_policy || null,
     max_concurrency: isCodex ? openAIEffective.max_concurrency : v.max_concurrency,
@@ -2514,7 +2522,7 @@ function enrichVm(v, accountQuota, active, extras = {}) {
         (u7 != null && gateZone(u7, weeklySafety, quotaGate) !== GATE_OPEN),
     fingerprint: v.fingerprint || null,
     physical_features: publicPhysicalFeatures(v),
-    runtime: v.runtime || null,
+    runtime: magpieRuntime ? { type: 'magpie-kernel' } : v.runtime || null,
     ip: v.ip || v.runtime?.ip || null,
     pid: v.pid || v.runtime?.pid || null,
     container: v.container || v.runtime?.container || null,

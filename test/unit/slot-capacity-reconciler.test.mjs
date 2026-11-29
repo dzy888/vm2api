@@ -86,6 +86,7 @@ test('skips codex, KVM and stopped slots', async () => {
       { ...pro('cf-codex'), platform: 'openai' },
       { ...pro('cf-kvm'), runtime: { type: 'kvm' } },
       { ...pro('cf-off'), status: 'stopped' },
+      { id: 'magpie-slot', status: 'running', magpie_slot: 'slot-a', runtime_type: 'magpie-kernel' },
     ],
   })
   await fx.reconciler.tick()

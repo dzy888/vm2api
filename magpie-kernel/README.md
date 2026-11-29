@@ -69,7 +69,14 @@ Defaults are 2 concurrent turns, 30 requests per rolling minute, 2 queued reques
 
 ## Protocol and Observability
 
-The adapter accepts authenticated `POST /internal/v1/messages` and `/internal/v1/accounts/{slot}/messages`. The account header and route slot must match. It forwards Gemini JSON/SSE, request ID, conversation session and retry-after/provider response headers. An SSE stream that ends without a Gemini finish reason becomes an error frame.
+The adapter accepts authenticated `POST /internal/v1/messages` and `/internal/v1/accounts/{slot}/messages`. The account header and route slot must match. It forwards the caller's request ID, conversation session and retry-after/provider response headers.
+
+The account type picked at import decides the protocol, and the adapter carries it end to end:
+
+- a **Claude Code OAuth** account (`backend: "claude"`) is served on Anthropic Messages: an Anthropic body (`messages`, `system`, `max_tokens`) is posted to Magpie's `/v1/messages` with `Authorization: Bearer <slot key>`, `X-Magpie-Account` and `X-Magpie-Session`. The stream ends at `message_stop`; one that stops earlier becomes an `event: error` with `magpie_stream_incomplete`. An Anthropic body sent to a non-`claude` slot is refused with `400 magpie_protocol_mismatch`.
+- a **Gemini OAuth** account (`backend: "agy-cli"`) is served on the Gemini API: a Gemini body (`contents`) is posted to `/v1beta/models/<model>:generateContent` (or `:streamGenerateContent?alt=sse`) with `X-Goog-Api-Key`. An SSE stream that ends without a Gemini finish reason becomes an error frame.
+
+A Gemini body still works on a Claude slot (the session carries `contents`), so the existing Gemini lane keeps serving while a deployment moves its Claude accounts onto the Claude lane. The body itself is forwarded unchanged apart from the routed model; there is no cross-protocol conversion in the adapter.
 
 `GET /internal/health?slot=<id>` actively checks one slot's `/v1/models` with a 10-second cache and returns 404 for an unknown slot. `/internal/health?upstream=1` checks all slots and reports each result. A background loop refreshes slot health every 20 seconds and isolation/egress readings every 3 minutes. Failed isolation checks retry after 30 seconds with exponential backoff up to 5 minutes, independent of scrapes. Authenticated `GET /internal/metrics` exports per-slot request, inflight, outcome, upstream status, queue rejection, rest rejection, config drift, strict-isolation rejection, egress, isolation result and separate mismatch/unavailable counters. Generated Compose exposes `GET /metrics` with a separate bearer token on host loopback for Prometheus scraping. Logs include request ID, slot, backend, model and an account hash, not the account identifier.
 
@@ -78,6 +85,30 @@ The adapter accepts authenticated `POST /internal/v1/messages` and `/internal/v1
 Prometheus alert rules, scrape guidance and a Grafana dashboard are in `deploy/monitoring/`. The scrape listener requires the generated bearer token and should stay on host loopback. Gateway key files and the internal token are re-read on every turn, so they can be rotated without a restart.
 
 ## Run
+
+### Register Claude Code slots in vm2api
+
+POST the Claude entries from the generated manifest to `/api/panel/vms/magpie-slots` as an administrator. The API accepts this shape:
+
+```json
+{
+  "worker_socket": "/run/magpie/kernel.sock",
+  "worker_token_file": "/run/secrets/internal-token",
+  "slots": {
+    "slot-claude-1": {
+      "backend": "claude",
+      "model": "claude/claude-sonnet-5-5",
+      "account": "claude@example.test"
+    }
+  }
+}
+```
+
+GET the same path to inspect synchronized records. Only Claude slots are accepted. Each POST is the complete slot set for the specified `worker_socket`, so include every Claude slot served by that kernel. An empty `slots` value requires `"replace": true`. Syncing another kernel socket only updates that kernel's slots. The upstream API keys stay in kernel secret files and are not copied to vm2api. This API registers the existing local kernel socket as a running scheduler slot. It does not create or start Magpie instances.
+
+Email duplicate checks also include stopped native Claude slots until they are disabled or removed. Keep upstream accounts unique across kernel instances as well. The API scopes uniqueness and removal by socket, but cannot discover duplicate accounts held by another independent service process.
+
+The endpoint is administrator-only. Its socket and token paths are read by the vm2api process, so use files owned by the service account with restrictive permissions and never point them at unrelated local sockets or files.
 
 ```sh
 go test ./...

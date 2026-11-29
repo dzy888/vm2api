@@ -198,10 +198,9 @@ function CardBody({ vm, accounts }: { vm: Vm; accounts?: UsageAccountRow[] }) {
                 <span className='flex flex-wrap items-center gap-1.5'>
                   <CredLaneChip endpoint={credentialRegistrationOf(vm)} />
                   <span className='text-xs text-muted-foreground'>
-                    凭证{' '}
-                    {credType === 'apikey'
-                      ? 'API Key'
-                      : credTypeLabel(credType)}
+                    {credType === 'magpie'
+                      ? '上游账号由 Magpie 管理'
+                      : `凭证 ${credType === 'apikey' ? 'API Key' : credTypeLabel(credType)}`}
                   </span>
                   {codex ? <OpenaiPlanBadge vm={vm} /> : null}
                 </span>
@@ -213,18 +212,23 @@ function CardBody({ vm, accounts }: { vm: Vm; accounts?: UsageAccountRow[] }) {
                 {slotRawEmail(vm) || '-'}
               </span>
             </Field>
-            <Field label='过期' compact>
-              <StatusMark tone={credExpiry(vm)} variant='pill' />{' '}
-              <span className='text-xs text-muted-foreground'>
-                {fmtExpiresAt(vm.expires_at)}
-              </span>
-            </Field>
-            <Field label='令牌' compact>
-              <span className='text-xs'>
-                Access {vm.has_token ? '已写入' : '-'} · Refresh{' '}
-                {vm.has_refresh ? '已绑定' : '-'}
-              </span>
-            </Field>
+            {credType === 'magpie' ? (
+              <Field label='Magpie 模型' compact>
+                <span className='text-xs break-all'>{vm.magpie_model || '—'}</span>
+              </Field>
+            ) : (
+              <>
+                <Field label='过期' compact>
+                  <StatusMark tone={credExpiry(vm)} variant='pill' />{' '}
+                  <span className='text-xs text-muted-foreground'>{fmtExpiresAt(vm.expires_at)}</span>
+                </Field>
+                <Field label='令牌' compact>
+                  <span className='text-xs'>
+                    Access {vm.has_token ? '已写入' : '-'} · Refresh {vm.has_refresh ? '已绑定' : '-'}
+                  </span>
+                </Field>
+              </>
+            )}
           </div>
         </Section>
         <Section title='槽位'>
@@ -236,7 +240,11 @@ function CardBody({ vm, accounts }: { vm: Vm; accounts?: UsageAccountRow[] }) {
               <span className='font-mono text-xs'>{vm.id}</span>
             </Field>
             <Field label='代理' compact>
-              <ProxyChip vm={vm} compact />
+              {vm.magpie_slot ? (
+                <span className='text-xs text-muted-foreground'>由 Magpie 管理</span>
+              ) : (
+                <ProxyChip vm={vm} compact />
+              )}
             </Field>
             {admin ? (
               <Field label='租户属主' compact>
@@ -270,7 +278,7 @@ function CardBody({ vm, accounts }: { vm: Vm; accounts?: UsageAccountRow[] }) {
         >
           <BarChart3 /> 查看统计
         </Button>
-        {perms.credential ? (
+        {perms.credential && credType !== 'magpie' ? (
           <>
             <Button
               size='sm'

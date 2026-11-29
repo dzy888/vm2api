@@ -69,7 +69,7 @@ export function VmAccountIdentity({ vm }: { vm: Vm }) {
         </span>
         <span aria-hidden='true'>|</span>
         <span>
-          {vm.gemini ? '宿主机' : vm.runtime_type === 'kvm' ? 'kvm' : 'vm'}
+          {vm.magpie_slot ? 'Magpie' : vm.gemini ? '宿主机' : vm.runtime_type === 'kvm' ? 'kvm' : 'vm'}
         </span>
         <span aria-hidden='true'>|</span>
         <span>{registration === 'none' ? '无凭证' : registration}</span>

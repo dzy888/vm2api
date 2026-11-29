@@ -280,6 +280,9 @@ export function quotaGuardLevel(unified, config, now = Date.now()) {
 }
 
 export function accountIdOf(vm, projectRoot = null) {
+  if (typeof vm?.magpie_account === 'string' && vm.magpie_account.trim()) {
+    return `magpie:${vm.magpie_account.trim().toLowerCase()}`
+  }
   if (projectRoot && vm?.id) {
     const slot = readSlotCredentialIdentity(vmCliHomePath(projectRoot, vm.id))
     if (slot?.account_uuid) return slot.account_uuid

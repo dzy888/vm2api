@@ -792,13 +792,26 @@ test('recordUpstream400SessionBlock skips non-session 400s without banning and l
       ['billing_credit', 'Your credit balance is too low to access the Anthropic API.'],
       ['auth_credential', 'OAuth token has been revoked'],
       ['model_unavailable', "The model 'claude-unknown' does not exist."],
+      ['gateway_local', 'magpie_protocol_mismatch'],
+      ['gateway_local', 'slot_required'],
+      ['gateway_local', 'slot_mismatch'],
+      ['gateway_local', 'magpie_slot_not_configured'],
     ]) {
       const logBag = {}
       const ban = recordUpstream400SessionBlock({
         inbound: req('hello'),
         headers,
         identity,
-        result: { ok: false, status: 400, body: { error: { message } } },
+        result: {
+          ok: false,
+          status: 400,
+          body: {
+            error: {
+              ...(/^(?:magpie_|slot_(?:required|mismatch))/.test(message) ? { code: message } : {}),
+              message: /^(?:magpie_|slot_(?:required|mismatch))/.test(message) ? 'local routing error' : message,
+            },
+          },
+        },
         logBag,
         policy,
         devices,

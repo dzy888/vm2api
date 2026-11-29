@@ -27,7 +27,8 @@ export function isAuthCooldownReason(reason) {
 }
 const REFRESH_FAILURE =
   /credential_refresh_failed|oauth_refresh|refresh_token_missing|refresh_token_invalid|invalid_grant|token has been revoked|token_revoked|invalidated oauth token|worker_output_invalid|refresh_rejected|refresh_denied/i
-const GRANT_REVOKED = /access token has been revoked|token has been revoked|token_revoked|invalidated oauth token|oauth_revoked/i
+const GRANT_REVOKED =
+  /access token has been revoked|token has been revoked|token_revoked|invalidated oauth token|oauth_revoked/i
 
 export function isRefreshFailure(workerStatus) {
   if (String(workerStatus?.last_error_class || workerStatus?.refresh_class || '').toLowerCase() === 'retryable')
@@ -101,16 +102,30 @@ export function slotHasBoundProxy(vm) {
   return hasBoundExit(vm.proxy)
 }
 
+export function isMagpieRuntimeSlot(vm) {
+  return (
+    typeof vm?.magpie_slot === 'string' &&
+    /^[A-Za-z0-9_-]{1,80}$/.test(vm.magpie_slot) &&
+    typeof vm?.magpie_account === 'string' &&
+    !!vm.magpie_account.trim() &&
+    typeof vm?.runtime?.worker_socket === 'string' &&
+    vm.runtime.worker_socket.startsWith('/') &&
+    typeof vm?.runtime?.worker_token_file === 'string' &&
+    vm.runtime.worker_token_file.startsWith('/')
+  )
+}
+
 export function evaluateSlotGate(vm) {
   if (isCodexVm(vm)) return { ok: false, reason: 'codex_vm' }
+  const magpieRuntime = isMagpieRuntimeSlot(vm)
   const blocked = proxyBlockedReason(vm?.proxy)
   if (blocked) return { ok: false, reason: blocked }
   const oauthProjection = /^oauth_/.test(String(vm?.schedule_disabled_reason || ''))
-  if (!isVmScheduleReady(vm, { allowMissingCredential: oauthProjection })) {
+  if (!isVmScheduleReady(vm, { allowMissingCredential: oauthProjection || magpieRuntime })) {
     if (!oauthProjection) return { ok: false, reason: 'vm_unschedulable' }
   }
-  if (!vmHasClaudeCredential(vm) && !oauthProjection) return { ok: false, reason: 'no_credential' }
-  if (!slotHasBoundProxy(vm)) return { ok: false, reason: 'proxy_required' }
+  if (!vmHasClaudeCredential(vm) && !oauthProjection && !magpieRuntime) return { ok: false, reason: 'no_credential' }
+  if (!magpieRuntime && !slotHasBoundProxy(vm)) return { ok: false, reason: 'proxy_required' }
   return { ok: true }
 }
 
@@ -180,6 +195,12 @@ export function isLiveAccess({ extras = {}, expiresAt = null, now = Date.now(), 
 }
 
 export function evaluateCredentialEligibility({ vm, workerStatus = null, now = Date.now() } = {}) {
+  if (isMagpieRuntimeSlot(vm)) {
+    if (workerStatus && workerStatus.ok !== true && workerStatus.ready !== true) {
+      return { ok: false, reason: 'worker_unhealthy' }
+    }
+    return { ok: true }
+  }
   const cred = workerStatus?.credential || {}
   const vmCredential = vmHasClaudeCredential(vm)
   const workerCredential = !!(cred.has_access || cred.has_refresh)

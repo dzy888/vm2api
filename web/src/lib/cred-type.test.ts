@@ -2,6 +2,8 @@ import type { Vm } from '@/types/panel-vm'
 import { describe, expect, it } from 'vitest'
 import {
   credEndpointOf,
+  credTypeOf,
+  credentialRegistrationOf,
   defaultImportKind,
   defaultImportMethod,
   IMPORT_KINDS,
@@ -122,5 +124,18 @@ describe('credEndpointOf', () => {
     ).toBe('oauth')
     expect(credEndpointOf(claude({ has_token: false }))).toBe('none')
     expect(credEndpointOf(undefined)).toBe('none')
+  })
+
+  it('labels Magpie-managed credentials without claiming local OAuth tokens exist', () => {
+    const slot = {
+      id: 'slot-magpie',
+      magpie_slot: 'slot-magpie',
+      magpie_account: 'account@example.test',
+      magpie_model: 'claude/claude-sonnet-5-5',
+      has_token: false,
+    } as Vm
+    expect(credTypeOf(slot)).toBe('magpie')
+    expect(credentialRegistrationOf(slot)).toBe('magpie')
+    expect(credEndpointOf(slot)).toBe('magpie')
   })
 })

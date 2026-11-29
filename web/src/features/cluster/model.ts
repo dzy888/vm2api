@@ -153,6 +153,7 @@ export function memoryBytes(raw: unknown): number | null {
 
 /** 槽用满时在这台机器上占的内存：KVM 是虚拟机内存 + 实测 qemu 开销，Docker 槽就是它的内存上限。 */
 export function slotQuotaBytes(vm: Vm): number {
+  if (vm.magpie_slot) return 0
   const mem = memoryBytes(vm.machine?.memory) ?? 512 * MiB
   return mem + (vm.runtime_type === 'kvm' ? KVM_OVERHEAD_BYTES : 0)
 }

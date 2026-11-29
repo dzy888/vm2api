@@ -1,5 +1,6 @@
 /**
  * Keeps every running Docker Claude slot sized for its plan (slot-capacity.mjs).
+ * External Magpie runtime slots have no vm2api cgroup and are excluded.
  *
  * Each tick, per slot:
  *   1. Raise memory / pids to the plan target (live, raise-only, recorded in vm.machine).
@@ -219,7 +220,7 @@ export function createSlotCapacityReconciler({
     if (!cfg.enabled) return { ok: true, skipped: 'disabled' }
     running = true
     try {
-      const all = (listTargets() || []).filter((vm) => vm?.id && !isKvmRuntime(vm))
+      const all = (listTargets() || []).filter((vm) => vm?.id && !isKvmRuntime(vm) && !vm.magpie_slot)
       // Every running Docker slot's cgroup, Claude or not: their live use is
       // what separates slot memory from the rest of the host.
       const stats = new Map()

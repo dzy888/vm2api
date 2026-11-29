@@ -120,7 +120,14 @@
 - 限流键改 `slot:<id>`。
 - 健康改为逐槽探活（`/v1/models`，10 秒缓存，并发）；`/internal/health` 汇总 + `?slot=` 明细，`magpie_kernel_slot_up{slot}`。
 - 槽级指标：`magpie_kernel_slot_requests_total`、`magpie_kernel_slot_inflight`、`magpie_kernel_slot_turns_total`、`magpie_kernel_slot_up`、`magpie_kernel_slot_upstream_responses_total`、`magpie_kernel_slot_queue_full_total`、`magpie_kernel_slot_queue_timeouts_total`、`magpie_kernel_slot_rest_rejections_total`、`magpie_kernel_slot_config_invalid_total`、`magpie_kernel_slot_isolation_rejected_total`、`magpie_kernel_slot_egress_check`、`magpie_kernel_slot_egress_ip_info`、`magpie_kernel_slot_isolation_ok`。
-- 错误码：`magpie_slot_not_configured`(404)、`magpie_slot_unavailable`(503)、`magpie_slot_key_unavailable`(503)、`magpie_slot_config_invalid`(500)、`magpie_slot_isolation_failed`(503)。
+- 错误码：`magpie_slot_not_configured`(404)、`magpie_slot_unavailable`(503)、`magpie_slot_key_unavailable`(503)、`magpie_slot_config_invalid`(500)、`magpie_slot_isolation_failed`(503)、`magpie_protocol_mismatch`(400)。
+- 协议跟随导入的账号类型，且端到端不转换：
+  - Claude Code OAuth（`backend: claude`）走 Anthropic Messages：请求体含 `messages` 时投递 Magpie `/v1/messages`，认证 `Authorization: Bearer <槽 key>`，流以 `message_stop` 结束，提前结束回 `magpie_stream_incomplete`。Anthropic 请求打到非 `claude` 槽返回 400 `magpie_protocol_mismatch`。
+  - Gemini OAuth（`backend: agy-cli`）走 Gemini API：请求体含 `contents` 时投递 `/v1beta/models/<model>:generateContent`（流式加 `alt=sse`）。
+  - Gemini body 仍可用于 `claude` 槽（兼容现有 Gemini 车道），迁移期不中断；Claude 账号应改由 `/v1/messages` 调用。
+- vm2api 侧：Magpie 槽位在 `runtime.kernel_socket` 和 `runtime.worker_socket` 都指向内核 socket，`runtime.worker_token_file` 指向内部 token，并在槽记录上带 `magpie_slot`；Rust hop 与 `go-worker-client` 会下发 `x-craggemini-account`，内核据此选槽。
+- 面板同步按 `runtime.kernel_socket` 分组，POST 清单是该内核的完整 Claude 槽集合；空清单必须显式带 `replace: true`。不同 kernel socket 的同步互不停用，已移除槽须重新同步后才能重新调度。
+- 原生 Claude 槽即使处于 stopped 状态，仍视为已占用账号；请先移除或禁用该原生槽，再把同一账号登记到 Magpie。跨独立 kernel socket 的账号重复不会由单次同步自动发现，部署清单需保持账号全局唯一。
 - `verify_isolated_slots` + 每槽 `admin_key_file`、`gateway_key_id`：启动时及每 3 分钟确认 provider 只启用固定账号、该 gateway key 的 Accounts 白名单只含该 provider 的一个启用账号（Magpie 存的是稳定 id，不是邮箱），且 provider/账号代理与槽位出口一致。明确不匹配与管理接口不可达分别计数。
 - `strict_isolation` 开启后有默认 10 分钟首启宽限；确认账号/key/proxy 不匹配连续两次后拒绝该槽新请求。管理 API 不可达默认只告警，可用 `strict_isolation_fail_on_unavailable` 选择 fail closed。失败后 30 秒复检并指数退避，最长 5 分钟；校验恢复自动放行。可用 manifest 的 `isolation_startup_grace_seconds`、`isolation_retry_initial_seconds`、`isolation_retry_max_seconds` 调整。
 - 出口可由内核经代理检查，或由 Magpie 容器/VM 自己报告实际公网 IP。VM 的独立公网出口可将槽位 proxy 设为 `direct`，systemd 启动时及每 2 分钟的 timer 会通过 WireGuard 上报该 VM 实测 IP；仍需每槽独立 egress reporter token。读数 10 分钟内有效，停止上报会转为 `egress_check=0`；重复出口 IP 会告警。reporter 需要非空 `metrics_addr`。

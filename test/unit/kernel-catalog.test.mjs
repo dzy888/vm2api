@@ -152,7 +152,7 @@ function writeIssuerPins(root, files) {
   fs.writeFileSync(path.join(root, 'deploy/payload.json'), JSON.stringify({ crag_release: 'v1.2.3', files }))
 }
 
-test('catalog exposes three products with honest versions and no paths or license initialization', (t) => {
+test('catalog exposes four products with honest versions and no paths or license initialization', (t) => {
   const root = fixture(t)
   const pkg = seedEncryptedPackage(root)
   const template = path.join(root, 'share/wrap-cli')
@@ -166,6 +166,7 @@ test('catalog exposes three products with honest versions and no paths or licens
       ['cli-node', false, true, null],
       ['crag', true, true, 'v2'],
       ['gemini-self', false, false, null],
+      ['crag-self', false, false, null],
     ],
   )
   assert.equal(rows[2].self, true)

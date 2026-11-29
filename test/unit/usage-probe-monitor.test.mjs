@@ -6,7 +6,11 @@ import {
   normalizeUsageProbeConfig,
   createUsageProbeMonitor,
 } from '../../src/lib/oauth/usage-probe-monitor.mjs'
-import { codexUnifiedForUsageProbe, buildCodexUsageView, extraToCodexSnapshot } from '../../src/lib/protocol/codex-usage.mjs'
+import {
+  codexUnifiedForUsageProbe,
+  buildCodexUsageView,
+  extraToCodexSnapshot,
+} from '../../src/lib/protocol/codex-usage.mjs'
 
 const live = {
   id: 'vm-13',
@@ -153,6 +157,26 @@ test('monitor reconciles Extra and does not call probeAccount', async () => {
     run.items.every((item) => item.reason === 'reconcile_extra'),
     true,
   )
+})
+
+test('usage monitor skips Magpie accounts because they have no local OAuth usage endpoint', async () => {
+  const probed = []
+  const reconciled = []
+  const monitor = createUsageProbeMonitor({
+    config: { interval_sec: 60, stale_sec: 60, run_on_start: false },
+    listTargets: () => [{ ...live, id: 'magpie-slot', magpie_slot: 'slot-a', magpie_account: 'a@example.test' }],
+    accountForVm: () => ({ account_id: 'magpie:a@example.test', unified: {} }),
+    reconcile: (vm) => reconciled.push(vm.id),
+    probeOne: async (vm) => {
+      probed.push(vm.id)
+      return { ok: true }
+    },
+  })
+  const run = await monitor.runOnce()
+  assert.deepEqual(reconciled, [])
+  assert.deepEqual(probed, [])
+  assert.equal(run.items[0].reason, 'magpie_usage_unavailable')
+  assert.equal((await monitor.probeNow('magpie-slot')).reason, 'magpie_usage_unavailable')
 })
 
 test('monitor hops /usage only for an elapsed Extra window', async () => {

@@ -38,6 +38,7 @@ import { useVmPerms } from '@/features/vm/vm-perms'
 
 /** 无法刷新时给出原因，与详情页 refreshBlocked 文案一致。 */
 export function refreshBlockedReason(vm: Vm): string {
+  if (vm.magpie_slot) return '上游凭证由 Magpie 管理'
   if (canRefreshCredential(vm)) return ''
   return credTypeOf(vm) === 'apikey'
     ? 'Console API Key 不能刷新'
@@ -101,7 +102,7 @@ export function VmActionMenu({
             <SlidersHorizontal />
             管理详情
           </DropdownMenuItem>
-          {actions.openProxy ? (
+          {actions.openProxy && !vm.magpie_slot ? (
             <DropdownMenuItem onSelect={() => actions.openProxy?.(vm)}>
               <Globe />
               代理配置
@@ -115,7 +116,7 @@ export function VmActionMenu({
             <RefreshCw />
             刷新数据
           </DropdownMenuItem>
-          {actions.pullModels ? (
+          {actions.pullModels && !vm.magpie_slot ? (
             <DropdownMenuItem
               disabled={!canModels || actions.pullingModelsId === vm.id}
               onSelect={() => actions.pullModels?.(vm)}

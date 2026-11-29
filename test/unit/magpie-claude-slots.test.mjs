@@ -1,0 +1,373 @@
+import assert from 'node:assert/strict'
+import http from 'node:http'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import test from 'node:test'
+import { createPanelHandler } from '../../src/lib/admin/panel-routes.mjs'
+import { rustKernelHealth, streamRustKernel } from '../../src/lib/transport/rust-kernel-client.mjs'
+import { countTokensViaKernel } from '../../src/lib/transport/go-worker-client.mjs'
+import {
+  collectLivePanelCredentials,
+  invalidateLiveCredentialCache,
+} from '../../src/lib/admin/panel-live-credentials.mjs'
+import { slotAllowsModel } from '../../src/lib/pool/slot-model-gate.mjs'
+import { getVm, listVms } from '../../src/lib/vm/vm-registry.mjs'
+
+function setup(project, manifest) {
+  const response = {}
+  const handle = createPanelHandler({
+    cfg: { paths: { project }, vm: { id: null } },
+    requireAuth(req) {
+      req.apiKeyKind = 'master'
+      req.panelRole = 'admin'
+      return true
+    },
+    json(_res, status, payload) {
+      response.status = status
+      response.body = payload
+      return true
+    },
+    readBody: async () => manifest,
+    proxyPool: {
+      unbindVm() {},
+      followProxyTimezoneEnabled: () => true,
+      proxyTimezone: () => 'UTC',
+      timezoneForVm: () => 'UTC',
+    },
+  })
+  return { handle, response }
+}
+
+test('Magpie Claude sync reaches health and Anthropic inference over the configured Unix socket', async (t) => {
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), 'magpie-claude-slots-'))
+  t.after(() => fs.rmSync(project, { recursive: true, force: true }))
+  const runtimeDir = path.join(project, 'runtime')
+  fs.mkdirSync(runtimeDir, { recursive: true })
+  const socketPath = path.join(runtimeDir, 'kernel.sock')
+  const tokenPath = path.join(runtimeDir, 'internal.token')
+  fs.writeFileSync(tokenPath, 'integration-test-token\n', { mode: 0o600 })
+  const server = http.createServer((req, res) => {
+    assert.equal(req.headers['x-kin-internal-token'], 'integration-test-token')
+    assert.equal(req.headers['x-craggemini-account'], 'slot-claude')
+    if (req.url === '/internal/health') {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ ok: true, ready: true, slot: 'slot-claude' }))
+      return
+    }
+    if (req.url === '/internal/v1/messages') {
+      assert.equal(req.headers['x-magpie-model'], 'claude/claude-sonnet-5-5')
+      assert.equal(req.headers['x-magpie-account'], 'claude@example.test')
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      res.end(
+        'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_1","content":[]}}\n\n' +
+          'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+      )
+      return
+    }
+    if (req.url === '/internal/v1/messages/count_tokens') {
+      assert.equal(req.headers['x-magpie-model'], 'claude/claude-sonnet-5-5')
+      assert.equal(req.headers['x-magpie-account'], 'claude@example.test')
+      const chunks = []
+      req.on('data', (chunk) => chunks.push(chunk))
+      req.on('end', () => {
+        const envelope = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+        assert.equal(envelope.body.model, 'claude-sonnet-5-5')
+        assert.ok(Array.isArray(envelope.body.messages))
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end('{"input_tokens":11}')
+      })
+      return
+    }
+    res.writeHead(404).end()
+  })
+  await new Promise((resolve, reject) => {
+    server.once('error', reject)
+    server.listen(socketPath, resolve)
+  })
+  t.after(() => new Promise((resolve) => server.close(resolve)))
+  const manifest = {
+    worker_socket: socketPath,
+    worker_token_file: tokenPath,
+    slots: {
+      'slot-claude': {
+        backend: 'claude',
+        model: 'claude/claude-sonnet-5-5',
+        account: 'claude@example.test',
+        api_key_file: '/run/secrets/upstream-key',
+      },
+    },
+  }
+  const { handle, response } = setup(project, manifest)
+  await handle(
+    { method: 'POST', url: '/api/panel/vms/magpie-slots' },
+    {},
+    new URL('http://localhost/api/panel/vms/magpie-slots'),
+  )
+  assert.equal(response.status, 200, JSON.stringify(response.body))
+  const record = getVm(project, 'slot-claude')
+  assert.equal(record.magpie_slot, 'slot-claude')
+  assert.equal(record.magpie_account, 'claude@example.test')
+  assert.equal(record.magpie_model, 'claude/claude-sonnet-5-5')
+  assert.equal(record.runtime.worker_socket, socketPath)
+  assert.equal(record.runtime.kernel_socket, socketPath)
+  assert.deepEqual(record.policy.allowed_models, ['claude/claude-sonnet-5-5'])
+  assert.deepEqual(record.claude, { account_uuid: 'magpie:claude@example.test' })
+  assert.equal(JSON.stringify(record).includes('upstream-key'), false)
+  const summary = listVms(project)[0]
+  assert.equal(summary.magpie_slot, 'slot-claude')
+  assert.equal(summary.runtime_type, 'magpie-kernel')
+  assert.deepEqual(summary.runtime, { type: 'magpie-kernel' })
+  assert.equal(JSON.stringify(summary).includes(tokenPath), false)
+  assert.equal(slotAllowsModel({ vm: record, model: 'claude-sonnet-5-5' }).ok, true)
+  assert.equal(slotAllowsModel({ vm: record, model: 'claude-opus-5-5' }).ok, false)
+  const exec = { vm: record, vmId: record.id, projectRoot: project }
+  const health = await rustKernelHealth(exec)
+  assert.equal(health.ok, true)
+  assert.equal(health.slot, 'slot-claude')
+  const events = []
+  const result = await streamRustKernel({
+    exec,
+    body: { model: 'claude-sonnet-5-5', stream: true, max_tokens: 16, messages: [{ role: 'user', content: 'ping' }] },
+    onEvent: (line) => events.push(line),
+  })
+  assert.equal(result.ok, true)
+  assert.ok(events.some((line) => line.includes('message_stop')))
+  const count = await countTokensViaKernel(exec, {
+    body: { model: 'claude-sonnet-5-5', messages: [{ role: 'user', content: 'ping' }] },
+  })
+  assert.equal(count.ok, true)
+  assert.equal(count.body.input_tokens, 11)
+  invalidateLiveCredentialCache()
+  const live = await collectLivePanelCredentials(project, [summary], { cacheMs: 0 })
+  assert.equal(live.has(record.id), false)
+})
+
+test('Magpie manifest removal parks removed slots and re-addition clears only that park', async (t) => {
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), 'magpie-claude-remove-'))
+  t.after(() => fs.rmSync(project, { recursive: true, force: true }))
+  const dir = path.join(project, 'vms')
+  fs.mkdirSync(dir, { recursive: true })
+  const runtimeDir = path.join(project, 'runtime')
+  fs.mkdirSync(runtimeDir, { recursive: true })
+  const socketPath = path.join(runtimeDir, 'kernel.sock')
+  const tokenPath = path.join(runtimeDir, 'token')
+  fs.writeFileSync(tokenPath, 'token\n')
+  const server = http.createServer((_req, res) => res.end('{}'))
+  await new Promise((resolve, reject) => {
+    server.once('error', reject)
+    server.listen(socketPath, resolve)
+  })
+  t.after(() => new Promise((resolve) => server.close(resolve)))
+  fs.writeFileSync(
+    path.join(dir, 'slot-old.json'),
+    JSON.stringify({
+      id: 'slot-old',
+      platform: 'anthropic',
+      family: 'claude',
+      status: 'running',
+      schedulable: true,
+      magpie_slot: 'slot-old',
+      magpie_account: 'old@example.test',
+      runtime: {
+        kernel_socket: socketPath,
+        worker_socket: socketPath,
+        worker_token_file: tokenPath,
+      },
+    }),
+  )
+  const removed = setup(project, {
+    worker_socket: socketPath,
+    worker_token_file: tokenPath,
+    slots: {},
+    replace: true,
+  })
+  await removed.handle(
+    { method: 'POST', url: '/api/panel/vms/magpie-slots' },
+    {},
+    new URL('http://localhost/api/panel/vms/magpie-slots'),
+  )
+  assert.equal(removed.response.status, 200)
+  assert.equal(getVm(project, 'slot-old').unschedulable.reason, 'magpie_slot_removed')
+
+  const restored = setup(project, {
+    worker_socket: socketPath,
+    worker_token_file: tokenPath,
+    slots: {
+      'slot-old': { backend: 'claude', model: 'claude/claude-sonnet-5-5', account: 'old@example.test' },
+    },
+  })
+  await restored.handle(
+    { method: 'POST', url: '/api/panel/vms/magpie-slots' },
+    {},
+    new URL('http://localhost/api/panel/vms/magpie-slots'),
+  )
+  const record = getVm(project, 'slot-old')
+  assert.equal(restored.response.status, 200)
+  assert.equal(record.unschedulable, undefined)
+  assert.equal(record.schedulable, true)
+  assert.equal(record.runtime.kernel_socket, socketPath)
+})
+
+test('Magpie Claude manifest sync rejects duplicate accounts before writing records', async (t) => {
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), 'magpie-claude-duplicate-'))
+  t.after(() => fs.rmSync(project, { recursive: true, force: true }))
+  const manifest = {
+    worker_socket: '/run/magpie/kernel.sock',
+    worker_token_file: '/run/secrets/internal-token',
+    slots: [
+      { id: 'slot-a', backend: 'claude', model: 'claude/claude-sonnet-5-5', account: 'same@example.test' },
+      { id: 'slot-b', backend: 'claude', model: 'claude/claude-sonnet-5-5', account: 'SAME@example.test' },
+    ],
+  }
+  const { handle, response } = setup(project, manifest)
+  await handle(
+    { method: 'POST', url: '/api/panel/vms/magpie-slots' },
+    {},
+    new URL('http://localhost/api/panel/vms/magpie-slots'),
+  )
+  assert.equal(response.status, 409)
+  assert.equal(response.body.error.code, 'duplicate_magpie_slot')
+  assert.deepEqual(listVms(project), [])
+})
+
+test('Magpie Claude manifest sync rejects an account already assigned to a native Claude slot', async (t) => {
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), 'magpie-claude-native-duplicate-'))
+  t.after(() => fs.rmSync(project, { recursive: true, force: true }))
+  fs.mkdirSync(path.join(project, 'vms'), { recursive: true })
+  fs.writeFileSync(
+    path.join(project, 'vms', 'native-claude.json'),
+    JSON.stringify({
+      id: 'native-claude',
+      platform: 'anthropic',
+      family: 'claude',
+      status: 'running',
+      schedulable: true,
+      email: 'same@example.test',
+      claude: { email: 'same@example.test', access_token: 'present', refresh_token: 'present' },
+    }),
+  )
+  const { handle, response } = setup(project, {
+    worker_socket: '/run/magpie/kernel.sock',
+    worker_token_file: '/run/secrets/internal-token',
+    slots: {
+      'slot-claude': { backend: 'claude', model: 'claude/claude-sonnet-5-5', account: 'SAME@example.test' },
+    },
+  })
+  await handle(
+    { method: 'POST', url: '/api/panel/vms/magpie-slots' },
+    {},
+    new URL('http://localhost/api/panel/vms/magpie-slots'),
+  )
+  assert.equal(response.status, 409)
+  assert.equal(response.body.error.code, 'duplicate_magpie_account')
+  assert.equal(getVm(project, 'slot-claude'), null)
+})
+
+test('Magpie account duplicate guard ignores a Codex slot with the same email', async (t) => {
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), 'magpie-claude-codex-'))
+  t.after(() => fs.rmSync(project, { recursive: true, force: true }))
+  fs.mkdirSync(path.join(project, 'vms'), { recursive: true })
+  fs.writeFileSync(
+    path.join(project, 'vms', 'codex-slot.json'),
+    JSON.stringify({
+      id: 'codex-slot',
+      platform: 'openai',
+      family: 'codex',
+      status: 'running',
+      email: 'same@example.test',
+      codex: { access_token: 'present', refresh_token: 'present' },
+    }),
+  )
+  const runtimeDir = path.join(project, 'runtime')
+  fs.mkdirSync(runtimeDir, { recursive: true })
+  const socketPath = path.join(runtimeDir, 'kernel.sock')
+  const tokenPath = path.join(runtimeDir, 'token')
+  fs.writeFileSync(tokenPath, 'token\n')
+  const server = http.createServer((_req, res) => res.end('{}'))
+  await new Promise((resolve, reject) => {
+    server.once('error', reject)
+    server.listen(socketPath, resolve)
+  })
+  t.after(() => new Promise((resolve) => server.close(resolve)))
+  const { handle, response } = setup(project, {
+    worker_socket: socketPath,
+    worker_token_file: tokenPath,
+    slots: [{ id: 'slot-magpie', backend: 'claude', model: 'claude/claude-sonnet-5-5', account: 'SAME@example.test' }],
+  })
+  await handle(
+    { method: 'POST', url: '/api/panel/vms/magpie-slots' },
+    {},
+    new URL('http://localhost/api/panel/vms/magpie-slots'),
+  )
+  assert.equal(response.status, 200, JSON.stringify(response.body))
+  assert.equal(getVm(project, 'slot-magpie').schedulable, true)
+})
+
+test('Magpie sync scope is isolated by kernel socket across repeated deployments', async (t) => {
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), 'magpie-claude-groups-'))
+  t.after(() => fs.rmSync(project, { recursive: true, force: true }))
+  const runtimeDir = path.join(project, 'runtime')
+  fs.mkdirSync(runtimeDir, { recursive: true })
+  const runtimes = []
+  for (const suffix of ['one', 'two']) {
+    const socketPath = path.join(runtimeDir, `${suffix}.sock`)
+    const tokenPath = path.join(runtimeDir, `${suffix}.token`)
+    fs.writeFileSync(tokenPath, `${suffix}-token\n`)
+    const server = http.createServer((_req, res) => res.end('{}'))
+    await new Promise((resolve, reject) => {
+      server.once('error', reject)
+      server.listen(socketPath, resolve)
+    })
+    runtimes.push({ socketPath, tokenPath, server })
+    t.after(() => new Promise((resolve) => server.close(resolve)))
+  }
+  const [first, second] = runtimes
+  const sync = async (runtime, slotId) => {
+    const { handle, response } = setup(project, {
+      worker_socket: runtime.socketPath,
+      worker_token_file: runtime.tokenPath,
+      slots: [{ id: slotId, backend: 'claude', model: 'claude/claude-sonnet-5-5', account: 'same@example.test' }],
+    })
+    await handle(
+      { method: 'POST', url: '/api/panel/vms/magpie-slots' },
+      {},
+      new URL('http://localhost/api/panel/vms/magpie-slots'),
+    )
+    return response
+  }
+  assert.equal((await sync(first, 'slot-one')).status, 200)
+  assert.equal((await sync(second, 'slot-two')).status, 200)
+  assert.equal(getVm(project, 'slot-one').schedulable, true)
+  assert.equal(getVm(project, 'slot-two').schedulable, true)
+  assert.equal(getVm(project, 'slot-one').runtime.kernel_socket, first.socketPath)
+  assert.equal(getVm(project, 'slot-two').runtime.kernel_socket, second.socketPath)
+})
+
+test('Magpie sync requires an explicit slots property and explicit replace for an empty manifest', async (t) => {
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), 'magpie-claude-empty-'))
+  t.after(() => fs.rmSync(project, { recursive: true, force: true }))
+  const runtimeDir = path.join(project, 'runtime')
+  fs.mkdirSync(runtimeDir, { recursive: true })
+  const socketPath = path.join(runtimeDir, 'kernel.sock')
+  const tokenPath = path.join(runtimeDir, 'token')
+  fs.writeFileSync(tokenPath, 'token\n')
+  const server = http.createServer((_req, res) => res.end('{}'))
+  await new Promise((resolve, reject) => {
+    server.once('error', reject)
+    server.listen(socketPath, resolve)
+  })
+  t.after(() => new Promise((resolve) => server.close(resolve)))
+  for (const body of [
+    { worker_socket: socketPath, worker_token_file: tokenPath },
+    { worker_socket: socketPath, worker_token_file: tokenPath, slots: {} },
+  ]) {
+    const { handle, response } = setup(project, body)
+    await handle(
+      { method: 'POST', url: '/api/panel/vms/magpie-slots' },
+      {},
+      new URL('http://localhost/api/panel/vms/magpie-slots'),
+    )
+    assert.equal(response.status, 400)
+  }
+})

@@ -38,9 +38,10 @@ export async function checkRustInferenceAdmission(opts) {
 export function rustKernelPaths(exec = {}) {
   const base = workerPaths(exec)
   const runDir = base.runDir
+  const magpieSocket = exec?.vm?.magpie_slot ? exec?.vm?.runtime?.worker_socket : null
   return {
     runDir,
-    socketPath: exec.vm?.runtime?.kernel_socket || (runDir ? path.join(runDir, 'kernel.sock') : null),
+    socketPath: exec.vm?.runtime?.kernel_socket || magpieSocket || (runDir ? path.join(runDir, 'kernel.sock') : null),
     tokenPath: base.tokenPath,
     configPath: runDir ? path.join(runDir, 'kernel.json') : null,
   }
@@ -54,6 +55,7 @@ export function withRustKernelExec(exec) {
       ...(exec?.vm || {}),
       runtime: {
         ...(exec?.vm?.runtime || {}),
+        kernel_socket: paths.socketPath,
         worker_socket: paths.socketPath,
         worker_token_file: paths.tokenPath,
         worker_run_dir: paths.runDir,

@@ -1078,6 +1078,7 @@ export function isHealthProbeTarget(vm, now = Date.now()) {
   }
   // Off-shift slots take no real traffic, probes included (a probe is a pinned real chat).
   if (!evaluateActiveHours(activeHoursOf(vm), now, vm.timezone).active) return false
+  if (vm.magpie_slot && vm.magpie_model) return true
   if (vm.claude) return vmHasClaudeCredential(vm)
   return !!(vm.has_token || vm.has_refresh)
 }

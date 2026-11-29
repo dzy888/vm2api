@@ -793,7 +793,11 @@ func (k *Kernel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusUnauthorized, "unauthorized", "invalid internal token")
 			return
 		}
-		if slotID := r.URL.Query().Get("slot"); slotID != "" {
+		slotID := r.URL.Query().Get("slot")
+		if slotID == "" {
+			slotID = r.Header.Get("x-craggemini-account")
+		}
+		if slotID != "" {
 			if _, exists := k.config.Slots[slotID]; !exists {
 				writeError(w, http.StatusNotFound, "magpie_slot_not_configured", "slot is not configured")
 				return
@@ -803,10 +807,24 @@ func (k *Kernel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if !ready {
 				status = http.StatusServiceUnavailable
 			}
-			writeJSON(w, status, map[string]any{"ok": ready, "slot": slotID, "ready": ready, "error": message})
+			writeJSON(w, status, map[string]any{
+				"ok":                         ready,
+				"slot":                       slotID,
+				"ready":                      ready,
+				"error":                      message,
+				"classifier_request_context": true,
+				"count_tokens_v1":            true,
+			})
 			return
 		}
-		body := map[string]any{"ok": true, "ready": true, "backend": "magpie", "slots": len(k.config.Slots)}
+		body := map[string]any{
+			"ok":                         true,
+			"ready":                      true,
+			"backend":                    "magpie",
+			"slots":                      len(k.config.Slots),
+			"classifier_request_context": true,
+			"count_tokens_v1":            true,
+		}
 		if r.URL.Query().Get("upstream") != "" {
 			ready := true
 			states := map[string]map[string]any{}
@@ -855,7 +873,12 @@ func (k *Kernel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "magpie_slot_not_configured", "slot is not configured")
 		return
 	}
-	if r.URL.Path != "/internal/v1/messages" && pathSlotID != slotID {
+	countTokens := r.URL.Path == "/internal/v1/messages/count_tokens" || strings.HasSuffix(r.URL.Path, "/messages/count_tokens")
+	if r.URL.Path != "/internal/v1/messages" && !countTokens && pathSlotID != slotID {
+		writeError(w, http.StatusNotFound, "not_found", "route not found")
+		return
+	}
+	if countTokens && pathSlotID == "" && r.URL.Path != "/internal/v1/messages/count_tokens" {
 		writeError(w, http.StatusNotFound, "not_found", "route not found")
 		return
 	}
@@ -891,15 +914,19 @@ func (k *Kernel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		configInvalid("configured gateway key ID does not match the vm2api slot preference")
 		return
 	}
-	k.proxyTurn(w, r, slotID, slot)
+	k.proxyTurn(w, r, slotID, slot, countTokens)
 }
 
 func accountSlotFromPath(path string) string {
 	const prefix = "/internal/v1/accounts/"
-	if !strings.HasPrefix(path, prefix) || !strings.HasSuffix(path, "/messages") {
+	suffix := "/messages"
+	if strings.HasSuffix(path, "/messages/count_tokens") {
+		suffix = "/messages/count_tokens"
+	}
+	if !strings.HasPrefix(path, prefix) || !strings.HasSuffix(path, suffix) {
 		return ""
 	}
-	return strings.TrimSuffix(strings.TrimPrefix(path, prefix), "/messages")
+	return strings.TrimSuffix(strings.TrimPrefix(path, prefix), suffix)
 }
 
 func (k *Kernel) authorized(r *http.Request) (bool, error) {
@@ -939,7 +966,7 @@ func (k *Kernel) slotAPIKey(slot Slot) ([]byte, error) {
 	return key, nil
 }
 
-func (k *Kernel) proxyTurn(w http.ResponseWriter, r *http.Request, slotID string, slot Slot) {
+func (k *Kernel) proxyTurn(w http.ResponseWriter, r *http.Request, slotID string, slot Slot, countTokens bool) {
 	sm := k.metricsForSlot(slotID)
 	sm.requests.Add(1)
 	sm.inflight.Add(1)
@@ -966,7 +993,12 @@ func (k *Kernel) proxyTurn(w http.ResponseWriter, r *http.Request, slotID string
 	// apart from the routed model.
 	protocol := requestProtocol(body)
 	if protocol == "anthropic" {
-		streamJSON, _ := json.Marshal(envelope.Stream)
+		if slot.Backend != "claude" {
+			k.metricsForSlot(slotID).configInvalid.Add(1)
+			writeError(w, http.StatusBadRequest, "magpie_protocol_mismatch", "an Anthropic Messages turn needs a Claude Code account slot")
+			return
+		}
+		streamJSON, _ := json.Marshal(envelope.Stream && !countTokens)
 		body["stream"] = streamJSON
 	}
 	modelJSON, _ := json.Marshal(slot.Model)
@@ -978,7 +1010,11 @@ func (k *Kernel) proxyTurn(w http.ResponseWriter, r *http.Request, slotID string
 	}
 	upstreamURL := *slot.baseURL
 	if protocol == "anthropic" {
-		upstreamURL.Path = strings.TrimRight(upstreamURL.Path, "/") + "/v1/messages"
+		path := "/v1/messages"
+		if countTokens {
+			path += "/count_tokens"
+		}
+		upstreamURL.Path = strings.TrimRight(upstreamURL.Path, "/") + path
 	} else {
 		operation := "generateContent"
 		if envelope.Stream {
@@ -1022,6 +1058,13 @@ func (k *Kernel) proxyTurn(w http.ResponseWriter, r *http.Request, slotID string
 	// Each slot owns exactly one account, one Magpie origin and one gateway key.
 	if protocol == "anthropic" {
 		upstream.Header.Set("Authorization", "Bearer "+string(magpieKey))
+		// The caller's Anthropic headers decide beta features; the adapter's
+		// own auth and session headers stay authoritative.
+		for _, name := range []string{"anthropic-beta", "anthropic-version", "user-agent"} {
+			if value := headerFromEnvelope(envelope.Headers, name); value != "" {
+				upstream.Header.Set(name, value)
+			}
+		}
 	} else {
 		upstream.Header.Set("X-Goog-Api-Key", string(magpieKey))
 	}
@@ -1075,7 +1118,9 @@ func (k *Kernel) proxyTurn(w http.ResponseWriter, r *http.Request, slotID string
 	if servedModel := response.Header.Get("X-Magpie-Model"); servedModel != "" {
 		w.Header().Set("X-Magpie-Model", servedModel)
 	}
-	if !envelope.Stream {
+	contentType := strings.ToLower(response.Header.Get("Content-Type"))
+	isEventStream := strings.Contains(contentType, "text/event-stream")
+	if !envelope.Stream || response.StatusCode != http.StatusOK || !isEventStream {
 		payload, readErr := io.ReadAll(io.LimitReader(response.Body, maxRequestBytes+1))
 		if readErr != nil || len(payload) > maxRequestBytes {
 			k.metrics.turnsFailed.Add(1)
@@ -1115,7 +1160,11 @@ func (k *Kernel) proxyTurn(w http.ResponseWriter, r *http.Request, slotID string
 					break
 				}
 				pending = rest
-				sawFinish = sawFinish || sseFrameHasFinish(frame)
+				if protocol == "anthropic" {
+					sawFinish = sawFinish || sseFrameAnthropicFinished(frame)
+				} else {
+					sawFinish = sawFinish || sseFrameHasFinish(frame)
+				}
 				sawError = sawError || sseFrameIsError(frame)
 			}
 			if _, writeErr := w.Write(buf[:n]); writeErr != nil {
@@ -1131,8 +1180,7 @@ func (k *Kernel) proxyTurn(w http.ResponseWriter, r *http.Request, slotID string
 				sm.failed.Add(1)
 				if ctx.Err() != nil && r.Context().Err() == nil && !sawError {
 					k.metrics.streamTimeouts.Add(1)
-					frame := []byte("event: error\ndata: {\"status\":504,\"error\":{\"code\":\"gemini_inference_timeout\",\"message\":\"Magpie stream exceeded first-byte or idle timeout\"}}\n\n")
-					_, _ = w.Write(frame)
+					_, _ = w.Write(streamErrorFrame(protocol, http.StatusGatewayTimeout, "gemini_inference_timeout", "Magpie stream exceeded first-byte or idle timeout"))
 					if canFlush {
 						flusher.Flush()
 					}
@@ -1144,12 +1192,15 @@ func (k *Kernel) proxyTurn(w http.ResponseWriter, r *http.Request, slotID string
 			if !sawFinish && !sawError {
 				k.metrics.turnsFailed.Add(1)
 				sm.failed.Add(1)
-				frame := []byte("event: error\ndata: {\"status\":502,\"error\":{\"code\":\"gemini_inference_invalid_output\",\"message\":\"Magpie stream ended before finishReason\"}}\n\n")
-				_, _ = w.Write(frame)
+				code, message := "gemini_inference_invalid_output", "Magpie stream ended before finishReason"
+				if protocol == "anthropic" {
+					code, message = "magpie_stream_incomplete", "Magpie stream ended before message_stop"
+				}
+				_, _ = w.Write(streamErrorFrame(protocol, http.StatusBadGateway, code, message))
 				if canFlush {
 					flusher.Flush()
 				}
-				k.logTurn(requestID, slotID, slot, http.StatusBadGateway, "gemini_inference_invalid_output", time.Since(started))
+				k.logTurn(requestID, slotID, slot, http.StatusBadGateway, code, time.Since(started))
 			} else {
 				if sawError {
 					k.metrics.turnsFailed.Add(1)
@@ -1451,6 +1502,53 @@ func (k *Kernel) releaseUpstream(key string) {
 	}
 }
 
+// requestProtocol names the wire protocol of the forwarded body. A Claude
+// Code account (imported as Claude Code OAuth) carries Anthropic Messages
+// (`messages`); a Gemini account carries Gemini `contents`.
+func requestProtocol(body map[string]json.RawMessage) string {
+	if messages, ok := body["messages"]; ok && len(messages) > 0 && !bytes.Equal(bytes.TrimSpace(messages), []byte("null")) {
+		return "anthropic"
+	}
+	return "gemini"
+}
+
+func headerFromEnvelope(headers map[string]string, name string) string {
+	for key, value := range headers {
+		if !strings.EqualFold(key, name) {
+			continue
+		}
+		value = strings.TrimSpace(value)
+		if value == "" || strings.ContainsAny(value, "\r\n") {
+			return ""
+		}
+		if len(value) > 256 {
+			value = value[:256]
+		}
+		return value
+	}
+	return ""
+}
+
+func sessionFromHeaders(headers map[string]string) string {
+	for _, name := range []string{"session-id", "x-claude-code-session-id", "x-conversation-id"} {
+		var value string
+		for key, candidate := range headers {
+			if strings.EqualFold(key, name) {
+				value = strings.TrimSpace(candidate)
+				break
+			}
+		}
+		if value == "" {
+			continue
+		}
+		if len(value) > 128 {
+			value = value[:128]
+		}
+		return value
+	}
+	return ""
+}
+
 func sessionFromBody(body map[string]json.RawMessage) string {
 	for _, key := range []string{"conversation_id", "conversationId"} {
 		var id string
@@ -1513,6 +1611,48 @@ func sseFrameHasFinish(frame []byte) bool {
 		}
 	}
 	return false
+}
+
+// sseFrameAnthropicFinished reports the terminal event of an Anthropic
+// Messages stream. `message_delta` carries the stop reason but the stream
+// still owes a `message_stop`; only that ends it.
+func sseFrameAnthropicFinished(frame []byte) bool {
+	for _, line := range bytes.Split(frame, []byte("\n")) {
+		line = bytes.TrimSuffix(line, []byte("\r"))
+		if !bytes.HasPrefix(line, []byte("data:")) {
+			continue
+		}
+		value := bytes.TrimSpace(bytes.TrimPrefix(line, []byte("data:")))
+		var payload struct {
+			Type string `json:"type"`
+		}
+		if json.Unmarshal(value, &payload) == nil && payload.Type == "message_stop" {
+			return true
+		}
+	}
+	return false
+}
+
+// streamErrorFrame writes the protocol's own error event, so a Claude client
+// receives an Anthropic error and a Gemini client a Gemini one.
+func streamErrorFrame(protocol string, status int, code, message string) []byte {
+	var payload any
+	if protocol == "anthropic" {
+		payload = map[string]any{
+			"type":  "error",
+			"error": map[string]any{"type": "api_error", "code": code, "message": message},
+		}
+	} else {
+		payload = map[string]any{
+			"status": status,
+			"error":  map[string]any{"code": code, "message": message},
+		}
+	}
+	encoded, err := json.Marshal(payload)
+	if err != nil {
+		return []byte("event: error\ndata: {\"error\":{\"code\":\"magpie_stream_error\"}}\n\n")
+	}
+	return append([]byte("event: error\ndata: "), append(encoded, []byte("\n\n")...)...)
 }
 
 func sseFrameIsError(frame []byte) bool {

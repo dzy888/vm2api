@@ -437,11 +437,13 @@ function VmDetailBody({
   const today = vmTodayCounts(vm, data.billing)
   const credType = credTypeOf(vm)
   const officialCc = supportsOfficialCc(vm)
-  const canRefresh = canRefreshCredential(vm)
+  const canRefresh = !vm.magpie_slot && canRefreshCredential(vm)
   // gateway 的 credential_mode_unsupported 在「手动初装」与「刷新凭证」下
   // 语义不同，这里按各自来源给文案，提前禁用而不是等 400。
   const refreshBlocked =
-    credType === 'apikey'
+    credType === 'magpie'
+      ? '上游凭证由 Magpie 管理'
+      : credType === 'apikey'
       ? 'Console API Key 不能刷新'
       : credType === 'setup-token' && !vm.has_refresh
         ? '官方 Setup Token（无 refresh）不能刷新'

@@ -62,9 +62,7 @@ export function isUsageProbeTarget(vm) {
   if (!hasRefreshPresence(vm.claude) && !vm.has_refresh && !vm.has_token) return false
   const grantErr = String(vm.claude?.refresh_error || vm.refresh_error || '')
   // Skip probing revoked grants: the usage call would just 401 upstream on a dead token.
-  if (
-    /invalid_grant|refresh token not found|oauth_revoked|token_revoked|invalidated oauth token/i.test(grantErr)
-  )
+  if (/invalid_grant|refresh token not found|oauth_revoked|token_revoked|invalidated oauth token/i.test(grantErr))
     return false
   // A parked org-disabled slot never recovers on its own (operator-only): stop
   // probing it — each hop would just burn an upstream 403 on a dead token and
@@ -278,6 +276,8 @@ export function createUsageProbeMonitor(opts = {}) {
     if (typeof opts.probeOne !== 'function') return Promise.resolve({ vm_id: vmId, ok: false, reason: 'no_prober' })
     const vm = listTargets().find((item) => item.id === vmId)
     if (!vm) return Promise.resolve({ vm_id: vmId, ok: false, reason: 'not_target', source: null })
+    if (vm.magpie_slot)
+      return Promise.resolve({ vm_id: vmId, ok: false, reason: 'magpie_usage_unavailable', source: null })
     return probeVm(vm, reason)
   }
 
@@ -290,6 +290,10 @@ export function createUsageProbeMonitor(opts = {}) {
       const due = []
       const staleMs = config.stale_sec * 1000
       for (const vm of targets) {
+        if (vm.magpie_slot) {
+          items.push({ vm_id: vm.id, ok: true, reason: 'magpie_usage_unavailable', source: null })
+          continue
+        }
         const account = typeof opts.accountForVm === 'function' ? opts.accountForVm(vm) : null
         if (typeof opts.reconcile === 'function') {
           try {

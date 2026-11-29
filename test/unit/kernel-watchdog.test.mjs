@@ -121,6 +121,22 @@ test('watchdog targets inherited rust; stored go is rust; skips Codex and stoppe
   assert.equal(isKernelWatchdogTarget({ id: 'vm-kvm', runtime_kind: 'kvm' }, rustRouting), true)
   assert.equal(isKernelWatchdogTarget({ id: 'gpt-01', platform: 'openai' }, rustRouting), false)
   assert.equal(isKernelWatchdogTarget({ id: 'gpt-01', family: 'codex', inference_engine: 'rust' }, rustRouting), false)
+  assert.equal(
+    isKernelWatchdogTarget(
+      {
+        id: 'slot-magpie',
+        inference_engine: 'rust',
+        magpie_slot: 'slot-magpie',
+        runtime: {
+          kernel_socket: '/run/magpie/kernel.sock',
+          worker_socket: '/run/magpie/kernel.sock',
+          worker_token_file: '/run/token',
+        },
+      },
+      rustRouting,
+    ),
+    false,
+  )
 })
 
 test('watchdog restarts only a dead kernel or one that gave up on its CLI', async () => {

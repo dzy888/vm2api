@@ -328,6 +328,17 @@ const UPSTREAM_400_GATEWAY_LOCAL_CODES = new Set([
   'classifier_invalid_cache',
   'invalid_request_context',
   'slot_oauth_unavailable',
+  'slot_required',
+  'slot_mismatch',
+  'magpie_protocol_mismatch',
+  'magpie_slot_not_configured',
+  'magpie_slot_config_invalid',
+  'magpie_slot_isolation_failed',
+  'magpie_kernel_config_managed',
+  'magpie_backend_not_allowed',
+  'magpie_model_invalid',
+  'magpie_key_not_allowed',
+  'magpie_account_invalid',
 ])
 const UPSTREAM_400_LICENSE_CODE_RE =
   /^license_(?:required|expired|not_yet_valid|invalid|binding_mismatch|unconfigured|crag_host_over_quota|crag_host_usage_unverified)$/i

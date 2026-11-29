@@ -16,6 +16,8 @@ import path from 'node:path'
 import { readRoutingConfigFile } from '../core/config.mjs'
 import { getVm, vmHasClaudeCredential } from '../vm/vm-registry.mjs'
 import { isCodexVm } from '../vm/vm-kind.mjs'
+import { isMagpieRuntimeSlot } from '../pool/schedule-eligibility.mjs'
+import { modelMatchesAllowlist } from '../pool/slot-model-gate.mjs'
 import { summarizeCodexSlot, readCodexAccounts, writeCodexAccounts } from '../vm/codex-slot.mjs'
 import { isLocalEgressProxy } from '../vm/egress.mjs'
 import { hostProxyUrlForVm } from '../vm/slot-host.mjs'
@@ -317,6 +319,18 @@ export async function resolveTestModels({
 } = {}) {
   const vm = vmId && projectRoot ? getVm(projectRoot, vmId) : null
   const kind = vm ? (isCodexVm(vm) ? 'openai' : 'anthropic') : normalizeTestPlatform(platform)
+  if (vm?.magpie_slot && vm.magpie_model) {
+    const id = String(vm.magpie_model)
+      .replace(/^claude\//, '')
+      .trim()
+    return {
+      items: [{ id, label: id, family: 'claude', source: 'magpie-manifest' }],
+      platform: 'anthropic',
+      protocol: 'anthropic.messages',
+      inbound_path: '/v1/messages',
+      source: 'magpie-manifest',
+    }
+  }
   let source = 'policy'
   if (refresh && kind === 'openai' && projectRoot) {
     const live = await refreshCodexCatalogFromSlot({
@@ -998,6 +1012,7 @@ export async function runVmTestChat(opts = {}) {
   push('info', `状态 running=${vm.status === 'running'} schedulable=${vm.schedulable !== false}`)
   const routing = loadRouting(projectRoot)
   const codex = isCodexVm(vm)
+  const magpieRuntime = isMagpieRuntimeSlot(vm)
   const inferenceEngine = codex ? null : resolveInferenceEngine(vm, routing)
   const cliHop = !codex && resolveOfficialCcInference(vm, routing) === 'cli-hop'
   const dataplane = codex ? null : resolveKernelDataplane(vm, routing) || 'wrap'
@@ -1006,12 +1021,12 @@ export async function runVmTestChat(opts = {}) {
     dataplane === 'crag' && cragVersion === 'self'
       ? '自研 Claude 内核'
       : dataplane === 'crag' && cragVersion === 'v2'
-      ? 'CRAG v2 原生 worker'
-      : dataplane === 'crag'
-        ? 'cc-node + CRAG kernel'
-        : dataplane === 'cc'
-          ? 'cc-node + wrap kernel'
-          : 'cli-node + wrap kernel'
+        ? 'CRAG v2 原生 worker'
+        : dataplane === 'crag'
+          ? 'cc-node + CRAG kernel'
+          : dataplane === 'cc'
+            ? 'cc-node + wrap kernel'
+            : 'cli-node + wrap kernel'
   push(
     'info',
     codex
@@ -1034,7 +1049,7 @@ export async function runVmTestChat(opts = {}) {
         duration_ms: Date.now() - started,
       })
     }
-  } else if (!vmHasClaudeCredential(vm)) {
+  } else if (!magpieRuntime && !vmHasClaudeCredential(vm)) {
     push('error', '无 OAuth / Setup Token / Console Key')
     return done({
       ok: false,
@@ -1046,7 +1061,8 @@ export async function runVmTestChat(opts = {}) {
   }
   const unofficial =
     !codex &&
-    (cliHop ||
+    (magpieRuntime ||
+      cliHop ||
       opts.unofficial === true ||
       credMode === 'setup-token' ||
       credMode === 'official-setup-token' ||
@@ -1070,7 +1086,7 @@ export async function runVmTestChat(opts = {}) {
         }`,
   )
 
-  if (!vm.proxy?.url && !vm.proxy?.host) {
+  if (!magpieRuntime && !vm.proxy?.url && !vm.proxy?.host) {
     push('error', '未绑定 SOCKS5，拒绝测试。请先绑代理，不要测无出口的旧槽。')
     return done({
       ok: false,
@@ -1080,13 +1096,28 @@ export async function runVmTestChat(opts = {}) {
       duration_ms: Date.now() - started,
     })
   }
-  push('info', `代理 ${vm.proxy?.host || 'bound'}`)
+  push('info', magpieRuntime ? `Magpie 槽 ${vm.magpie_slot} 管理上游出口` : `代理 ${vm.proxy?.host || 'bound'}`)
 
   let model = String(opts.model || '').trim()
   let serviceTier = null
   if (!model) {
     const models = listTestableModels(codex ? 'openai' : 'anthropic')
-    model = models[0]?.id || (codex ? 'gpt-5.4' : 'claude-haiku-4-5-20251001')
+    model = magpieRuntime
+      ? String(vm.magpie_model || '').replace(/^claude\//, '')
+      : models[0]?.id || (codex ? 'gpt-5.4' : 'claude-haiku-4-5-20251001')
+  }
+  if (magpieRuntime) {
+    const configuredModel = String(vm.magpie_model || '').replace(/^claude\//, '')
+    if (!configuredModel || !modelMatchesAllowlist(model, [vm.magpie_model])) {
+      return done({
+        ok: false,
+        vm_id: vmId,
+        model,
+        error: { code: 'model_not_allowed', message: 'model does not match this Magpie slot' },
+        log,
+        duration_ms: Date.now() - started,
+      })
+    }
   }
   push('info', `模型 ${model}`)
 

@@ -30,6 +30,7 @@ const UNSCHEDULABLE_REASONS = Object.freeze({
   proxy_desynced: '代理失配',
   runtime_start_failed: '启动失败',
   maintenance_failed: '自动维护失败',
+  magpie_slot_removed: 'Magpie 清单已移除',
   circuit_escalated: '熔断升级',
   legacy_unknown: '待确认',
   vm_stopped: '已关机',
@@ -97,7 +98,7 @@ const STATELESS = [
   /^(concurrency_limit|concurrency_disabled|rpm_limit|slot_busy|quota_band_inflight|refresh_pending)$/,
   /^(model_cooldown|fable_cooldown|fable_concurrency|fable_timeout|fable_plan_denied|fable_credits_required|fable_rate_limited|fable_requires_max|model_not_allowed|platform_mismatch|codex_vm)$/,
   /^(quota_guard_request_too_large|no_eligible_accounts|pool_overload_cooldown|pool_rate_limited|rate_limited_request|vm_unschedulable|runtime_missing)$/,
-  /^(wrap_connection_error|worker_transport_failure|worker_timeout|worker_process_exit|upstream_network_error|stream_interrupted|empty_response|incomplete_assistant|downstream_committed_or_incomplete|provider_timeout|client_cancelled|oauth_unconfirmed)$/,
+  /^(wrap_connection_error|worker_transport_failure|worker_timeout|worker_process_exit|upstream_network_error|stream_interrupted|empty_response|incomplete_assistant|downstream_committed_or_incomplete|provider_timeout|client_cancelled|oauth_unconfirmed|crag_prompt_replace_empty_unsupported)$/,
   // Quota reset-boundary write-guard rejections (stale pre-reset samples ignored; never restrict a slot).
   /^(pre_reset_generation|pre_reset_started_at|pre_reset_probed_at|missing_reset_timing)$/,
   // Seat placement labels (why this VM was picked), not a slot condition.

@@ -363,6 +363,15 @@ export async function updateOneSlot(
   const id = vm.id
   const kind = runtimeKind(vm)
   const result = { id, ok: false, action, runtime_kind: kind }
+  if (vm.magpie_slot) {
+    return {
+      ...result,
+      ok: true,
+      skipped: true,
+      skip_reason: 'external_magpie_kernel',
+      code: 'magpie_runtime_external',
+    }
+  }
   try {
     if (action === 'reload' || action === 'roll') {
       const reloaded = await reloadFn(vm, projectRoot, { routing })

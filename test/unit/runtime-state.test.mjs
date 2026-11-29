@@ -105,6 +105,67 @@ test('failed power-on never publishes successful runtime metadata', async (t) =>
   assert.equal(saved.runtime.stopped, true)
 })
 
+test('Magpie power-on is a health check and preserves the managed runtime paths', async (t) => {
+  const { file, options } = fixture(t)
+  const runtime = {
+    kernel_socket: '/run/magpie/kernel.sock',
+    worker_socket: '/run/magpie/kernel.sock',
+    worker_token_file: '/run/secrets/token',
+  }
+  patchVmRecord(options.projectRoot, options.id, {
+    status: 'running',
+    platform: 'anthropic',
+    family: 'claude',
+    magpie_slot: 'slot-01',
+    magpie_account: 'account@example.test',
+    account_uuid: 'magpie:account@example.test',
+    claude: { account_uuid: 'magpie:account@example.test' },
+    runtime,
+  })
+  let bound = false
+  const result = await powerOnSlot({
+    ...options,
+    proxyPool: {
+      ensureBoundToVm() {
+        bound = true
+        return null
+      },
+    },
+    ops: { rustHealth: async () => ({ ok: true, status: 200, ready: true }) },
+  })
+  assert.equal(result.ok, true)
+  assert.equal(result.magpie, true)
+  assert.equal(bound, false)
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')).runtime, runtime)
+})
+
+test('Magpie power-on cannot reactivate a slot removed from its kernel manifest', async (t) => {
+  const { file, options } = fixture(t)
+  patchVmRecord(options.projectRoot, options.id, {
+    status: 'paused',
+    platform: 'anthropic',
+    family: 'claude',
+    magpie_slot: 'slot-01',
+    magpie_account: 'account@example.test',
+    account_uuid: 'magpie:account@example.test',
+    claude: { account_uuid: 'magpie:account@example.test' },
+    schedulable: false,
+    unschedulable: { reason: 'magpie_slot_removed', detail: null, at: new Date().toISOString() },
+    runtime: {
+      kernel_socket: '/run/magpie/kernel.sock',
+      worker_socket: '/run/magpie/kernel.sock',
+      worker_token_file: '/run/secrets/token',
+    },
+  })
+  const result = await powerOnSlot({
+    ...options,
+    ops: { rustHealth: async () => ({ ok: true, status: 200, ready: true }) },
+  })
+  assert.equal(result.ok, false)
+  assert.equal(result.code, 'magpie_slot_removed')
+  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).schedulable, false)
+})
+
 test('successful boot without runtime metadata preserves existing runtime', async (t) => {
   const { file, options } = fixture(t)
   const result = await powerOnSlot({ ...options, ops: { startSlotReady: async () => ({ ok: true }) } })

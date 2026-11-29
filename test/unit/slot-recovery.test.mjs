@@ -70,6 +70,30 @@ test('diagnosis names each broken service with its own code, in dependency order
   }
 })
 
+test('Magpie diagnosis checks the kernel socket and skips container and VM egress checks', async (t) => {
+  const vm = {
+    id: 'slot-magpie',
+    status: 'running',
+    schedulable: true,
+    magpie_slot: 'slot-magpie',
+    magpie_account: 'account@example.test',
+    runtime: {
+      kernel_socket: '/run/magpie/kernel.sock',
+      worker_socket: '/run/magpie/kernel.sock',
+      worker_token_file: '/run/magpie/token',
+    },
+  }
+  const root = project([vm])
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const d = await diagnoseSlotServices(vm, { projectRoot: root, probes: healthyProbes() })
+  const by = Object.fromEntries(d.checks.map((check) => [check.id, check]))
+  assert.equal(d.ok, true)
+  assert.equal(by.kernel.status, 'ok')
+  assert.equal(by.container.status, 'skip')
+  assert.equal(by.egress.status, 'skip')
+  assert.equal(by.watchdog.status, 'skip')
+})
+
 test('diagnosis separates a missing credential from a dead kernel and busy from stalled', async () => {
   const bare = { id: 'vm-d2', status: 'running', proxy: SOCKS }
   const live = { id: 'vm-d3', status: 'running', claude: CRED, proxy: SOCKS }

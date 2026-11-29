@@ -708,6 +708,7 @@ export function poolStatus(vm: Vm | undefined): StatusTone {
 export function accountUsable(vm: Vm | undefined): boolean {
   // Gemini host evidence does not establish generic pool availability.
   if (vm?.gemini) return false
+  if (vm?.magpie_slot) return vm.schedulable !== false && vm.status === 'running'
   return Boolean(vm?.has_token) && credentialStatus(vm).cls !== 'bad'
 }
 
@@ -716,7 +717,7 @@ export function vmRunning(vm: Vm | undefined): boolean {
   const s = String(vm.status || '').toLowerCase()
   if (s === 'stopped' || s === 'dead' || s === 'disabled') return false
   return Boolean(
-    vm.active || s === 'running' || s === 'ok' || (!s && vm.has_token)
+    vm.active || s === 'running' || s === 'ok' || (!s && (vm.has_token || vm.magpie_slot))
   )
 }
 

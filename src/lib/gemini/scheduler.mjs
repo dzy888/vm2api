@@ -667,7 +667,14 @@ function toAnthropicResultForPolicy(failure, attemptUpstreamStatus, { committed 
 
 function classifyGeminiAttemptFailure(
   failure,
-  { attemptUpstreamStatus = null, committed = false, firstByteAt = null, model = null, now = Date.now() } = {},
+  {
+    attemptUpstreamStatus = null,
+    committed = false,
+    firstByteAt = null,
+    model = null,
+    magpieBackend = false,
+    now = Date.now(),
+  } = {},
 ) {
   const code = String(failure?.code || 'gemini_inference_failed')
   if (committed) {
@@ -677,6 +684,16 @@ function classifyGeminiAttemptFailure(
       reason: 'downstream_committed_or_incomplete',
       cooldownUntil: null,
       retrySameAccount: false,
+    }
+  }
+  if (magpieBackend && attemptUpstreamStatus === 401) {
+    return {
+      scope: 'slot',
+      action: 'continue-and-cooldown',
+      reason: code || 'magpie_auth_failed',
+      cooldownUntil: now + MAGPIE_LANE_COOLDOWN_MIN_MS,
+      retrySameAccount: false,
+      circuit: false,
     }
   }
   if (
@@ -4247,6 +4264,7 @@ export function createGeminiScheduler({
               committed: emittedOutput,
               firstByteAt: error?.timing?.firstByteAt ?? null,
               model: resolved.publicId,
+              magpieBackend: isMagpieBackend,
               now: failedAt,
             })
             budget.noteHop(accountKey, vmId, 1)

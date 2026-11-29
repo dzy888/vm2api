@@ -12,6 +12,7 @@ import {
   isLiveDiskGrant,
   isLeftoverGrantRevokeRuntime,
 } from '../../src/lib/pool/schedule-eligibility.mjs'
+import { accountIdOf } from '../../src/lib/pool/pool-scheduler.mjs'
 
 function vm(claude = {}) {
   return {
@@ -32,6 +33,29 @@ test('console API key without expiry is eligible', () => {
     },
   })
   assert.equal(r.ok, true)
+})
+
+test('Magpie Claude runtime slot is schedulable without a local OAuth credential or VM proxy', () => {
+  const managed = {
+    id: 'magpie-claude-slot',
+    platform: 'anthropic',
+    family: 'claude',
+    status: 'running',
+    schedulable: true,
+    magpie_slot: 'slot-claude',
+    magpie_account: 'claude@example.test',
+    runtime: {
+      worker_socket: '/run/magpie/kernel.sock',
+      worker_token_file: '/run/secrets/internal-token',
+    },
+  }
+  assert.equal(evaluateSlotGate(managed).ok, true)
+  assert.equal(accountIdOf(managed), 'magpie:claude@example.test')
+  assert.equal(evaluateCredentialEligibility({ vm: managed, workerStatus: { ok: true, ready: true } }).ok, true)
+  assert.equal(
+    evaluateCredentialEligibility({ vm: managed, workerStatus: { ok: false, ready: false } }).reason,
+    'worker_unhealthy',
+  )
 })
 
 test('retryable refresh error does not become permanent credential failure', () => {

@@ -6,6 +6,7 @@
  */
 import { expiresAtToMs, mirrorWorkerCredentialsToVm, readSlotCredentialIdentity } from '../oauth/oauth-credentials.mjs'
 import { rustKernelHealth } from '../transport/rust-kernel-client.mjs'
+import { getVm } from '../vm/vm-registry.mjs'
 import { vmJsonPath } from '../vm/execution-context.mjs'
 import { slotExec } from '../vm/slot-runtime.mjs'
 import { CREDENTIAL_REFRESH_FAIL } from '../pool/availability.mjs'
@@ -99,7 +100,7 @@ export async function collectLivePanelCredentials(
 ) {
   const now = Date.now()
   if (cache.map && cacheMs > 0 && now - cache.at < cacheMs) return cache.map
-  const list = Array.isArray(vms) ? vms.filter((vm) => vm?.id) : []
+  const list = Array.isArray(vms) ? vms.filter((vm) => vm?.id).map((vm) => getVm(projectRoot, vm.id) || vm) : []
   const map = new Map()
   await mapPool(list, concurrency, async (vm) => {
     const exec = slotExec(projectRoot, vm)

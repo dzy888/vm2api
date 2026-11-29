@@ -235,7 +235,7 @@ export type VmPhysicalDmi = {
 
 export type VmPhysicalFeatures = {
   observed_at?: string | null
-  runtime_type?: RuntimeType | string | null
+  runtime_type?: RuntimeType | 'magpie-kernel' | string | null
   hostname?: string | null
   os_id?: string | null
   os_pretty?: string | null
@@ -362,6 +362,7 @@ export type Vm = {
     reason?: string
   }
   proxy_configured?: boolean
+  proxy_external?: boolean
   can_import_credential?: boolean
   proxy?: VmProxySnap
   proxy_id?: string
@@ -496,7 +497,10 @@ export type Vm = {
   resolved_crag_kernel_version?: 'legacy' | 'v2' | 'self' | null
   kernel?: string
   /** docker | kvm。缺省按 docker 展示。 */
-  runtime_type?: RuntimeType | null
+  runtime_type?: RuntimeType | 'magpie-kernel' | null
+  magpie_slot?: string | null
+  magpie_account?: string | null
+  magpie_model?: string | null
   /** 创建时固化的机器规格；旧槽可能缺省。 */
   machine?: VmMachine | null
   /** 观测到的客户机特征；列表也可能带上。缺省按未采集展示。 */

@@ -12,6 +12,7 @@ import {
   healthUnavailableError,
   selectHealthProbeTargets,
   selectHealthProbeTargetsForModel,
+  isHealthProbeTarget,
   canonicalHealthModelKey,
   listPlatformCatalogModels,
   resolvePlatformProbeModels,
@@ -25,6 +26,20 @@ import {
 
 // The cache switch ships off. Intercept cases opt in.
 const cfg = normalizeHealthProbeConfig({ enabled: true })
+
+test('Magpie Claude slots are valid health-probe targets without local OAuth or a VM proxy', () => {
+  assert.equal(
+    isHealthProbeTarget({
+      id: 'slot-magpie',
+      status: 'running',
+      schedulable: true,
+      magpie_slot: 'slot-magpie',
+      magpie_model: 'claude/claude-sonnet-5-5',
+      runtime: { type: 'magpie-kernel' },
+    }),
+    true,
+  )
+})
 
 const unofficial = { 'user-agent': 'Go-http-client/2.0' }
 const hiBody = {

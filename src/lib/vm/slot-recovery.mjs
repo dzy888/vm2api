@@ -37,10 +37,18 @@ import { slotExec, startSlotReady, stopSlot } from './slot-runtime.mjs'
 import { withCragRuntimeAdmission } from './slot-runtime-admission.mjs'
 import { isCodexVm } from './vm-kind.mjs'
 import { isKvmRuntime } from './runtime-kind.mjs'
+import { isMagpieRuntimeSlot } from '../pool/schedule-eligibility.mjs'
 import { slotDockerCpus } from './machine-spec.mjs'
 import { withSlotMaintenance } from './slot-maintenance.mjs'
 import { checkCragLicense } from './crag-license.mjs'
-import { bindVmProxy, getVm, patchVmRecord, vmHasSchedulableCredential } from './vm-registry.mjs'
+import {
+  bindVmProxy,
+  clearUnschedulable as clearVmUnschedulable,
+  getVm,
+  patchVmRecord,
+  setScheduleOff,
+  vmHasSchedulableCredential,
+} from './vm-registry.mjs'
 import {
   applyClearUnschedulable,
   applyUnschedulable,
@@ -54,7 +62,7 @@ const BRIDGE_HEAL_MIN_MS = 60_000
 const BOOT_SETTLE_MS = 3000
 
 // Socket errors that prove no process accepts connections (missing file / stale socket).
-const CODEX_NOT_LISTENING = new Set(['ENOENT', 'ECONNREFUSED'])
+const CODEX_NOT_LISTENING = new Set(['ENOENT', 'ECONNREFUSED', 'ENOTSOCK', 'EINVAL', 'EPROTOTYPE'])
 
 function cluster() {
   try {
@@ -152,6 +160,7 @@ function recordCheck(vm) {
 }
 
 function credentialCheck(vm, projectRoot) {
+  if (vm?.magpie_slot) return check('credential', '上游账号', 'ok', null, '由隔离的 Magpie 槽管理')
   if (vmHasSchedulableCredential(vm, projectRoot)) return check('credential', '凭证', 'ok', null, '已导入可用凭证')
   const refreshFailed = isCredentialRefreshFailed({ vm, now: Date.now() })
   return check(
@@ -192,6 +201,7 @@ function relayCheck(status, internal) {
 
 async function egressCheck(vm, projectRoot, probes, { sshUnavailable = false } = {}) {
   const label = '出口代理 / 出口桥'
+  if (vm?.magpie_slot) return check('egress', label, 'skip', null, '上游代理与出口由该 Magpie 槽管理')
   const proxy = vm.proxy
   if (!hasBoundExit(proxy)) return check('egress', label, 'error', 'proxy_required', '未绑定出口代理')
   const blocked = proxyBlockedReason(proxy)
@@ -227,6 +237,7 @@ async function egressCheck(vm, projectRoot, probes, { sshUnavailable = false } =
 /** Tenants get state, exit code, restarts and OOM; Docker's error text and the log tail are admin-only. */
 async function containerCheck(vm, probes, internal) {
   const label = '槽位容器'
+  if (vm?.magpie_slot) return check('container', label, 'skip', null, 'Magpie 槽不使用 vm2api 容器')
   const st = await probes.container(vm)
   if (st.running) return check('container', label, 'ok', null, '运行中')
   if (!st.exists) return check('container', label, 'error', 'container_missing', '容器不存在')
@@ -273,6 +284,15 @@ async function kernelCheck(vm, projectRoot, engine, hasCredential, probes, inter
   }
   if (engine !== 'rust') return check('kernel', label, 'skip', null, `推理引擎 ${engine}，不检查内核`)
   const health = await probes.rustHealth(exec)
+  if (vm?.magpie_slot) {
+    if (health?.ok === true && health?.ready !== false) {
+      return check('kernel', label, 'ok', null, `Magpie 槽 ${vm.magpie_slot} 在线`)
+    }
+    return check('kernel', label, 'error', 'magpie_slot_unavailable', 'Magpie 内核槽不可达或上游不可用', {
+      status: Number(health?.status) || null,
+      error_code: health?.error?.code || health?.code || null,
+    })
+  }
   const pub = toPublicKernelHealth(health, 'rust')
   const detail = {
     ready_slots: pub.ready_slots,
@@ -331,6 +351,7 @@ async function kernelCheck(vm, projectRoot, engine, hasCredential, probes, inter
 }
 
 function watchdogCheck(vm, engine, watchdog, internal) {
+  if (vm?.magpie_slot) return check('watchdog', '内核 watchdog', 'skip', null, 'Magpie 内核由独立服务管理')
   const label = '自动恢复'
   if (engine !== 'rust') return check('watchdog', label, 'skip', null, '仅 rust 内核槽有自动恢复')
   const fault = kernelFaults.get(vm.id)
@@ -421,6 +442,34 @@ export async function powerOnSlot({
 }) {
   let vm = getVm(projectRoot, id)
   if (!vm) return { ok: false, status: 404, code: 'vm_not_found', error: 'vm not found' }
+  if (isMagpieRuntimeSlot(vm)) {
+    if (vm.unschedulable?.reason === 'magpie_slot_removed') {
+      return {
+        ok: false,
+        status: 409,
+        code: 'magpie_slot_removed',
+        error: '该槽已从 Magpie manifest 移除，请重新同步对应内核清单',
+        magpie: true,
+      }
+    }
+    const health = await (ops.rustHealth || rustKernelHealth)(slotExec(projectRoot, vm), {
+      timeoutMs: HEALTH_TIMEOUT_MS,
+    }).catch((error) => ({ ok: false, error: String(error.message || error) }))
+    if (health?.ok) {
+      kernelFaults.delete(id)
+      ops.watchdog?.reset?.(id)
+      const current = by === 'start' ? setScheduleOff(projectRoot, id, false, { preserveStatus: true }) : null
+      return { ok: true, vm: current ? getVm(projectRoot, id) || vm : vm, health, magpie: true }
+    }
+    return {
+      ok: false,
+      status: health?.status || 503,
+      code: health?.error?.code || health?.code || 'magpie_slot_unavailable',
+      error: health?.error?.message || health?.error || 'Magpie kernel slot is unavailable',
+      health,
+      magpie: true,
+    }
+  }
   try {
     if (!isKvmRuntime(vm)) slotDockerCpus(vm)
   } catch (error) {
@@ -524,6 +573,44 @@ export async function recoverSlot({
 }) {
   const vm = getVm(projectRoot, id)
   if (!vm) return { ok: false, status: 404, code: 'vm_not_found', error: 'vm not found' }
+  if (isMagpieRuntimeSlot(vm)) {
+    if (vm.unschedulable?.reason === 'magpie_slot_removed') {
+      return {
+        ok: false,
+        status: 409,
+        code: 'magpie_slot_removed',
+        error: '该槽已从 Magpie manifest 移除，请重新同步对应内核清单',
+        magpie: true,
+      }
+    }
+    const health = await (ops.rustHealth || rustKernelHealth)(slotExec(projectRoot, vm), {
+      timeoutMs: HEALTH_TIMEOUT_MS,
+    }).catch((error) => ({ ok: false, error: String(error.message || error) }))
+    if (health?.ok) {
+      kernelFaults.delete(id)
+      watchdog?.reset?.(id)
+    }
+    const report = await diagnoseSlotServices(vm, {
+      projectRoot,
+      routing,
+      watchdog,
+      probes: { rustHealth: async () => health },
+      internal,
+    })
+    if (health?.ok && clearUnschedulable) {
+      clearVmUnschedulable(projectRoot, id, { by: 'recover_ok' })
+    }
+    const currentVm = getVm(projectRoot, id) || vm
+    return {
+      ok: report.ok,
+      status: report.ok ? 200 : 503,
+      code: report.ok ? null : 'magpie_slot_unavailable',
+      error: report.ok ? null : 'Magpie slot health check failed',
+      report,
+      vm: currentVm,
+      magpie: true,
+    }
+  }
   if (recovering.has(id))
     return { ok: false, status: 409, code: 'recover_in_progress', error: '该槽位正在恢复中，请稍候' }
   try {
@@ -677,6 +764,7 @@ export async function reviveDownSlots({
 }) {
   const revived = []
   for (const vm of vms) {
+    if (vm?.magpie_slot) continue
     if (vm?.status !== 'running') continue
     if (vm.migration_pending || ['running', 'needs_attention'].includes(vm.slot_migration?.status)) continue
     const nodeId = vmNodeId(vm)

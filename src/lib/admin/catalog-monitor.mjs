@@ -59,7 +59,9 @@ function syncStatus(status, { added = [], error = null } = {}) {
 // listVms strips credentials; the exec needs the raw record's OAuth block.
 function claudeCatalogTargets(projectRoot) {
   return listVms(projectRoot)
-    .filter((vm) => vm?.id && !isCodexVm(vm) && !HARD_DOWN.has(String(vm.status || '').toLowerCase()))
+    .filter(
+      (vm) => vm?.id && !vm.magpie_slot && !isCodexVm(vm) && !HARD_DOWN.has(String(vm.status || '').toLowerCase()),
+    )
     .map((vm) => getVm(projectRoot, vm.id))
     .filter((vm) => vm && vmHasClaudeCredential(vm) && vmHasProxyPath(vm))
 }
@@ -67,8 +69,17 @@ function claudeCatalogTargets(projectRoot) {
 /** Live Claude catalog → model_policy. */
 export async function syncClaudeCatalog({ projectRoot, runOauth = runSlotOauth } = {}) {
   const targets = claudeCatalogTargets(projectRoot)
-  if (!targets.length) return writeCatalogSync('claude', syncStatus('skipped', { error: 'no_claude_slot' }))
-  const ids = new Set()
+  const configuredMagpieModels = listVms(projectRoot)
+    .filter((vm) => vm?.magpie_slot && vm?.magpie_model)
+    .map((vm) =>
+      String(vm.magpie_model)
+        .replace(/^claude\//, '')
+        .trim(),
+    )
+    .filter(Boolean)
+  if (!targets.length && !configuredMagpieModels.length)
+    return writeCatalogSync('claude', syncStatus('skipped', { error: 'no_claude_slot' }))
+  const ids = new Set(configuredMagpieModels)
   let successes = 0
   let lastError = null
   for (const vm of targets) {
@@ -83,7 +94,8 @@ export async function syncClaudeCatalog({ projectRoot, runOauth = runSlotOauth }
     successes++
     for (const row of list) if (row?.id) ids.add(String(row.id))
   }
-  if (!successes) return writeCatalogSync('claude', syncStatus('error', { error: lastError || 'models_failed' }))
+  if (!successes && !configuredMagpieModels.length)
+    return writeCatalogSync('claude', syncStatus('error', { error: lastError || 'models_failed' }))
   const { added } = syncWorkerModelsIntoPolicy([...ids], {
     displayNameOf: (id) => modelsDevMeta('anthropic', id)?.name,
   })
