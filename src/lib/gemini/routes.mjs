@@ -23,7 +23,6 @@ import {
   extractImpliedModelEffort,
   getGeminiModelPolicy,
   isGeminiModelEnabled,
-  listGeminiPolicyModels,
   isGeminiSeriesId,
   resolveGeminiDefaultEffort,
 } from '../protocol/gemini-model-policy.mjs'
@@ -825,14 +824,7 @@ function environmentView(
     const classified = classifyAntigravityModel(rawId, hint?.provider, hint?.quota_group)
     return isGeminiModelEnabled(activeModelPolicy, classified.public_id)
   }
-  const policyModels = listGeminiPolicyModels().map((row) => row.id)
-  const thirdParty =
-    activeModelPolicy?.allow_third_party_models === true
-      ? ['claude-opus-5-5', 'claude-sonnet-5-5', 'claude-opus-4-6-thinking', 'claude-sonnet-4-6', 'gpt-oss-120b-medium']
-      : []
-  const visibleModels = [...new Set([...rawModelsList, ...policyModels, ...thirdParty])].filter(
-    filterEnabledEnvModel,
-  )
+  const visibleModels = rawModelsList.filter(filterEnabledEnvModel)
   const visibleCallModels = rawCallModelsList ? rawCallModelsList.filter(filterEnabledEnvModel) : null
   return {
     id: value.id,
