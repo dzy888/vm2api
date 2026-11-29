@@ -1420,8 +1420,21 @@ export function createGeminiCragSubscription({
       return { boundIds }
     },
 
-    async environmentStatus(envId) {
+    async environmentStatus(envId, { payloadMode = null } = {}) {
       const env = await callHost('get', { id: envId })
+      if (payloadMode === 'self_kernel' && env?.auth_method !== 'api_key') {
+        return {
+          vm_id: envId,
+          auth_method: env?.auth_method || 'oauth',
+          seat_required: false,
+          license: {
+            product: CRAG_GEMINI_PRODUCT,
+            status: 'not_required',
+            valid: true,
+            vm_id: envId,
+          },
+        }
+      }
       if (env?.auth_method === 'api_key') {
         return {
           vm_id: envId,

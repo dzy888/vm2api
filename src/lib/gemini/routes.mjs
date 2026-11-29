@@ -1464,7 +1464,22 @@ export function createGeminiPanelHandler({
   }
   const toEnvView = (value, opts = {}) => {
     const runtimeState = restrictionFor(value?.id)
-    return environmentView(value, {
+    // A self kernel is licensed by its own bypass: the host's per-env CRAG
+    // permit is intentionally absent, so present it as not required.
+    const normalized =
+      isSelfKernel(projectRoot) && value && typeof value === 'object' && value.auth_method !== 'api_key'
+        ? {
+            ...value,
+            crag_license: {
+              product: 'craggemini',
+              status: 'not_required',
+              valid: true,
+              seat_required: false,
+              vm_id: value.id,
+            },
+          }
+        : value
+    return environmentView(normalized, {
       proxyPool,
       billingReady,
       ownerUserId: Object.hasOwn(opts, 'ownerUserId') ? opts.ownerUserId : envOwnerOf(value?.id),
@@ -1858,7 +1873,7 @@ export function createGeminiPanelHandler({
         if (runId !== undefined) return fail(404, 'not_found')
         if (!cragSubscription) return fail(503, 'license_unconfigured', GEMINI_LICENSE_MESSAGES.license_unconfigured)
         if (req.method === 'GET' && action === 'crag-license') {
-          return ok(await cragSubscription.environmentStatus(id))
+          return ok(await cragSubscription.environmentStatus(id, { payloadMode: seatPayloadMode }))
         }
         if (req.method === 'POST' && action === 'crag-license/bind') {
           const out = await cragSubscription.bindEnvironment(id)
