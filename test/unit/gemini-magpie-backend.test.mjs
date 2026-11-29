@@ -41,10 +41,10 @@ test('Gemini slot stores a Magpie backend/model route and resets to native', () 
 
 test('Gemini slot rejects a model from another Magpie provider', () => {
   const prefs = createGeminiSlotPrefs()
-  assert.throws(
-    () => prefs.patch('env-a', { inference_backend: 'claude', magpie_model: 'agy-cli/gemini-4-flash' }),
-    { code: 'gemini_invalid_magpie_model', status: 400 },
-  )
+  assert.throws(() => prefs.patch('env-a', { inference_backend: 'claude', magpie_model: 'agy-cli/gemini-4-flash' }), {
+    code: 'gemini_invalid_magpie_model',
+    status: 400,
+  })
 })
 
 test('legacy panel account/key preferences are ignored because the kernel owns the isolation pin', () => {
@@ -88,7 +88,7 @@ test('Gemini scheduler forwards each slot Magpie backend/model to the host', asy
               auth_state: 'authorized',
               auth_method: 'oauth',
               models_discovered: true,
-              models: ['gemini-3-flash'],
+              models: ['gemini-4-neon'],
               capabilities: ['streaming', 'native_tui'],
             },
           ],
@@ -110,7 +110,7 @@ test('Gemini scheduler forwards each slot Magpie backend/model to the host', asy
   })
 
   const result = await scheduler.stream({
-    model: 'gemini-3-flash',
+    model: 'gemini-4-neon',
     geminiBody: { contents: [{ role: 'user', parts: [{ text: 'hello' }] }] },
     apiKeyRecord: { id: 'key-magpie', group_type: 'gemini' },
   })
@@ -143,7 +143,7 @@ test('Magpie slot key failure fails over to a compatible slot without account co
     models_discovered: true,
     max_concurrency: 4,
     capabilities: ['streaming', 'multi_turn'],
-    models: ['gemini-3-flash'],
+    models: ['gemini-4-neon'],
     account: { state: 'ok', quotas: [], quota_groups: [] },
   }))
   const attempts = []
@@ -176,7 +176,7 @@ test('Magpie slot key failure fails over to a compatible slot without account co
   })
 
   const result = await scheduler.complete({
-    model: 'gemini-3-flash',
+    model: 'gemini-4-neon',
     text: 'use the next isolated slot',
     stickyKey: 'k1:magpie-slot-failover',
     requestId: 'request-magpie-slot-failover',
@@ -191,7 +191,7 @@ test('Magpie slot key failure fails over to a compatible slot without account co
   assert.equal(slotPrefs.resolved('env-a').unschedulable, null)
   assert.deepEqual(scheduler.cooldownSnapshot(), { groups: {}, models: {}, accounts: {} })
   assert.equal(attemptCompletions[0].action, 'failover')
-  assert.equal(attemptCompletions[0].errorScope, 'request')
+  assert.equal(attemptCompletions[0].errorScope, 'slot')
 })
 
 test('Magpie failover excludes slots that do not serve the requested public model', async () => {
@@ -204,7 +204,7 @@ test('Magpie failover excludes slots that do not serve the requested public mode
       auth_state: 'authorized',
       auth_method: 'oauth',
       models_discovered: true,
-      models: ['gemini-3-flash'],
+      models: ['gemini-4-neon'],
       capabilities: ['streaming', 'multi_turn'],
       account: { state: 'ok', quotas: [], quota_groups: [] },
     },
@@ -222,8 +222,7 @@ test('Magpie failover excludes slots that do not serve the requested public mode
   const scheduler = createGeminiScheduler({
     schedulerRuntime: createMockSchedulerRuntime(),
     slotPrefs,
-    callHost: async (operation) =>
-      operation === 'list' ? { payload_state: 'installed', environments } : {},
+    callHost: async (operation) => (operation === 'list' ? { payload_state: 'installed', environments } : {}),
     callHostStream: async (_operation, payload) => {
       attempts.push(payload.id)
       return sseResponse(JSON.stringify({ code: 'magpie_slot_unavailable', message: 'slot is down' }), {
@@ -234,7 +233,7 @@ test('Magpie failover excludes slots that do not serve the requested public mode
   })
 
   await assert.rejects(
-    () => scheduler.complete({ model: 'gemini-3-flash', text: 'do not switch to a model-incompatible slot' }),
+    () => scheduler.complete({ model: 'gemini-4-neon', text: 'do not switch to a model-incompatible slot' }),
     { code: 'magpie_slot_unavailable' },
   )
   assert.deepEqual(attempts, ['env-a'])
@@ -250,7 +249,7 @@ test('Magpie config drift parks the bad slot after one request and fails over on
     auth_state: 'authorized',
     auth_method: 'oauth',
     models_discovered: true,
-    models: ['gemini-3-flash'],
+    models: ['gemini-4-neon'],
     capabilities: ['streaming', 'multi_turn'],
     account: { state: 'ok', quotas: [], quota_groups: [] },
   }))
@@ -262,10 +261,13 @@ test('Magpie config drift parks the bad slot after one request and fails over on
     callHostStream: async (_operation, payload) => {
       attempts.push(payload.id)
       if (payload.id === 'env-a') {
-        return sseResponse(JSON.stringify({ code: 'magpie_slot_config_invalid', message: 'kernel preference mismatch' }), {
-          statusCode: 500,
-          contentType: 'application/json',
-        })
+        return sseResponse(
+          JSON.stringify({ code: 'magpie_slot_config_invalid', message: 'kernel preference mismatch' }),
+          {
+            statusCode: 500,
+            contentType: 'application/json',
+          },
+        )
       }
       return sseResponse(
         `data: ${JSON.stringify({ candidates: [{ content: { role: 'model', parts: [{ text: 'fallback' }] }, finishReason: 'STOP' }] })}\n\n`,
@@ -274,13 +276,13 @@ test('Magpie config drift parks the bad slot after one request and fails over on
     now: () => clock,
   })
 
-  const result = await scheduler.complete({ model: 'gemini-3-flash', text: 'use the healthy slot' })
+  const result = await scheduler.complete({ model: 'gemini-4-neon', text: 'use the healthy slot' })
   assert.equal(result.account_id, 'env-b')
   assert.equal(slotPrefs.resolved('env-a').unschedulable?.reason, 'magpie_config_invalid')
   assert.deepEqual(attempts, ['env-a', 'env-b'])
 
   attempts.length = 0
-  const next = await scheduler.complete({ model: 'gemini-3-flash', text: 'skip the drifted slot' })
+  const next = await scheduler.complete({ model: 'gemini-4-neon', text: 'skip the drifted slot' })
   assert.equal(next.account_id, 'env-b')
   assert.deepEqual(attempts, ['env-b'])
 
@@ -293,9 +295,8 @@ test('Magpie config drift parks the bad slot after one request and fails over on
   assert.equal(slotPrefs.resolved('env-a').unschedulable, null)
   assert.ok(recoveredCatalog.accounts.some((account) => account.id === 'env-a'))
   attempts.length = 0
-  await scheduler.complete({ model: 'gemini-3-flash', text: 'retry after kernel config repair' })
+  await scheduler.complete({ model: 'gemini-4-neon', text: 'retry after kernel config repair' })
   assert.ok(attempts.includes('env-a'))
-
 })
 
 test('Magpie short account rest retries the same slot once before changing account', async () => {
@@ -311,7 +312,7 @@ test('Magpie short account rest retries the same slot once before changing accou
     auth_state: 'authorized',
     auth_method: 'oauth',
     models_discovered: true,
-    models: ['gemini-3-flash'],
+    models: ['gemini-4-neon'],
     capabilities: ['streaming', 'multi_turn'],
     account: { state: 'ok', quotas: [], quota_groups: [] },
   }))
@@ -342,7 +343,7 @@ test('Magpie short account rest retries the same slot once before changing accou
     },
   })
 
-  const result = await scheduler.complete({ model: 'gemini-3-flash', text: 'retry this same account once' })
+  const result = await scheduler.complete({ model: 'gemini-4-neon', text: 'retry this same account once' })
   assert.equal(result.account_id, 'env-a')
   assert.deepEqual(attempts, ['env-a', 'env-a'])
   assert.deepEqual(actions, ['retry_same_magpie_slot', 'ok'])
@@ -358,7 +359,7 @@ test('Magpie persistent slot errors cool the lane before later turns', async () 
     auth_state: 'authorized',
     auth_method: 'oauth',
     models_discovered: true,
-    models: ['gemini-3-flash'],
+    models: ['gemini-4-neon'],
     capabilities: ['streaming', 'multi_turn'],
     account: { state: 'ok', quotas: [], quota_groups: [] },
   }))
@@ -382,21 +383,21 @@ test('Magpie persistent slot errors cool the lane before later turns', async () 
     now: () => clock,
   })
 
-  const first = await scheduler.complete({ model: 'gemini-3-flash', text: 'fail over after persistent slot error' })
+  const first = await scheduler.complete({ model: 'gemini-4-neon', text: 'fail over after persistent slot error' })
   assert.equal(first.account_id, 'env-b')
   assert.deepEqual(attempts, ['env-a', 'env-b'])
 
   attempts.length = 0
-  const cooled = await scheduler.complete({ model: 'gemini-3-flash', text: 'skip the cooled slot' })
+  const cooled = await scheduler.complete({ model: 'gemini-4-neon', text: 'skip the cooled slot' })
   assert.equal(cooled.account_id, 'env-b')
   assert.deepEqual(attempts, ['env-b'])
 
   clock += 60_001
   attempts.length = 0
-  await scheduler.complete({ model: 'gemini-3-flash', text: 'probe the recovered lane' })
+  await scheduler.complete({ model: 'gemini-4-neon', text: 'probe the recovered lane' })
   assert.deepEqual(attempts, ['env-a', 'env-b'])
   attempts.length = 0
-  await scheduler.complete({ model: 'gemini-3-flash', text: 'the lane cooled again' })
+  await scheduler.complete({ model: 'gemini-4-neon', text: 'the lane cooled again' })
   assert.deepEqual(attempts, ['env-b'])
 })
 
@@ -414,7 +415,7 @@ test('Magpie cooldown escalation restarts after an expired cooldown', async () =
     auth_state: 'authorized',
     auth_method: 'oauth',
     models_discovered: true,
-    models: ['gemini-3-flash'],
+    models: ['gemini-4-neon'],
     capabilities: ['streaming', 'multi_turn'],
     account: { state: 'ok', quotas: [], quota_groups: [] },
   }))
@@ -441,15 +442,15 @@ test('Magpie cooldown escalation restarts after an expired cooldown', async () =
   // Four failures, each after the previous cooldown expired, used to stay at
   // the five-minute cap for the rest of the process's life.
   for (let i = 0; i < 4; i += 1) {
-    await scheduler.complete({ model: 'gemini-3-flash', text: `failure ${i}` })
+    await scheduler.complete({ model: 'gemini-4-neon', text: `failure ${i}` })
     clock += 300_001
   }
   attempts.length = 0
-  await scheduler.complete({ model: 'gemini-3-flash', text: 'lone failure after a long gap' })
+  await scheduler.complete({ model: 'gemini-4-neon', text: 'lone failure after a long gap' })
   assert.deepEqual(attempts, ['env-a', 'env-b'])
   clock += 60_001
   attempts.length = 0
-  await scheduler.complete({ model: 'gemini-3-flash', text: 'one minute later' })
+  await scheduler.complete({ model: 'gemini-4-neon', text: 'one minute later' })
   assert.deepEqual(attempts, ['env-a', 'env-b'], 'the lone failure restarted at the 60 second floor')
 })
 
@@ -463,7 +464,7 @@ test('Magpie probes a cooling lane when every lane is cooling', async () => {
       auth_state: 'authorized',
       auth_method: 'oauth',
       models_discovered: true,
-      models: ['gemini-3-flash'],
+      models: ['gemini-4-neon'],
       capabilities: ['streaming', 'multi_turn'],
       account: { state: 'ok', quotas: [], quota_groups: [] },
     },
@@ -496,16 +497,16 @@ test('Magpie probes a cooling lane when every lane is cooling', async () => {
     now: () => clock,
   })
 
-  await assert.rejects(scheduler.complete({ model: 'gemini-3-flash', text: 'first' }))
+  await assert.rejects(scheduler.complete({ model: 'gemini-4-neon', text: 'first' }))
   healthy = true
   attempts.length = 0
   reasons.length = 0
-  const result = await scheduler.complete({ model: 'gemini-3-flash', text: 'the pool is still cooling' })
+  const result = await scheduler.complete({ model: 'gemini-4-neon', text: 'the pool is still cooling' })
   assert.equal(result.account_id, 'env-a')
   assert.deepEqual(attempts, ['env-a'], 'a lone cooling lane is still tried instead of a blanket 429')
   assert.deepEqual(reasons, ['cooldown_fallback'])
   assert.equal(
-    (await scheduler.complete({ model: 'gemini-3-flash', text: 'success cleared the cooldown' })).account_id,
+    (await scheduler.complete({ model: 'gemini-4-neon', text: 'success cleared the cooldown' })).account_id,
     'env-a',
   )
 })

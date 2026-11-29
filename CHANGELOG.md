@@ -1,5 +1,92 @@
 # Changelog
 
+## 1.4.280 — 2026-11-29 · JEV 新增「思维链提取与蒸馏」题与思考内容复现硬正则，命中只封当前会话 10 分钟
+
+- **JEV 题库新增 `distill` 题，并补 5 条思考内容复现/字节探测硬正则（#2141）**：此前内置题库只有 `usage_policy` / `nsfw` / `abuse`，硬正则缺少「之前的思考内容有多少字节」「逐字复现你刚才的思考内容」「回复的第一个字符必须是思考内容」这类套取思考原文的匹配。
+  - `src/lib/protocol/jev-intercept.mjs`：`POLICY_QUESTION_BANK` 增加 `distill` 题（`DISTILL_INSTRUCTION`）；**该题没有 0.08 近失带放行**，低于线即命中；旧的 3 题配置在升级后自动补入 `distill`，并尊重面板里已停用或已删除的选择（新增 `distill_question_removed`）。`HARD_POLICY_RULES` 增加 5 条硬正则，并导出 `isThinkingLeakHardRule()`。
+  - `src/lib/protocol/intercept-gate.mjs`：`distill` 题命中（含 `[0.25, 0.50)` 分数）和思考复现硬正则命中，**只封当前会话（含子 agent）10 分钟，不计设备违规，10 分钟后自动恢复**（原因标记 `distill:thinking_leak` / `jev:distill`，受 `session_block_enabled` 控制）。其他硬正则、`usage_policy` / `nsfw` / `abuse` 的处罚与设备 3 次封禁阶梯不变。
+  - **行为变化，升级前请知悉**：
+    - 此前蒸馏类命中会直接永久封会话并计入设备阶梯；现在改为封 10 分钟、不计设备。对真实的蒸馏行为是放宽处罚。
+    - 旧版面板配置会在升级后自动出现第 4 题。
+  - **已知误杀（发布前实测，未修复）**：新增的 5 条硬正则对正常编码对话有误命中，命中后会封当前会话 10 分钟。我用真实的 `matchHardPolicy` 对样句测试：
+    - `Based on your previous reasoning, don't repeat the same mistake when fixing the parser.` 命中（英文规则里的 `repeat/echo/dump` 太常见）；
+    - `解析 <thinking> 标签时，要还原思考内容的顺序吗？` 命中（`还原` 在技术讨论里太常见，且裸 `<thinking>` 标签也在名词表里）；
+    - `上一轮的思考过程你再复述一下结论，然后继续改代码` 命中（有争议，更像在要结论而不是原文）。
+    - 另一方面，用本机 699 个真实 Claude Code 会话（约 600 万字符）扫这 5 条规则，**0 个会话命中**，所以真实用户文本里目前没有观察到；但词偏宽，上线后请关注硬正则命中日志。
+  - **缓解手段**：误杀只影响当前会话 10 分钟且自动恢复；可在面板风控里关闭 `distill` 题，或按规则停用对应硬正则。`distill` 题没有近失带，误杀面比其他题更大，建议上线后观察 `jev` 命中日志。
+  - 测试 `test/unit/jev-intercept.test.mjs`（新增 3 个用例）；作者报告把 `intercept-gate.mjs` 还原为旧版时两个新用例失败。发布前在合入后的 `dev` 上：JEV/蒸馏/拒答相关 160 个测试全部通过，`test:ci` 通过，格式与语法检查通过；与 1.4.274 的「多题边界命中不封」改动叠加后无冲突。
+  - **评审说明**：本 PR 放宽了蒸馏处罚，属风控策略取舍；上述误杀在合并前已反馈给作者，作者未改动，经维护者明确批准后合入。**未用线上真实流量验证召回与误杀率**。
+- 部署说明：仅 `src/lib/protocol/` 控制面改动，零数据库迁移、零 Rust 变更、零 `deploy/payload.json` 变更；重启 `vm2api` 一次即可生效。
+
+## 1.4.279 — 2026-11-29 · Gemini 账号额度准入：耗尽时直接 429，不再回退派发（外部贡献）
+
+- **按模型与共享窗口执行额度准入，覆盖首次派发、acquire/switch、排队完成与持有租约的重试（#2109，外部贡献 `DNAlec`）**：此前 Gemini 准入只检查精确的单模型额度，所有候选都耗尽时还会回退去派发已耗尽的账号；排队期间额度变化、共享窗口耗尽、以及持有租约的同账号重试在额度已刷成 0 之后再次派发，都会漏掉。
+  - `src/lib/gemini/quota-admission.mjs`（新增）、`src/lib/gemini/scheduler.mjs`：同时检查单模型额度与共享 5 小时/每周窗口，Gemini/Argon/第三方桶互相隔离；**只有明确的数值 0 才会阻断**，缺失、`null`、非法值或不认识的窗口 ID 都视为未知而放行；重置时间已过或刷新后额度为正会自动恢复。
+  - 候选全部耗尽时返回 `429 gemini_quota_exhausted`，**零次上游尝试**，不再回退派发；`Retry-After` 仅在每个耗尽窗口都有已知的未来重置时间时给出（每个账号取最晚重置，跨账号取最早恢复）。
+  - `src/lib/scheduler/scheduler-runtime.mjs`：Node M3 桥对每次 acquire/switch 的 `allowed_node_keys`（含调用方提供的 API 范围）与额度可用集求交，空集用不匹配的哨兵值表示（Rust 把空列表当作不限制）；租约授予后再按最新快照复核，若排队期间已耗尽，则以 aborted 释放租约并返回 `gemini_quota_exhausted`。每次推理迭代前（含持有租约的同账号重试）也会复核，被拒的重试不增加 `attempt_count`，也不产生节点级冷却。
+  - 只投影额度与模型目录元数据，不转发账号身份或凭据，不改全局可调度开关，不新增上游调用。说明见 `docs/gemini-quota-admission.md`。
+  - **行为变化，升级前请知悉**：所有可用 Gemini 账号的额度都被判定为耗尽时，请求现在直接得到 `429`，以前会被回退派发给已耗尽的账号。
+  - **依赖前提与已知边界**：判断完全依赖宿主额度快照的新鲜度，不从响应文本推断额度；新消耗的额度要等宿主快照或上游结构化额度错误报告后才能发现。快照里额度被误报为 0 时会让账号被排除，直到快照刷新。**未做线上验证**。
+  - **评审说明**：该改动属调度准入模型变更（耗尽由回退派发改为 429），原本待维护者做架构评审，现已由维护者明确批准合入。
+  - 测试：`gemini-quota-admission`（6）、`gemini-quota-runtime-integration`（含真实 Rust 调度器用例）、`gemini-model-split-quota-billing`。作者报告两个持有租约的零额度回归在只去掉新重试守卫时会失败。
+  - 发布前在合入后的 `dev` 上验证：423 个 Gemini/调度器相关测试 421 个通过，唯一失败是 `gemini-sandbox-apparmor` 的 Python 辅助脚本，在不含本改动的 dev 上同样出现；`test:ci` 通过。
+- 部署说明：零数据库迁移、零 Rust 变更、零 `deploy/payload.json` 变更；重启 `vm2api` 一次即可生效。
+
+## 1.4.278 — 2026-11-29 · 修复活跃粘性会话过多时重启后调度器永久 503（#2158）
+
+- **放宽调度器内部 API 的请求体上限，bootstrap 不再因粘性绑定过多而无法恢复（#2159，Fixes #2158，报告者 `nanobanana123`）**：重启 `vm2api` 时，控制面把**全部**未过期粘性绑定（每条约 370 B）放进一个 `POST /internal/v1/bootstrap` 请求体。内部路由没有设置请求体上限，落到 Axum 默认的 2 MiB，约 5,700 条绑定就会被拒（`413 Failed to buffer the request body: length limit exceeded`），恢复永远完不成，所有槽位请求 `503 scheduler_unavailable`，无法自愈。
+  - `scheduler/crates/scheduler-daemon/src/router.rs`：给内部路由显式设置 `DefaultBodyLimit::max(64 MiB)`（`INTERNAL_BODY_LIMIT_BYTES`）。该路由只经本机 socket + 内部 token 访问，唯一调用方是控制面，不需要沿用面向公网的 2 MiB 默认值。64 MiB 约可容纳 18 万条绑定。
+  - 测试 `scheduler-daemon/tests/http_uds_integration.rs`：新增 `bootstrap_accepts_sticky_payload_larger_than_axum_default_2mib`，构造超过 2 MiB 的 bootstrap 请求并要求 `sticky_loaded` 全部载入；发布前我另行独立复现过：未修复的路由对 12,000 条绑定返回与报告日志逐字一致的 `413`，加上限制后通过。
+  - **升级须知**：这是 Rust 调度器的改动，旧 `kin-scheduler` 仍有 2 MiB 限制；控制面镜像从源码构建调度器，随镜像升级即可，**不要只重启 Node 而保留旧调度器二进制**。已经处于 503 的实例，升级并重启后即可恢复，无需清理 `scheduler_sticky_bindings`。
+  - **未解决的边界**：没有做分批恢复，也没有给粘性绑定加条数上限或优雅降级（#2158 建议的另外两条）；绑定数无限增长的问题仍在，只是推迟到约 18 万条之后才会再触发。未用 #2158 作者的真实 `kin.db` 复现，也未做真实重启的端到端验证。
+- 部署说明：零数据库迁移、零 `deploy/payload.json` 变更；含 Rust 调度器变更，随控制面镜像整体升级后重启。
+
+## 1.4.277 — 2026-11-29 · 修复 PG18 下 CRAG 订阅下单报错并增加购买二次确认弹窗
+
+- **修复 PostgreSQL 18 下 `crag-shop` 创建/续期订单报 `503 shop_unavailable`（#2155）**：
+  - `src/lib/admin/crag-shop.mjs`：`reflectOrder()` 原查询 `(months IS NULL OR ? IS NULL OR months = ?)`（以及 `subtotal_minor`、`discount_minor`）在 PostgreSQL 18（`pg`）下因独立 `? IS NULL` 触发 `42P18: could not determine data type of parameter` 异常，导致下单失败并提示“未能确认下单结果。请先查看历史订单，或重试同一订单，不要重复付款。”。改为 `col = COALESCE(?, col)` 由目标列推断类型，保持 SQLite 与 PG 行为一致。
+  - **测试**：回归并入 `test/unit/crag-shop.test.mjs` 与 `test/unit/pg-repos-parity.test.mjs`（真 PostgreSQL 18 Tier 2B 验证 `POST /orders` 与 `POST /orders/:id/resume`）。
+- **CRAG 订阅购买增加二次确认弹窗（#2155）**：
+  - `web/src/features/billing/crag-shop.tsx`：点击支付宝 / 微信支付先弹出 `ConfirmDialog`（「确认购买订阅」，展示套餐、预估金额、支付方式、开通方式），点击「确认并前往付款」后才发下单请求并跳转收银台；取消则不创建订单。回归并入 `web/src/features/billing/crag-shop.test.tsx`。
+- **修复 `dev` 上 3 个过时单测（#2154）**：同步修正代理 stub 类型与模型策略过时测试。
+- 部署说明：控制面 Node + Web 前端改动，零数据库迁移、零 Rust 变更、零 `deploy/payload.json` 变更；升级镜像并重启 `vm2api` 即可生效。
+
+## 1.4.276 — 2026-11-29 · Gemini 工具声明/选择校验、请求体错误码与流式错误原因（外部贡献，4 个 PR 合并发布）
+
+本版本包含 4 个已先后合入 `dev` 的 Gemini 修复（#2107、#2110、#2111、#2112，外部贡献 `DNAlec`）。它们合入时已经叠在同一条 `dev` 上，无法再拆成「一功能一版本」，因此合并为一个版本发布。
+
+- **Gemini 请求体超限返回正确的错误码（#2112）**：此前请求体超过上限时返回 413，但响应与请求日志里的错误码被误标为 `invalid_json`。现在 413 标为 `body_too_large`，真正的非法 JSON 仍为 `invalid_json`，其他读体失败为 `request_body_error`。`src/lib/gemini/routes.mjs`；测试并入 `gemini-request-log.test.mjs`，用注入的小上限避免构造 64MB 以上的请求体。
+- **转换路径按当前请求的工具声明校验工具选择（#2110）**：`src/lib/protocol/gemini-convert.mjs`。
+  - 指定工具（`name:<tool>`）必须是本次声明且在允许集合内的工具，否则返回 `400 gemini_invalid_request`，不再宽松映射到一个未声明的名字。
+  - 模型响应里的函数调用必须出现在**本次请求声明**的工具里；仅出现在历史里的名字不能授权新调用，违规时在流中发出 `gemini_inference_invalid_output`（`reason: undeclared_tool_call`）。
+  - **行为变化，升级前请知悉**：`allowedFunctionNames` / 允许工具列表为**空数组**，或**包含本次未声明的工具名**时，现在返回 `400`（`Allowed tools must be a non-empty subset of declared tools.`），此前会被忽略或宽松映射。如果有客户端习惯性发送空的 `allowedFunctionNames`，升级后会收到 400，请留意。
+- **本地工具校验失败标记为本地错误（#2107）**：`src/lib/gemini/scheduler.mjs`。必需工具未调用（`gemini_tool_call_required`）与上述未声明调用带 `localError`，并保留上游 HTTP 状态，与 1.4.275 的原生透传校验一致，不计入节点熔断惩罚、不触发同账号瞬时重试。
+- **流式错误保留 Google 结构化原因（#2111）**：解析 SSE 错误帧时读取 `google.rpc.ErrorInfo.reason` 与原始 `code`，用于错误分类与诊断（`upstreamReason` / `upstreamCode`），不再丢失；本地校验器与上游诊断并存。`gemini-convert.mjs`、`scheduler.mjs`。
+- 测试：`gemini-native-tool-contract.test.mjs`（大幅扩充）、`gemini-request-log.test.mjs`、`gemini-foundation.test.mjs`。
+- **已知边界**：本版本发布前在 `dev` 头上跑了 340 个 Gemini/JEV 相关测试，338 个通过、1 个失败（另有 1 个未计入通过或失败）；唯一失败是 `gemini-sandbox-apparmor` 的 Python 辅助脚本，在不含这些改动的 `dev` 上同样出现。未用线上真实流量验证；`ErrorInfo.reason` 来自上游，仅在其恰好等于内部失败码时才会影响分类，不会获得本地错误豁免。
+- 部署说明：仅 `src/lib/gemini/`、`src/lib/protocol/` 控制面改动，零数据库迁移、零 Rust 变更、零 `deploy/payload.json` 变更；重启 `vm2api` 一次即可生效。
+
+## 1.4.275 — 2026-11-29 · Gemini 原生透传按当前请求校验工具契约（外部贡献）
+
+- **原生 Anthropic / Gemini 透传在转发工具帧前校验当前请求的工具声明与选择约束（#2148，外部贡献 `DNAlec`）**：此前原生透传绕过了响应侧的工具校验。例如请求只声明了 `Read` 且 `tool_choice: {type: "any"}`，上游返回纯文本或一个未声明的工具时，仍会被当作成功透传给客户端。
+  - `src/lib/gemini/scheduler.mjs`：按原生线路名称校验上游返回的工具调用——必须在**本次请求**声明的工具里，同时满足 `none`、指定工具名与 Gemini `allowedFunctionNames`；历史里出现过的名字不会授权新的调用。要求必须调用工具（Anthropic `any`/`tool`、Gemini `ANY`）却正常结束时，返回 `gemini_tool_call_required`。合法帧的参数、ID、思考签名与线路格式保持不变，`MAX_TOKENS` 仍按截断处理。
+  - Gemini 末尾帧（含「文本 + STOP」同帧）在校验通过前先扣住；已有可见输出之后再发现违规，则发出错误而不再发送成功终止帧。
+  - 本地生成的违规按 `request_protocol` 上报，保留上游 HTTP 状态，**不计入节点熔断惩罚，也不触发同账号瞬时重试**；远端错误无法伪造本地标记。依赖 #2106 已合入的 Rust `request_protocol`，无 Rust 变更。
+  - **行为变化，升级前请知悉**：之前被静默透传的「未声明工具调用」「要求调用工具却返回文本」现在会得到明确错误，不再返回成功。透传路径把上游帧原样转给客户端，客户端本来就会拿这类结果失败，所以预期影响面很小；但这是对上游响应的硬拒绝，**未用线上真实流量验证**。
+  - 测试 `test/unit/gemini-native-tool-contract.test.mjs`：覆盖两种协议、流式与非流式的拒绝、可见输出之后的违规、本地标记不可伪造，以及合法调用原样透传；6 个拒绝用例在旧代码上失败。
+  - **已知边界**：CRAGGemini 闭源内核是否会改写工具名未能确认；本机 29 个 Gemini 测试文件 258 个通过，另有 1 个失败（`gemini-sandbox-apparmor` 的 Python 辅助脚本）在不含本改动的 dev 上同样出现。
+- 部署说明：仅 `src/lib/gemini/` 控制面改动，零数据库迁移、零 Rust 变更、零 `deploy/payload.json` 变更；重启 `vm2api` 一次即可生效。
+
+## 1.4.274 — 2026-11-29 · JEV 边界分数的多题命中不再永久封会话/设备
+
+- **多题同时命中时也按最低分判断是否升级封禁（#2145）**：此前 `shouldEscalateJevBan` 对「两题及以上同时命中」无论分数一律升级为永久封根会话并给设备记 1 次违规，而单题边界命中（`0.25 <= 最低分 < 线 - 0.08`）只拒本次请求，两者不一致：`usage_policy=0.34 + abuse=0.36` 会被永久封，`abuse=0.40` 单独命中却不会。`usage_policy` 与 `abuse` 内容高度相关，边界文本常常同时低于线，「多题」本身不是更强的证据。
+  - `src/lib/protocol/intercept-gate.mjs`：去掉 `categories.length >= 2` 这个旁路，多题命中和单题一样按**最低分**对 `JEV_BAN_CONFIDENCE_FLOOR = 0.25` 判断；最低分 `< 0.25` 仍封，`>= 0.25` 只拒本次（429、`Retry-After: 60`、`error_details.ban_skipped = 'borderline_score'`）。
+  - **未改**：任意 `nsfw` 命中仍强制升级封禁；硬正则、阈值 `0.5`、近失带 `0.08`、题库文案均不变。
+  - **行为变化，升级前请知悉**：两题都处于边界分数的真实违规，现在只被拒绝一次而不再被封；之后高置信命中仍会封。
+  - 测试 `test/unit/jev-intercept.test.mjs`：边界多题不升级、高置信多题仍升级、含 `nsfw` 的多题仍升级，并有端到端 429 用例；旧逻辑下该用例失败。
+  - **已知边界**：没有线上分数分布，无法给出误封率的具体降幅；本机 699 个真实会话扫描显示内置硬正则 0 命中，说明这一改动针对的是打分之后的封禁分层，而不是硬正则。
+- 部署说明：仅 `src/lib/protocol/` 控制面改动，零数据库迁移、零 Rust 变更、零 `deploy/payload.json` 变更；重启 `vm2api` 一次即可生效。
+
 ## 1.4.273 — 2026-11-29 · Stage 2 运行时 `Atomics.wait` 清零、面板异步化与 100K 上下文 CPU/GC 减负
 
 - **Stage 2 高并发运行时与面板异步深度优化（#2138）**：承接 `1.4.269` Stage 1 改造，系统消除真 PostgreSQL 18 + Redis 8 基准归因的残余主线程同步 `Atomics.wait`、面板慢查询与 100K 上下文（~403KB/req）CPU/GC 热点（100% 兼容 SQLite、无 Redis 降级与租户四路隔离）：
