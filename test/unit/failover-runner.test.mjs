@@ -15,6 +15,7 @@ import { StickyRouter } from '../../src/lib/pool/sticky-router.mjs'
 import { UnitCircuit } from '../../src/lib/pool/unit-circuit.mjs'
 import { resolveOutboundSessionId } from '../../src/lib/identity/identity-rewrite.mjs'
 import { prepareCragPrintBody } from '../../src/lib/protocol/crag-print-prompt.mjs'
+import { magpieAuthFailureTracker } from '../../src/lib/pool/upstream-error-policy.mjs'
 
 function makeMockFailoverRuntime({ scheduler, config = {} } = {}) {
   let leaseSeq = 0
@@ -2856,6 +2857,52 @@ test('verified Magpie success clears a kernel timeout fault even though watchdog
   assert.equal(kernelFaults.has(id), false)
   assert.equal(vmTimeoutTracker.counts.has(id), false)
   vmTimeoutTracker.reset()
+})
+
+test('Magpie oauth_revoked is a bounded cooldown, not a permanent credential disable', async () => {
+  magpieAuthFailureTracker.reset()
+  const magpie = {
+    ...candidate(1),
+    accountId: 'magpie:claude@example.test',
+    vm: { id: 'vm-01', magpie_slot: 'claude-one' },
+  }
+  const scheduler = new Scheduler([magpie, candidate(2)])
+  const credentialFailures = []
+  const runner = new FailoverRunner({
+    scheduler,
+    onCredentialFailure: (payload) => credentialFailures.push(payload),
+  })
+  const before = Date.now()
+  const result = await runner.run({
+    requestId: 'req-magpie-auth-cooldown',
+    canonicalBody: { model: 'claude-sonnet-5-5' },
+    model: 'claude-sonnet-5-5',
+    callAttempt: ({ candidate: selected }) => {
+      if (selected.vmId === 'vm-01') {
+        return {
+          ok: false,
+          status: 401,
+          magpie_slot: 'claude-one',
+          terminalState: 'rejected',
+          body: {
+            type: 'error',
+            error: { type: 'authentication_error', code: 'oauth_revoked', message: 'login expired' },
+          },
+        }
+      }
+      return success()
+    },
+  })
+  assert.equal(result.ok, true)
+  assert.equal(result.accountId, 'account-2')
+  const cooldown = scheduler.cooldowns[0].update
+  assert.equal(cooldown.status, 'cooldown')
+  assert.equal(cooldown.reason, 'magpie_auth_failed')
+  assert.ok(cooldown.until < Number.MAX_SAFE_INTEGER)
+  assert.ok(cooldown.until >= before + 59_000)
+  assert.ok(cooldown.until <= Date.now() + 60_000)
+  assert.equal(credentialFailures.length, 0)
+  magpieAuthFailureTracker.reset()
 })
 
 // --- per-VM size ceiling in the runner --------------------------------------

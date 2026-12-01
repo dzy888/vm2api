@@ -88,6 +88,7 @@ import { VmProxyTab } from '@/features/vm/detail-proxy-tab'
 import { VmDetailSkeleton } from '@/features/vm/detail-skeleton'
 import { VmTestTab } from '@/features/vm/detail-test-tab'
 import { bootOutcome, vmTodayCounts } from '@/features/vm/detail-today'
+import { MagpieIdentityMatrix, MagpieLogin } from '@/features/vm/managed-magpie'
 import { NodeChip } from '@/features/vm/node-chip'
 import { probeOutcome, type ProbeCheck } from '@/features/vm/probe-status'
 import {
@@ -271,11 +272,19 @@ function VmDetailBody({
           if (probe.ok === true) toast.success(probeOutcome(probe))
           else toast.error(probeOutcome({ ...probe, ok: false }))
         } else if (path === '/start') {
+          if (vm.magpie_slot && !vm.managed) {
+            toast.success('Magpie 内核检查通过，槽位调度已恢复')
+            return
+          }
           const boot = bootOutcome(data)
           if (boot.ok) toast.success(boot.message)
           else toast.warning(boot.message)
         } else if (path === '/stop') {
-          toast.success('已关机，调度已关闭')
+          toast.success(
+            vm.magpie_slot && !vm.managed
+              ? '槽位调度已暂停，Magpie 服务仍在运行'
+              : '已关机，调度已关闭'
+          )
         } else if (path === '/deactivate') {
           toast.success('已取消活跃')
         } else if (path === '/activate') {
@@ -444,10 +453,10 @@ function VmDetailBody({
     credType === 'magpie'
       ? '上游凭证由 Magpie 管理'
       : credType === 'apikey'
-      ? 'Console API Key 不能刷新'
-      : credType === 'setup-token' && !vm.has_refresh
-        ? '官方 Setup Token（无 refresh）不能刷新'
-        : ''
+        ? 'Console API Key 不能刷新'
+        : credType === 'setup-token' && !vm.has_refresh
+          ? '官方 Setup Token（无 refresh）不能刷新'
+          : ''
 
   return (
     <PageHeader title={slotDisplayTitle(vm)} fluid>
@@ -497,7 +506,15 @@ function VmDetailBody({
             <TooltipContent>{restrictionCopy(vm)}</TooltipContent>
           </Tooltip>
           <span className='text-sm text-muted-foreground'>
-            {vmRunning(vm) ? '运行' : '停止'}
+            {vm.managed
+              ? vmRunning(vm)
+                ? '托管 Magpie 运行中'
+                : '托管 Magpie 已停止'
+              : vm.magpie_slot
+                ? '外部内核'
+                : vmRunning(vm)
+                  ? '运行'
+                  : '停止'}
           </span>
           <div className='flex items-center gap-1.5 rounded-md border px-2 py-1 text-sm text-muted-foreground'>
             调度
@@ -505,7 +522,16 @@ function VmDetailBody({
           </div>
           {perms.power ? (
             <div className='ms-auto flex flex-wrap gap-2'>
-              {vmRunning(vm) ? (
+              {vm.magpie_slot && !vm.managed ? (
+                <Button
+                  size='sm'
+                  variant='outline'
+                  loading={busy('/probe')}
+                  onClick={() => act('/probe', {})}
+                >
+                  检查内核
+                </Button>
+              ) : vmRunning(vm) ? (
                 <Tooltip>
                   <TooltipTrigger asChild>
                     <span>
@@ -539,17 +565,32 @@ function VmDetailBody({
                   <TooltipContent>有凭证时开机会重新开启调度</TooltipContent>
                 </Tooltip>
               )}
-              <Button
-                size='sm'
-                variant='outline'
-                loading={busy('/probe')}
-                onClick={() => act('/probe', {})}
-              >
-                探测
-              </Button>
+              {!vm.magpie_slot || vm.managed ? (
+                <Button
+                  size='sm'
+                  variant='outline'
+                  loading={busy('/probe')}
+                  onClick={() => act('/probe', {})}
+                >
+                  探测
+                </Button>
+              ) : null}
             </div>
           ) : null}
         </div>
+        {vm.managed && perms.admin && vmRunning(vm) ? (
+          <div className='space-y-2'>
+            <MagpieLogin key={vm.id} id={vm.id} />
+            <MagpieIdentityMatrix />
+            {Array.isArray(vm.runtime?.magpie_dmi_missing) ? (
+              <p className='text-xs text-muted-foreground'>
+                {vm.runtime.magpie_dmi_missing.length
+                  ? `DMI 未完整隔离（缺少 ${vm.runtime.magpie_dmi_missing.join('、')}）`
+                  : 'DMI 已隔离'}
+              </p>
+            ) : null}
+          </div>
+        ) : null}
         <VmNameField
           vm={vm}
           canEdit={perms.admin}

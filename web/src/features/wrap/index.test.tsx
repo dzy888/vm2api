@@ -35,6 +35,7 @@ const state = vi.hoisted(() => ({
   values: [] as unknown[],
   cursor: 0,
   buttons: [] as ButtonProps[],
+  pageExtra: null as ReactNode | null,
   confirm: undefined as ConfirmProps | undefined,
   invalidateQueries: vi.fn(),
 }))
@@ -133,9 +134,16 @@ vi.mock('@tanstack/react-router', () => ({
   Link: ({ children }: { children: ReactNode }) => <span>{children}</span>,
 }))
 vi.mock('@/components/page-header', () => ({
-  PageHeader: ({ children }: { children: ReactNode }) => (
-    <main>{children}</main>
-  ),
+  PageHeader: ({
+    children,
+    extra,
+  }: {
+    children: ReactNode
+    extra?: ReactNode
+  }) => {
+    state.pageExtra = extra ?? null
+    return <main>{children}</main>
+  },
 }))
 vi.mock('@/components/confirm-dialog', () => ({
   ConfirmDialog: (props: ConfirmProps) => {
@@ -166,6 +174,7 @@ vi.mock('sonner', () => ({
 function render(vm: Partial<Vm> = {}, otherVms: Vm[] = []) {
   state.cursor = 0
   state.buttons.length = 0
+  state.pageExtra = null
   state.confirm = undefined
   state.vms = [
     { id: 'vm-old', resolved_dataplane: 'wrap', runtime_type: 'kvm', ...vm },
@@ -253,6 +262,20 @@ async function reinstallCrag(vm: Partial<Vm>) {
     })
   )
 }
+
+describe('Magpie kernel management entry', () => {
+  it('shows the external Magpie slot manager to administrators', () => {
+    render()
+    const html = renderToStaticMarkup(<>{state.pageExtra}</>)
+    expect(html).toContain('管理 Magpie 槽')
+  })
+
+  it('hides Magpie slot management from non-admins', () => {
+    state.role = 'user'
+    render()
+    expect(state.pageExtra).not.toContain('管理 Magpie 槽')
+  })
+})
 
 describe('KVM reinstall confirmation', () => {
   it.each([

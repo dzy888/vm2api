@@ -45,11 +45,15 @@ function WindowRow({
   now,
   hasToken,
   quiet,
+  unknownText,
+  unknownTitle,
 }: {
   w: WindowReadout
   now: number
   hasToken: boolean
   quiet: boolean
+  unknownText: string
+  unknownTitle: string
 }) {
   // 无凭证槽没有窗口，倒计时无意义；有票才算。
   const reset = hasToken ? resetCountdown(w.reset, now) : null
@@ -88,9 +92,9 @@ function WindowRow({
                 : // 分诊面上绿色数字铺满一屏是噪声，颜色只留给越过 70% 的档。
                   (!quiet || pct >= 70) && riskFg(pct)
             )}
-            title={pct == null ? '未探测' : undefined}
+            title={pct == null ? unknownTitle : undefined}
           >
-            {pct == null ? '—' : `${pct.toFixed(0)}%`}
+            {pct == null ? unknownText : `${pct.toFixed(0)}%`}
           </span>
         </>
       )}
@@ -264,7 +268,7 @@ export function VmUsageWindows({
   quotaActions?: boolean
   className?: string
 }) {
-  const hasToken = Boolean(vm.has_token)
+  const hasToken = Boolean(vm.has_token || vm.magpie_slot)
   return (
     <div className={cn('grid min-w-0 gap-1', className)}>
       {vmWindows(vm).map((w) => (
@@ -274,6 +278,10 @@ export function VmUsageWindows({
           now={now}
           hasToken={hasToken}
           quiet={quiet}
+          unknownText={vm.magpie_slot ? '未知' : '—'}
+          unknownTitle={
+            vm.magpie_slot ? '额度由 Magpie 管理，vm2api 无法读取' : '未探测'
+          }
         />
       ))}
       {quotaActions ? <VmQuotaActions vm={vm} now={now} /> : null}
@@ -420,7 +428,7 @@ export function WindowBar({
 
 /** 列表行内：5H / 7D / Fable 横排，每格 百分比 + 条 + 倒计时。 */
 export function VmUsageWindowsInline({ vm, now }: { vm: Vm; now: number }) {
-  const hasToken = Boolean(vm.has_token)
+  const hasToken = Boolean(vm.has_token || vm.magpie_slot)
   return (
     <div className='grid min-w-0 grid-cols-3 gap-2.5'>
       {vmWindows(vm).map((w) => {
@@ -448,7 +456,11 @@ export function VmUsageWindowsInline({ vm, now }: { vm: Vm; now: number }) {
                     w.pct == null ? MUTED_NUM : w.pct >= 70 && riskFg(w.pct)
                   )}
                 >
-                  {w.pct == null ? '—' : `${w.pct.toFixed(0)}%`}
+                  {w.pct == null
+                    ? vm.magpie_slot
+                      ? '未知'
+                      : '—'
+                    : `${w.pct.toFixed(0)}%`}
                 </span>
               )}
             </div>
@@ -473,7 +485,9 @@ export function VmUsageWindowsInline({ vm, now }: { vm: Vm; now: number }) {
                   )}
                 >
                   {w.pct == null
-                    ? '未探测'
+                    ? vm.magpie_slot
+                      ? '额度由 Magpie 管理'
+                      : '未探测'
                     : left
                       ? full
                         ? `${left}后恢复`

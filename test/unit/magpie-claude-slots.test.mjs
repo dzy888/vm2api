@@ -55,17 +55,27 @@ test('Magpie Claude sync reaches health and Anthropic inference over the configu
       res.end(JSON.stringify({ ok: true, ready: true, slot: 'slot-claude' }))
       return
     }
-    if (req.url === '/internal/v1/messages') {
+    if (req.url.startsWith('/internal/v1/messages?')) {
+      assert.equal(req.url, '/internal/v1/messages?beta=true&trace=a%2Bb')
       assert.equal(req.headers['x-magpie-model'], 'claude/claude-sonnet-5-5')
       assert.equal(req.headers['x-magpie-account'], 'claude@example.test')
-      res.writeHead(200, { 'content-type': 'text/event-stream' })
-      res.end(
-        'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_1","content":[]}}\n\n' +
-          'event: message_stop\ndata: {"type":"message_stop"}\n\n',
-      )
+      const chunks = []
+      req.on('data', (chunk) => chunks.push(chunk))
+      req.on('end', () => {
+        const envelope = JSON.parse(Buffer.concat(chunks))
+        assert.equal(envelope.headers['x-app'], 'cli')
+        assert.equal(envelope.headers['x-stainless-runtime'], 'node')
+        assert.equal(envelope.headers.authorization, undefined)
+        res.writeHead(200, { 'content-type': 'text/event-stream' })
+        res.end(
+          'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_1","content":[]}}\n\n' +
+            'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+        )
+      })
       return
     }
-    if (req.url === '/internal/v1/messages/count_tokens') {
+    if (req.url.startsWith('/internal/v1/messages/count_tokens?')) {
+      assert.equal(req.url, '/internal/v1/messages/count_tokens?beta=true')
       assert.equal(req.headers['x-magpie-model'], 'claude/claude-sonnet-5-5')
       assert.equal(req.headers['x-magpie-account'], 'claude@example.test')
       const chunks = []
@@ -119,6 +129,20 @@ test('Magpie Claude sync reaches health and Anthropic inference over the configu
   assert.equal(summary.runtime_type, 'magpie-kernel')
   assert.deepEqual(summary.runtime, { type: 'magpie-kernel' })
   assert.equal(JSON.stringify(summary).includes(tokenPath), false)
+  await handle(
+    { method: 'GET', url: '/api/panel/vms/magpie-slots' },
+    {},
+    new URL('http://localhost/api/panel/vms/magpie-slots'),
+  )
+  assert.equal(response.status, 200)
+  assert.deepEqual(response.body.data.items[0].runtime, {
+    kernel_socket: socketPath,
+    worker_socket: socketPath,
+    worker_token_file: tokenPath,
+  })
+  assert.equal(response.body.data.items[0].unschedulable_reason, null)
+  assert.equal(JSON.stringify(response.body).includes('integration-test-token'), false)
+  assert.equal(Object.hasOwn(response.body.data.items[0], 'claude'), false)
   assert.equal(slotAllowsModel({ vm: record, model: 'claude-sonnet-5-5' }).ok, true)
   assert.equal(slotAllowsModel({ vm: record, model: 'claude-opus-5-5' }).ok, false)
   const exec = { vm: record, vmId: record.id, projectRoot: project }
@@ -127,15 +151,22 @@ test('Magpie Claude sync reaches health and Anthropic inference over the configu
   assert.equal(health.slot, 'slot-claude')
   const events = []
   const result = await streamRustKernel({
-    exec,
+    exec: {
+      ...exec,
+      magpieQuery: 'beta=true&trace=a%2Bb',
+      magpieCallerHeaders: { 'x-app': 'cli', 'x-stainless-runtime': 'node', authorization: 'do-not-forward' },
+    },
     body: { model: 'claude-sonnet-5-5', stream: true, max_tokens: 16, messages: [{ role: 'user', content: 'ping' }] },
     onEvent: (line) => events.push(line),
   })
   assert.equal(result.ok, true)
   assert.ok(events.some((line) => line.includes('message_stop')))
-  const count = await countTokensViaKernel(exec, {
-    body: { model: 'claude-sonnet-5-5', messages: [{ role: 'user', content: 'ping' }] },
-  })
+  const count = await countTokensViaKernel(
+    { ...exec, magpieQuery: 'beta=true' },
+    {
+      body: { model: 'claude-sonnet-5-5', messages: [{ role: 'user', content: 'ping' }] },
+    },
+  )
   assert.equal(count.ok, true)
   assert.equal(count.body.input_tokens, 11)
   invalidateLiveCredentialCache()
@@ -189,6 +220,15 @@ test('Magpie manifest removal parks removed slots and re-addition clears only th
   )
   assert.equal(removed.response.status, 200)
   assert.equal(getVm(project, 'slot-old').unschedulable.reason, 'magpie_slot_removed')
+  const parkedList = setup(project, {})
+  await parkedList.handle(
+    { method: 'GET', url: '/api/panel/vms/magpie-slots' },
+    {},
+    new URL('http://localhost/api/panel/vms/magpie-slots'),
+  )
+  assert.equal(parkedList.response.status, 200)
+  assert.equal(parkedList.response.body.data.items[0].schedulable, false)
+  assert.equal(parkedList.response.body.data.items[0].unschedulable_reason, 'magpie_slot_removed')
 
   const restored = setup(project, {
     worker_socket: socketPath,
@@ -304,7 +344,56 @@ test('Magpie account duplicate guard ignores a Codex slot with the same email', 
   assert.equal(getVm(project, 'slot-magpie').schedulable, true)
 })
 
-test('Magpie sync scope is isolated by kernel socket across repeated deployments', async (t) => {
+test('external manifest sync leaves same-socket managed slots intact', async (t) => {
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), 'magpie-managed-sync-'))
+  t.after(() => fs.rmSync(project, { recursive: true, force: true }))
+  const vmDir = path.join(project, 'vms')
+  fs.mkdirSync(vmDir)
+  const socketPath = path.join(project, 'kernel.sock')
+  const tokenPath = path.join(project, 'token')
+  fs.writeFileSync(tokenPath, 'test-token\n')
+  const server = http.createServer((_req, res) => res.end('{}'))
+  await new Promise((resolve, reject) => {
+    server.once('error', reject)
+    server.listen(socketPath, resolve)
+  })
+  t.after(() => new Promise((resolve) => server.close(resolve)))
+  const runtime = {
+    type: 'docker',
+    kernel_socket: socketPath,
+    worker_socket: socketPath,
+    worker_token_file: tokenPath,
+    magpie_web_port: 12345,
+  }
+  fs.writeFileSync(
+    path.join(vmDir, 'slot-managed.json'),
+    JSON.stringify({
+      id: 'slot-managed',
+      managed: true,
+      magpie_slot: 'slot-managed',
+      magpie_account: 'managed@example.test',
+      magpie_model: 'claude/sonnet',
+      runtime_type: 'magpie-kernel',
+      status: 'stopped',
+      runtime,
+    }),
+  )
+  const route = 'http://localhost/api/panel/vms/magpie-slots'
+  const { handle, response } = setup(project, {
+    worker_socket: socketPath,
+    worker_token_file: tokenPath,
+    slots: [{ id: 'slot-managed', backend: 'claude', account: 'external@example.test', model: 'claude/other' }],
+  })
+  await handle({ method: 'POST', url: '/api/panel/vms/magpie-slots' }, {}, new URL(route))
+  assert.equal(response.status, 200, JSON.stringify(response.body))
+  const saved = getVm(project, 'slot-managed')
+  assert.equal(saved.managed, true)
+  assert.equal(saved.status, 'stopped')
+  assert.equal(saved.magpie_account, 'managed@example.test')
+  assert.deepEqual(saved.runtime, runtime)
+})
+
+test('Magpie sync warns only when strict account checks are explicitly disabled', async (t) => {
   const project = fs.mkdtempSync(path.join(os.tmpdir(), 'magpie-claude-groups-'))
   t.after(() => fs.rmSync(project, { recursive: true, force: true }))
   const runtimeDir = path.join(project, 'runtime')
@@ -327,6 +416,7 @@ test('Magpie sync scope is isolated by kernel socket across repeated deployments
     const { handle, response } = setup(project, {
       worker_socket: runtime.socketPath,
       worker_token_file: runtime.tokenPath,
+      strict_accounts: false,
       slots: [{ id: slotId, backend: 'claude', model: 'claude/claude-sonnet-5-5', account: 'same@example.test' }],
     })
     await handle(
@@ -355,7 +445,6 @@ test('Magpie sync scope is isolated by kernel socket across repeated deployments
   const strict = setup(project, {
     worker_socket: second.socketPath,
     worker_token_file: second.tokenPath,
-    strict_accounts: true,
     slots: [{ id: 'slot-three', backend: 'claude', model: 'claude/claude-sonnet-5-5', account: 'SAME@example.test' }],
   })
   await strict.handle(

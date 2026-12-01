@@ -66,7 +66,9 @@ import { fableRequiresMaxEnabled, slotDeniesFableForPlan } from '../pool/slot-mo
 import { listQuotaFromHeaders, isOfficialWindowLimited } from '../pool/quota-window.mjs'
 import { lastClosedWindow } from '../pool/window-history.mjs'
 import { hardBlockOf } from '../pool/rate-limit-service.mjs'
-import { kernelFaults } from '../transport/rust-kernel-client.mjs'
+import { kernelFaults, rustKernelHealth } from '../transport/rust-kernel-client.mjs'
+import { magpieAuthFailureTracker } from '../pool/upstream-error-policy.mjs'
+import { slotExec } from '../vm/slot-runtime.mjs'
 import { unitCircuit } from '../pool/unit-circuit.mjs'
 import { accountIdOf, familyLimitsOf, normalizePoolRouting } from '../pool/pool-scheduler.mjs'
 import { codexMaxSessions, codexScheduleLevel } from '../pool/codex-slot-pool.mjs'
@@ -211,6 +213,7 @@ export function publicVmBootView(vm) {
     schedulable: vm.schedulable !== false,
     schedule_disabled_reason: vm.schedule_disabled_reason || null,
     runtime_type: vm.runtime_type || runtimeKind(vm),
+    managed: vm.managed === true,
     machine: vm.machine || null,
   }
 }
@@ -327,6 +330,7 @@ export function clearVmCooldown({ cfg, accountQuota, stickyRouter = null, poolSc
     )
   }
   const acc = findAccount(accountQuota, vm)
+  if (vm.magpie_slot) magpieAuthFailureTracker.clear(vm.magpie_slot)
   const keys = [...new Set([vm.account_uuid, vm.claude?.account_uuid, acc?.account_id, vm.id].filter(Boolean))]
   const repo = accountQuota?.runtimeRepo
   let runtimeCleared = 0
@@ -413,6 +417,7 @@ export function resetVmCircuit({ cfg, poolScheduler = null, kernelWatchdog = nul
     )
   }
   const accountId = accountIdOf(vm, cfg.paths.project)
+  if (vm.magpie_slot) magpieAuthFailureTracker.clear(vm.magpie_slot)
   if (accountId) unitCircuit.reset(accountId)
   kernelWatchdog?.reset?.(id)
   kernelFaults.delete(id)
@@ -1357,6 +1362,33 @@ export async function buildProbeOne({
       ok: true,
     })
   }
+  if (vm.magpie_slot) {
+    const health = await rustKernelHealth(slotExec(cfg.paths.project, vm), { timeoutMs: 3000 }).catch((error) => ({
+      ok: false,
+      error: String(error?.message || error),
+    }))
+    if (!health?.ok) {
+      const status = Number(health?.status) || 503
+      const message = String(health?.error?.message || health?.error || 'Magpie kernel slot is unavailable')
+      return fail(
+        makeError({
+          type: ErrorType.UPSTREAM,
+          code: health?.error?.code || health?.code || 'magpie_slot_unavailable',
+          message,
+          status,
+        }),
+      )
+    }
+    return ok({
+      vm_id: id,
+      source: 'magpie-kernel',
+      via: 'unix-socket',
+      ok: true,
+      slot: vm.magpie_slot,
+      ready: health.ready !== false,
+      probed_at: new Date().toISOString(),
+    })
+  }
   if (!vmHasClaudeCredential(vm)) {
     return fail(
       makeError({
@@ -2159,6 +2191,7 @@ function enrichVm(v, accountQuota, active, extras = {}) {
   })
   const expiresAt = normalizePanelExpiresAt(v.expires_at, workerCred?.expires_at)
   const magpieRuntime = typeof v.magpie_slot === 'string' && !!v.magpie_slot
+  const managedMagpie = magpieRuntime && v.managed === true
   const hasToken = isCodex ? !!(v.has_token || v.has_refresh) : !!(v.has_token || workerCred?.has_access)
   const hasSchedulableCredential = hasToken || magpieRuntime
   const tierKey = isCodex
@@ -2317,6 +2350,7 @@ function enrichVm(v, accountQuota, active, extras = {}) {
     active: v.id === active,
     kernel: v.kernel || null,
     runtime_type: magpieRuntime ? 'magpie-kernel' : runtimeKind(v),
+    managed: managedMagpie,
     magpie_slot: v.magpie_slot || null,
     magpie_account: v.magpie_account || null,
     magpie_model: v.magpie_model || null,
@@ -2359,8 +2393,8 @@ function enrichVm(v, accountQuota, active, extras = {}) {
     has_session_key: !!v.has_session_key,
     proxy: merged.proxy,
     proxy_id: merged.proxy?.id || v.proxy_id || v.proxy?.id || null,
-    proxy_configured: magpieRuntime || merged.proxy_configured,
-    proxy_external: magpieRuntime,
+    proxy_configured: magpieRuntime && !managedMagpie ? true : merged.proxy_configured,
+    proxy_external: magpieRuntime && !managedMagpie,
     can_import_credential: magpieRuntime ? false : merged.can_import_credential,
     proxy_cli_enabled: !!v.proxy_cli_enabled,
     seed_policy: v.seed_policy || null,
@@ -2522,7 +2556,17 @@ function enrichVm(v, accountQuota, active, extras = {}) {
         (u7 != null && gateZone(u7, weeklySafety, quotaGate) !== GATE_OPEN),
     fingerprint: v.fingerprint || null,
     physical_features: publicPhysicalFeatures(v),
-    runtime: magpieRuntime ? { type: 'magpie-kernel' } : v.runtime || null,
+    runtime: magpieRuntime
+      ? {
+          type: 'magpie-kernel',
+          ...(managedMagpie && extras.role === 'admin'
+            ? {
+                magpie_web_port: v.runtime?.magpie_web_port || null,
+                magpie_dmi_missing: v.runtime?.magpie_dmi_missing ?? null,
+              }
+            : {}),
+        }
+      : v.runtime || null,
     ip: v.ip || v.runtime?.ip || null,
     pid: v.pid || v.runtime?.pid || null,
     container: v.container || v.runtime?.container || null,

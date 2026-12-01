@@ -5,6 +5,7 @@
  */
 import { listVms, getVm } from './vm-registry.mjs'
 import { runtimeKind } from './runtime-kind.mjs'
+import { isManagedMagpieVm } from './vm-kind.mjs'
 import { reloadSlotReady, slotExec } from './slot-runtime.mjs'
 import { collectSlotIdentity } from './guest-identity.mjs'
 import {
@@ -363,7 +364,7 @@ export async function updateOneSlot(
   const id = vm.id
   const kind = runtimeKind(vm)
   const result = { id, ok: false, action, runtime_kind: kind }
-  if (vm.magpie_slot) {
+  if (vm.magpie_slot && !isManagedMagpieVm(vm)) {
     return {
       ...result,
       ok: true,
@@ -371,6 +372,9 @@ export async function updateOneSlot(
       skip_reason: 'external_magpie_kernel',
       code: 'magpie_runtime_external',
     }
+  }
+  if (isManagedMagpieVm(vm) && (action === 'telemetry' || action === 'collect')) {
+    return { ...result, ok: true, skipped: true, skip_reason: 'magpie_native_kernel_action_unsupported' }
   }
   try {
     if (action === 'reload' || action === 'roll') {
@@ -381,7 +385,8 @@ export async function updateOneSlot(
         result.code = reloaded?.code || 'reload_failed'
         return result
       }
-      const ready = await waitWorkerReady(slotExec(projectRoot, vm), {
+      if (isManagedMagpieVm(vm)) return { ...result, ok: true, ready: true }
+      const ready = await waitWorkerReady(slotExec(projectRoot, getVm(projectRoot, id) || vm), {
         timeoutMs: readyTimeoutMs,
         healthFn,
       })

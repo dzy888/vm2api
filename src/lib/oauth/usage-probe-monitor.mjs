@@ -10,12 +10,21 @@
  * Those slots get one /usage hop, then back off.
  */
 import { createHash } from 'node:crypto'
+import fs from 'node:fs'
+import http from 'node:http'
 import { shouldProbeFable, usageProbeBackoffRemainingMs } from './crs-usage-probe.mjs'
 import { hasRefreshPresence } from './oauth-credentials.mjs'
 import { vmHasProxyPath } from './credential-refresh-monitor.mjs'
 import { hasLiveExtraSample, hasOfficialUsageSample, parseResetMs } from '../pool/quota-window.mjs'
+import { isManagedMagpieVm } from '../vm/vm-kind.mjs'
+import { magpieEgressReady } from '../vm/magpie-egress.mjs'
+import { AccountsRepo } from '../db/repos/accounts-repo.mjs'
+import { getVm, patchVmRecord } from '../vm/vm-registry.mjs'
+
 export const DEFAULT_USAGE_PROBE = Object.freeze({
   enabled: false,
+  magpie_enabled: true,
+  magpie_interval_sec: 1200,
   interval_sec: 60,
   stale_sec: 300,
   // Opt-in: defer the first periodic hop after an Extra 5h reset.
@@ -43,10 +52,43 @@ function asBool(value, fallback) {
   return fallback
 }
 
+export function mapMagpieQuotaSnapshot(data, account, sampledAt = new Date().toISOString()) {
+  const cards = Array.isArray(data?.data) ? data.data : []
+  const card = cards.find((item) => item?.kind === 'subscription' && item?.user === account)
+  if (!card) throw new Error('Magpie quota response has no matching subscription account')
+  if (card.readError || card.error) throw new Error(String(card.readError || card.error).slice(0, 240))
+  const headers = {}
+  for (const window of Array.isArray(card.windows) ? card.windows : []) {
+    const name = String(window?.name || '').toLowerCase()
+    const key = /5.?hour|5h/.test(name) ? '5h' : /week|7.?day|7d/.test(name) ? '7d' : null
+    const used = Number(window.used)
+    const remaining = Number(window.remaining)
+    if (!key || !Number.isFinite(used) || !Number.isFinite(remaining) || used < 0 || used > 100 || remaining < 0 || remaining > 100) continue
+    headers[key] = {
+      utilization: used / 100,
+      status: remaining <= 0 ? 'rate_limited' : 'allowed',
+      ...(window.resetsAt ? { reset: window.resetsAt } : {}),
+    }
+  }
+  if (!Object.keys(headers).length) throw new Error('Magpie quota response has no mappable subscription windows')
+  const reportedAt = Date.parse(card.readAt || card.asOf || '')
+  headers.sampled_at = Number.isFinite(reportedAt) && reportedAt <= Date.parse(sampledAt)
+    ? new Date(reportedAt).toISOString()
+    : sampledAt
+  return {
+    source: 'magpie-quotas',
+    account_tier: card.plan || null,
+    headers,
+    last_probe: { at: headers.sampled_at, ok: true, source: 'magpie-quotas' },
+  }
+}
+
 export function normalizeUsageProbeConfig(raw = {}) {
   const src = raw && typeof raw === 'object' ? raw : {}
   return {
     enabled: asBool(src.enabled, DEFAULT_USAGE_PROBE.enabled),
+    magpie_enabled: asBool(src.magpie_enabled, DEFAULT_USAGE_PROBE.magpie_enabled),
+    magpie_interval_sec: clampInt(src.magpie_interval_sec, 900, 1800, DEFAULT_USAGE_PROBE.magpie_interval_sec),
     interval_sec: clampInt(src.interval_sec, 30, 3600, DEFAULT_USAGE_PROBE.interval_sec),
     stale_sec: clampInt(src.stale_sec, 60, 86_400, DEFAULT_USAGE_PROBE.stale_sec),
     reset_delay_sec: clampInt(src.reset_delay_sec, 0, 3600, DEFAULT_USAGE_PROBE.reset_delay_sec),
@@ -204,13 +246,80 @@ export function createUsageProbeMonitor(opts = {}) {
   const nowFn = opts.now || (() => Date.now())
   // One /usage hop per VM at a time, shared by the timer and 429 events.
   const probing = new Map()
+  const magpieAttempts = new Map()
   const backoff = new Map()
   const queue = []
   let running = 0
 
   const listTargets = () => {
     const vms = typeof opts.listTargets === 'function' ? opts.listTargets() || [] : []
-    return vms.filter((vm) => isUsageProbeTarget(vm))
+    return vms.filter((vm) => isUsageProbeTarget(vm) || isManagedMagpieVm(vm))
+  }
+
+  const probeMagpie = async (vm) => {
+    const root = opts.projectRoot
+    const current = root && getVm(root, vm.id)
+    if (!current || current.status !== 'running' || current.magpie_account_verified !== true || !magpieEgressReady(current)) {
+      throw new Error('Magpie slot is no longer running, verified, and egress-ready')
+    }
+    const keyPath = current.runtime?.worker_token_file
+    if (!keyPath) throw new Error('Magpie internal token file is unavailable')
+    const descriptor = fs.openSync(keyPath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK)
+    let token
+    try {
+      const stat = fs.fstatSync(descriptor)
+      if (!stat.isFile() || stat.size > 128) throw new Error('Magpie internal token file is invalid')
+      token = fs.readFileSync(descriptor, 'utf8').trim()
+    } finally {
+      fs.closeSync(descriptor)
+    }
+    if (!/^[a-f0-9]{64}$/.test(token)) throw new Error('Magpie internal token is unavailable')
+    const socketPath = current.runtime?.worker_socket
+    if (!socketPath) throw new Error('Magpie adapter socket is unavailable')
+    const body = await new Promise((resolve, reject) => {
+      const request = http.get({
+        socketPath,
+        path: '/internal/magpie/quotas',
+        headers: { 'X-Kin-Internal-Token': token, 'X-Craggemini-Account': current.id },
+        timeout: config.timeout_ms,
+      }, (response) => {
+        const chunks = []
+        let bytes = 0
+        response.on('data', (chunk) => {
+          bytes += chunk.length
+          if (bytes > 2 * 1024 * 1024) {
+            response.destroy(new Error('Magpie quota snapshot exceeds size limit'))
+            return
+          }
+          chunks.push(chunk)
+        })
+        response.on('end', () => {
+          if (response.statusCode !== 200) return reject(new Error(`Magpie quota request returned HTTP ${response.statusCode}`))
+          resolve(Buffer.concat(chunks).toString('utf8'))
+        })
+        response.on('error', reject)
+      })
+      request.on('timeout', () => request.destroy(new Error('Magpie quota request timed out')))
+      request.on('error', reject)
+    })
+    const unified = mapMagpieQuotaSnapshot(JSON.parse(body), current.magpie_account, new Date(nowFn()).toISOString())
+    let accepted = false
+    patchVmRecord(root, current.id, (record) => {
+      if (!isManagedMagpieVm(record) || record.status !== 'running' || record.magpie_account !== current.magpie_account ||
+          record.runtime?.started_at !== current.runtime?.started_at || record.magpie_account_verified !== true || !magpieEgressReady(record)) return
+      record.magpie_usage = unified
+      delete record.last_usage_error
+      accepted = true
+    })
+    if (!accepted) throw new Error('Magpie slot changed during quota probe')
+    const repo = opts.accountsRepo || new AccountsRepo()
+    const account = (typeof opts.accountForVm === 'function' ? opts.accountForVm(current) : null) ||
+      repo.get(current.claude?.account_uuid || current.account_uuid || current.id) ||
+      repo.list().find((item) => item.vm_id === current.id)
+    if (!account) throw new Error('Magpie quota account is unavailable')
+    account.unified = { ...account.unified, ...unified }
+    repo.save(account)
+    return { vm_id: vm.id, ok: true, reason: 'magpie_quota_snapshot', source: 'magpie-quotas' }
   }
 
   const takeWorker = () => {
@@ -235,6 +344,17 @@ export function createUsageProbeMonitor(opts = {}) {
   const probeVm = (vm, reason) => {
     const id = vm.id
     if (probing.has(id)) return probing.get(id)
+    if (isManagedMagpieVm(vm)) {
+      if (!config.magpie_enabled) return Promise.resolve({ vm_id: id, ok: false, reason: 'magpie_disabled', source: null })
+      const key = String(vm.magpie_account || '').trim().toLowerCase()
+      const peers = listTargets().filter((item) => isManagedMagpieVm(item) && String(item.magpie_account || '').trim().toLowerCase() === key)
+      const attempted = Math.max(magpieAttempts.get(key) ?? -Infinity, ...peers.flatMap((item) =>
+        [item.magpie_usage_attempted_at, item.magpie_usage?.headers?.sampled_at].map((value) => Date.parse(value || '')).filter(Number.isFinite)))
+      if (!key || nowFn() - attempted < config.magpie_interval_sec * 1000)
+        return Promise.resolve({ vm_id: id, ok: false, reason: 'magpie_probe_throttled', source: null })
+      magpieAttempts.set(key, nowFn())
+      if (opts.projectRoot) patchVmRecord(opts.projectRoot, id, { magpie_usage_attempted_at: new Date(nowFn()).toISOString() })
+    }
     const parked = backoff.get(id)
     if (parked && parked.until > nowFn()) {
       return Promise.resolve({ vm_id: id, ok: false, reason: 'probe_backoff', source: null })
@@ -244,7 +364,10 @@ export function createUsageProbeMonitor(opts = {}) {
     const run = worker
       .then(async () => {
         try {
-          const result = await withTimeout(Promise.resolve(opts.probeOne(vm)), config.timeout_ms)
+          const result = await withTimeout(
+            isManagedMagpieVm(vm) ? probeMagpie(vm) : Promise.resolve(opts.probeOne(vm)),
+            config.timeout_ms,
+          )
           const ok = result?.ok !== false
           if (ok) backoff.delete(id)
           else {
@@ -256,6 +379,12 @@ export function createUsageProbeMonitor(opts = {}) {
           }
           return { vm_id: id, ok, reason, source: result?.source || (ok ? 'oauth-usage' : null) }
         } catch (error) {
+          if (isManagedMagpieVm(vm)) {
+            const root = opts.projectRoot
+            if (root) patchVmRecord(root, id, (record) => {
+              record.last_usage_error = { at: new Date(nowFn()).toISOString(), message: String(error?.message || 'Magpie usage probe failed').slice(0, 240) }
+            })
+          }
           const failures = (backoff.get(id)?.failures || 0) + 1
           backoff.set(id, {
             failures,
@@ -273,15 +402,16 @@ export function createUsageProbeMonitor(opts = {}) {
 
   /** Event-driven hop (unknown 429, reset recheck). Same single-flight and bounds as the timer. */
   const probeNow = (vmId, reason = 'event') => {
-    if (typeof opts.probeOne !== 'function') return Promise.resolve({ vm_id: vmId, ok: false, reason: 'no_prober' })
     const vm = listTargets().find((item) => item.id === vmId)
     if (!vm) return Promise.resolve({ vm_id: vmId, ok: false, reason: 'not_target', source: null })
-    if (vm.magpie_slot)
+    if (!isManagedMagpieVm(vm) && typeof opts.probeOne !== 'function')
+      return Promise.resolve({ vm_id: vmId, ok: false, reason: 'no_prober' })
+    if (vm.magpie_slot && !isManagedMagpieVm(vm))
       return Promise.resolve({ vm_id: vmId, ok: false, reason: 'magpie_usage_unavailable', source: null })
     return probeVm(vm, reason)
   }
 
-  const runOnce = async () => {
+  const runOnce = async ({ periodic = false } = {}) => {
     if (inflight) return inflight
     inflight = (async () => {
       const started = nowFn()
@@ -291,13 +421,21 @@ export function createUsageProbeMonitor(opts = {}) {
       const staleMs = config.stale_sec * 1000
       for (const vm of targets) {
         if (vm.magpie_slot) {
-          items.push({ vm_id: vm.id, ok: true, reason: 'magpie_usage_unavailable', source: null })
+          if (!isManagedMagpieVm(vm)) {
+            items.push({ vm_id: vm.id, ok: true, reason: 'magpie_usage_unavailable', source: null })
+            continue
+          }
+          if (!config.magpie_enabled || vm.status !== 'running' || vm.magpie_account_verified !== true || !magpieEgressReady(vm)) continue
+          const accountKey = String(vm.magpie_account || '').trim().toLowerCase()
+          if (!accountKey || due.some((item) => item.accountKey === accountKey)) continue
+          due.push({ vm, reason: 'magpie_quota_refresh', accountKey })
           continue
         }
+        if (periodic && !config.enabled) continue
         const account = typeof opts.accountForVm === 'function' ? opts.accountForVm(vm) : null
         if (typeof opts.reconcile === 'function') {
           try {
-            opts.reconcile(vm, account)
+            if (!isManagedMagpieVm(vm)) opts.reconcile(vm, account)
           } catch {}
         }
         let active = false
@@ -329,7 +467,8 @@ export function createUsageProbeMonitor(opts = {}) {
         }
         due.push({ vm, reason: decision.reason })
       }
-      items.push(...(await Promise.all(due.map(({ vm, reason }) => probeVm(vm, reason)))))
+      const uniqueDue = [...new Map(due.map((item) => [item.accountKey || item.vm.id, item])).values()]
+      items.push(...(await Promise.all(uniqueDue.map(({ vm, reason }) => probeVm(vm, reason)))))
       lastRun = {
         at: new Date(nowFn()).toISOString(),
         duration_ms: nowFn() - started,
@@ -352,14 +491,14 @@ export function createUsageProbeMonitor(opts = {}) {
 
   const start = ({ immediate = false } = {}) => {
     stop()
-    if (!config.enabled) return { started: false, reason: 'disabled' }
+    if (!config.enabled && !config.magpie_enabled) return { started: false, reason: 'disabled' }
     timer = setInterval(() => {
-      runOnce().catch(() => {})
+      runOnce({ periodic: true }).catch(() => {})
     }, config.interval_sec * 1000)
     if (typeof timer.unref === 'function') timer.unref()
     if (immediate && config.run_on_start) {
       queueMicrotask(() => {
-        runOnce().catch(() => {})
+        runOnce({ periodic: true }).catch(() => {})
       })
     }
     return { started: true, interval_sec: config.interval_sec, run_on_start: config.run_on_start }

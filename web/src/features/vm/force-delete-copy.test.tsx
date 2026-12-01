@@ -25,4 +25,15 @@ describe('force delete wording', () => {
     expect(blocked).not.toContain('确认后将先把活跃切到下方候选')
     expect(blocked).toContain('不清理远端节点上的容器和文件')
   })
+
+  it('warns that deleting a Magpie record does not remove the external service or manifest entry', () => {
+    const magpie = renderToStaticMarkup(
+      <DeleteActiveVmHint
+        target={{ id: 'slot-magpie', magpie_slot: 'claude-one' } as never}
+        vms={[]}
+      />
+    )
+    expect(magpie).toContain('不会停止或删除 Magpie 服务')
+    expect(magpie).toContain('下次同步会重新登记')
+  })
 })

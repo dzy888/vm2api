@@ -52,6 +52,8 @@ func newSlotFixture(t *testing.T) *slotFixture {
 			}
 			w.Header().Set("Content-Type", "application/json")
 			if r.URL.Path == "/v1/messages" {
+				w.Header().Set("Anthropic-Ratelimit-Unified-5h-Utilization", "0.42")
+				w.Header().Set("Anthropic-Ratelimit-Unified-5h-Status", "allowed")
 				var stream bool
 				_ = json.Unmarshal(body["stream"], &stream)
 				if !stream {
@@ -171,9 +173,12 @@ func TestInternalHealthAdvertisesClassifierAndCountTokensSupport(t *testing.T) {
 
 func TestAnthropicCountTokensRoutesToMagpieAndReturnsJSON(t *testing.T) {
 	f := newSlotFixture(t)
-	var upstreamPath string
+	var upstreamPath, rawQuery string
+	var headers http.Header
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		upstreamPath = r.URL.Path
+		rawQuery = r.URL.RawQuery
+		headers = r.Header.Clone()
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(w, `{"input_tokens":17}`)
 	}))
@@ -181,8 +186,8 @@ func TestAnthropicCountTokensRoutesToMagpieAndReturnsJSON(t *testing.T) {
 	slot := f.kernel.config.Slots["slot-claude"]
 	slot.BaseURL, slot.baseURL = upstream.URL, mustURL(t, upstream.URL)
 	f.kernel.config.Slots["slot-claude"] = slot
-	req := httptest.NewRequest(http.MethodPost, "/internal/v1/messages/count_tokens", strings.NewReader(
-		`{"request_id":"count-1","stream":false,"body":{"model":"claude-sonnet-5-5","messages":[{"role":"user","content":"hi"}]}}`,
+	req := httptest.NewRequest(http.MethodPost, "/internal/v1/messages/count_tokens?beta=true&tag=a%2Bb&tag=two", strings.NewReader(
+		`{"request_id":"count-1","stream":false,"headers":{"X-App":"cli","X-Stainless-Runtime":"node","X-Claude-Code-Session-ID":"client","Anthropic-Version":"2023-06-01","Authorization":"caller-key","X-Api-Key":"caller-key","X-Magpie-Account":"other"},"body":{"model":"claude-sonnet-5-5","messages":[{"role":"user","content":"hi"}]}}`,
 	))
 	req.Header.Set("X-Kin-Internal-Token", string(f.kernel.token))
 	req.Header.Set("X-Craggemini-Account", "slot-claude")
@@ -190,6 +195,18 @@ func TestAnthropicCountTokensRoutesToMagpieAndReturnsJSON(t *testing.T) {
 	f.kernel.ServeHTTP(res, req)
 	if res.Code != http.StatusOK || upstreamPath != "/v1/messages/count_tokens" || res.Body.String() != `{"input_tokens":17}` {
 		t.Fatalf("status=%d path=%q body=%s", res.Code, upstreamPath, res.Body.String())
+	}
+	if rawQuery != "beta=true&tag=a%2Bb&tag=two" {
+		t.Fatalf("query changed: %q", rawQuery)
+	}
+	for name, want := range map[string]string{
+		"X-App": "cli", "X-Stainless-Runtime": "node", "X-Claude-Code-Session-ID": "client",
+		"Anthropic-Version": "2023-06-01", "Authorization": "Bearer claude-key", "X-Api-Key": "",
+		"X-Magpie-Account": slot.Account,
+	} {
+		if got := headers.Get(name); got != want {
+			t.Errorf("%s=%q, want %q", name, got, want)
+		}
 	}
 }
 
@@ -199,6 +216,12 @@ func TestAnthropicTurnsStreamToAndFromTheClaudeProtocol(t *testing.T) {
 	res := slotRequest(f.kernel, "slot-claude", "req-9", body)
 	if res.Code != http.StatusOK {
 		t.Fatalf("status=%d body=%s", res.Code, res.Body.String())
+	}
+	if got := res.Header().Get("Anthropic-Ratelimit-Unified-5h-Utilization"); got != "0.42" {
+		t.Fatalf("Anthropic rate-limit header was not forwarded: %q", got)
+	}
+	if got := res.Header().Get("Anthropic-Ratelimit-Unified-5h-Status"); got != "allowed" {
+		t.Fatalf("Anthropic rate-limit status header was not forwarded: %q", got)
 	}
 	if !strings.Contains(res.Body.String(), "message_stop") {
 		t.Fatalf("stream was not forwarded: %s", res.Body.String())

@@ -21,7 +21,7 @@ import net from 'node:net'
 import { validTimezone } from '../core/timezone.mjs'
 
 export const DEFAULT_GEO_ENDPOINT =
-  'http://ip-api.com/json/?fields=status,message,query,country,countryCode,regionName,city,timezone,isp'
+  'http://ip-api.com/json/?fields=status,message,query,country,countryCode,regionName,city,timezone,isp,as'
 /**
  * HTTPS fallback for the plain-HTTP default. Proxies that only allow CONNECT 443
  * reject port 80 (403 / reset). Same exit, so the answer still describes it.
@@ -52,7 +52,12 @@ export function normalizeGeoPayload(payload) {
     country_code: text(payload.countryCode || payload.country_code || payload.country)?.slice(0, 8) || null,
     region: text(payload.regionName || payload.region || payload.region_name),
     city: text(payload.city),
-    isp: text(payload.isp || payload.org || payload.asn),
+    isp: text(payload.isp || payload.org),
+    asn: (() => {
+      const value = text(payload.asn || payload.as || payload.org)
+      const match = value && /^(?:AS)?(\d+)(?:\s|$)/i.exec(value)
+      return match ? 'AS' + match[1] : null
+    })(),
     timezone: timezone || null,
   }
   if (!geo.ip && !geo.country && !geo.timezone) return null

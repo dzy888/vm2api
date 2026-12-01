@@ -8,6 +8,7 @@ import {
   Download,
   KeyRound,
   Loader2,
+  Network,
   Power,
   RefreshCw,
   Terminal,
@@ -40,6 +41,7 @@ import {
   CragRuntimeCounts,
   CragRuntimeDetail,
 } from '@/features/vm/crag-runtime-counts'
+import { MagpieSlotsDialog } from '@/features/vm/magpie-slots-dialog'
 import { cragHostStatusQueryOptions } from '@/features/vm/queries'
 import { CragGeminiKernelRow } from './craggemini-row'
 import { KernelLicenseDialog } from './license-dialog'
@@ -124,6 +126,7 @@ export function WrapSamplePage() {
     kernel: KernelId
     message: string
   } | null>(null)
+  const [magpieOpen, setMagpieOpen] = useState(false)
   const rows = useMemo<{ vm: Vm; kernel: KernelId }[]>(
     () =>
       (dashboard.data?.vms || [])
@@ -163,7 +166,9 @@ export function WrapSamplePage() {
       }),
     onSuccess: (data) => {
       toast.success(`自研 Gemini 内核 ${data?.version || ''} 已安装`)
-      void qc.invalidateQueries({ queryKey: kernelCatalogQueryOptions().queryKey })
+      void qc.invalidateQueries({
+        queryKey: kernelCatalogQueryOptions().queryKey,
+      })
     },
     onError: (error) =>
       toast.error(isApiError(error) ? error.message : '安装自研内核失败'),
@@ -447,29 +452,41 @@ export function WrapSamplePage() {
   return (
     <PageHeader
       title='内核'
-      description='可拉取、安装或更新 cli-node、CRAG 与 CRAGGemini 内核；拉取只更新缓存，确认后才应用。'
+      description='管理 VM 内核安装与外部 Magpie 槽位。Magpie 只登记已部署的独立内核，不会从此页安装容器。'
       extra={
-        <Button
-          variant='ghost'
-          className='h-11'
-          disabled={busy}
-          onClick={() => {
-            void catalog.refetch()
-            void dashboard.refetch()
-            if (canEdit) {
-              void cragHost.refetch()
-              void qc.refetchQueries?.({
-                queryKey: maintenanceQueryOptions.queryKey,
-              })
-              void qc.refetchQueries?.({
-                queryKey: geminiInventoryOptions().queryKey,
-              })
-            }
-          }}
-        >
-          <RefreshCw aria-hidden='true' />
-          刷新
-        </Button>
+        <div className='flex flex-wrap items-center gap-2'>
+          {canEdit ? (
+            <Button
+              variant='outline'
+              className='h-11'
+              onClick={() => setMagpieOpen(true)}
+            >
+              <Network aria-hidden='true' />
+              管理 Magpie 槽
+            </Button>
+          ) : null}
+          <Button
+            variant='ghost'
+            className='h-11'
+            disabled={busy}
+            onClick={() => {
+              void catalog.refetch()
+              void dashboard.refetch()
+              if (canEdit) {
+                void cragHost.refetch()
+                void qc.refetchQueries?.({
+                  queryKey: maintenanceQueryOptions.queryKey,
+                })
+                void qc.refetchQueries?.({
+                  queryKey: geminiInventoryOptions().queryKey,
+                })
+              }
+            }}
+          >
+            <RefreshCw aria-hidden='true' />
+            刷新
+          </Button>
+        </div>
       }
     >
       <QueryGate
@@ -586,69 +603,70 @@ export function WrapSamplePage() {
                 </div>
                 <div className='flex flex-wrap gap-2'>
                   {product.self ? null : (
-                  <Select
-                    value={selectedTags[product.id]}
-                    disabled={!canEdit || busy}
-                    onOpenChange={(open) => {
-                      if (open) {
-                        if (versions.isError) void versions.refetch()
-                        setVersionMenuOpened(true)
+                    <Select
+                      value={selectedTags[product.id]}
+                      disabled={!canEdit || busy}
+                      onOpenChange={(open) => {
+                        if (open) {
+                          if (versions.isError) void versions.refetch()
+                          setVersionMenuOpened(true)
+                        }
+                      }}
+                      onValueChange={(tag) =>
+                        setSelectedTags((previous) => ({
+                          ...previous,
+                          [product.id]: tag,
+                        }))
                       }
-                    }}
-                    onValueChange={(tag) =>
-                      setSelectedTags((previous) => ({
-                        ...previous,
-                        [product.id]: tag,
-                      }))
-                    }
-                  >
-                    <SelectTrigger
-                      aria-label={`${KERNEL_NAMES[product.id]} 下载版本`}
-                      className='min-h-11 min-w-32'
                     >
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value='latest'>最新版本</SelectItem>
-                      {Array.from(
-                        new Set([
-                          ...(versions.data?.[product.id] || []),
-                          ...(product.release_options?.map(({ tag }) => tag) ||
-                            []),
-                          ...(selectedTags[product.id] !== 'latest'
-                            ? [selectedTags[product.id]]
-                            : []),
-                        ])
-                      ).map((tag) => (
-                        <SelectItem key={tag} value={tag}>
-                          {cragReleaseLabel(tag)}
-                        </SelectItem>
-                      ))}
-                      {versions.isFetching ? (
-                        <div
-                          role='status'
-                          className='px-2 py-1.5 text-sm text-muted-foreground'
-                        >
-                          正在读取历史版本…
-                        </div>
-                      ) : null}
-                      {versions.isError ? (
-                        <div
-                          role='status'
-                          className='px-2 py-1.5 text-sm text-muted-foreground'
-                        >
-                          历史版本暂不可用，重开菜单可重试
-                        </div>
-                      ) : null}
-                      {versions.isSuccess &&
-                      !versions.data[product.id].length &&
-                      !product.release_options?.length ? (
-                        <div className='px-2 py-1.5 text-sm text-muted-foreground'>
-                          暂无可选版本
-                        </div>
-                      ) : null}
-                    </SelectContent>
-                  </Select>
+                      <SelectTrigger
+                        aria-label={`${KERNEL_NAMES[product.id]} 下载版本`}
+                        className='min-h-11 min-w-32'
+                      >
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value='latest'>最新版本</SelectItem>
+                        {Array.from(
+                          new Set([
+                            ...(versions.data?.[product.id] || []),
+                            ...(product.release_options?.map(
+                              ({ tag }) => tag
+                            ) || []),
+                            ...(selectedTags[product.id] !== 'latest'
+                              ? [selectedTags[product.id]]
+                              : []),
+                          ])
+                        ).map((tag) => (
+                          <SelectItem key={tag} value={tag}>
+                            {cragReleaseLabel(tag)}
+                          </SelectItem>
+                        ))}
+                        {versions.isFetching ? (
+                          <div
+                            role='status'
+                            className='px-2 py-1.5 text-sm text-muted-foreground'
+                          >
+                            正在读取历史版本…
+                          </div>
+                        ) : null}
+                        {versions.isError ? (
+                          <div
+                            role='status'
+                            className='px-2 py-1.5 text-sm text-muted-foreground'
+                          >
+                            历史版本暂不可用，重开菜单可重试
+                          </div>
+                        ) : null}
+                        {versions.isSuccess &&
+                        !versions.data[product.id].length &&
+                        !product.release_options?.length ? (
+                          <div className='px-2 py-1.5 text-sm text-muted-foreground'>
+                            暂无可选版本
+                          </div>
+                        ) : null}
+                      </SelectContent>
+                    </Select>
                   )}
                   {product.self ? (
                     product.id === 'gemini-self' ? (
@@ -668,42 +686,43 @@ export function WrapSamplePage() {
                       </span>
                     )
                   ) : (
-                  <>
-                  <Button
-                    variant='outline'
-                    className='h-11'
-                    aria-label={`拉取 ${KERNEL_NAMES[product.id]} ${selectedTags[product.id] === 'latest' ? '最新版本' : selectedTags[product.id]}`}
-                    disabled={!canEdit || busy}
-                    loading={
-                      pull.isPending && pull.variables?.kernel === product.id
-                    }
-                    onClick={() =>
-                      pull.mutate({
-                        kernel: product.id,
-                        tag:
-                          selectedTags[product.id] === 'latest'
-                            ? undefined
-                            : selectedTags[product.id],
-                      })
-                    }
-                  >
-                    <Download aria-hidden='true' />
-                    {selectedTags[product.id] === 'latest'
-                      ? '拉取最新'
-                      : '拉取版本'}
-                  </Button>
-                  <Button
-                    variant='outline'
-                    className='h-11'
-                    aria-label={`把 ${KERNEL_NAMES[product.id]} 更新到全部槽位`}
-                    disabled={
-                      !canEdit || busy || !product.ready || !eligible.length
-                    }
-                    onClick={() => requestInstall(slotTargets(product.id))}
-                  >
-                    应用缓存到全部槽位
-                  </Button>
-                  </>
+                    <>
+                      <Button
+                        variant='outline'
+                        className='h-11'
+                        aria-label={`拉取 ${KERNEL_NAMES[product.id]} ${selectedTags[product.id] === 'latest' ? '最新版本' : selectedTags[product.id]}`}
+                        disabled={!canEdit || busy}
+                        loading={
+                          pull.isPending &&
+                          pull.variables?.kernel === product.id
+                        }
+                        onClick={() =>
+                          pull.mutate({
+                            kernel: product.id,
+                            tag:
+                              selectedTags[product.id] === 'latest'
+                                ? undefined
+                                : selectedTags[product.id],
+                          })
+                        }
+                      >
+                        <Download aria-hidden='true' />
+                        {selectedTags[product.id] === 'latest'
+                          ? '拉取最新'
+                          : '拉取版本'}
+                      </Button>
+                      <Button
+                        variant='outline'
+                        className='h-11'
+                        aria-label={`把 ${KERNEL_NAMES[product.id]} 更新到全部槽位`}
+                        disabled={
+                          !canEdit || busy || !product.ready || !eligible.length
+                        }
+                        onClick={() => requestInstall(slotTargets(product.id))}
+                      >
+                        应用缓存到全部槽位
+                      </Button>
+                    </>
                   )}
                   {product.id === 'crag' && catalog.data?.crag_pin ? (
                     <Button
@@ -1185,6 +1204,7 @@ export function WrapSamplePage() {
           onClose={() => setLicenseVm(null)}
         />
       ) : null}
+      <MagpieSlotsDialog open={magpieOpen} onOpenChange={setMagpieOpen} />
     </PageHeader>
   )
 }

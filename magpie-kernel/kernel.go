@@ -101,6 +101,7 @@ type Kernel struct {
 	egressChecks  map[string]egressCheck
 	isolationMu   sync.Mutex
 	isolation     map[string]slotIsolation
+	managed       *managedAccount
 }
 
 type slotIsolation struct {
@@ -562,18 +563,29 @@ func newKernel(config Config, token []byte) (*Kernel, error) {
 }
 
 type magpieAdminProviders struct {
-	Providers []struct {
-		ID      string `json:"id"`
-		Account *struct {
-			User   string `json:"user"`
-			Logins []struct {
-				User string `json:"user"`
-				On   bool   `json:"on"`
-			} `json:"logins"`
-		} `json:"account"`
-		Proxy          string            `json:"proxy"`
-		AccountProxies map[string]string `json:"accountProxies"`
-	} `json:"providers"`
+	Providers []magpieAdminProvider `json:"providers"`
+}
+
+type magpieAdminProvider struct {
+	Keys []struct {
+		On bool `json:"on"`
+	} `json:"keyList"`
+	ID     string `json:"id"`
+	Off    bool   `json:"off"`
+	Models []struct {
+		ID       string `json:"id"`
+		Disabled string `json:"disabled"`
+	} `json:"models"`
+	Account *struct {
+		User   string `json:"user"`
+		Logins []struct {
+			User string `json:"user"`
+			On   bool   `json:"on"`
+		} `json:"logins"`
+	} `json:"account"`
+	Proxy          string              `json:"proxy"`
+	AccountProxies map[string]string   `json:"accountProxies"`
+	AccountModels  map[string][]string `json:"accountModels"`
 }
 
 type magpieAdminKeys struct {
@@ -814,6 +826,7 @@ func (k *Kernel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				"error":                      message,
 				"classifier_request_context": true,
 				"count_tokens_v1":            true,
+				"account_pin":                r.Context().Value(managedPinKey{}),
 			})
 			return
 		}
@@ -904,7 +917,16 @@ func (k *Kernel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	// The account lives in the kernel config now. A stale panel account must
 	// fail loudly instead of being silently ignored.
-	if account := r.Header.Get("x-magpie-account"); account != "" && !strings.EqualFold(account, slot.Account) {
+	expectedAccount := slot.Account
+	if pin, ok := r.Context().Value(managedPinKey{}).(string); ok {
+		expectedAccount = pin
+	}
+	if account := r.Header.Get("x-magpie-account"); account != "" && !strings.EqualFold(account, expectedAccount) {
+		if k.managed != nil {
+			k.managed.invalidate()
+			writeError(w, http.StatusServiceUnavailable, "magpie_slot_not_configured", "managed Magpie account preference does not match its verified pin")
+			return
+		}
 		configInvalid("configured slot account does not match the vm2api slot preference")
 		return
 	}
@@ -1015,6 +1037,7 @@ func (k *Kernel) proxyTurn(w http.ResponseWriter, r *http.Request, slotID string
 			path += "/count_tokens"
 		}
 		upstreamURL.Path = strings.TrimRight(upstreamURL.Path, "/") + path
+		upstreamURL.RawQuery = r.URL.RawQuery
 	} else {
 		operation := "generateContent"
 		if envelope.Stream {
@@ -1060,15 +1083,24 @@ func (k *Kernel) proxyTurn(w http.ResponseWriter, r *http.Request, slotID string
 		upstream.Header.Set("Authorization", "Bearer "+string(magpieKey))
 		// The caller's Anthropic headers decide beta features; the adapter's
 		// own auth and session headers stay authoritative.
-		for _, name := range []string{"anthropic-beta", "anthropic-version", "user-agent"} {
-			if value := headerFromEnvelope(envelope.Headers, name); value != "" {
-				upstream.Header.Set(name, value)
+		for name, value := range envelope.Headers {
+			key := strings.ToLower(name)
+			switch {
+			case key == "anthropic-beta", key == "anthropic-version", key == "user-agent", key == "x-app",
+				strings.HasPrefix(key, "x-stainless-"), strings.HasPrefix(key, "x-claude-code-"):
+				if value != "" && !strings.ContainsAny(value, "\r\n") {
+					upstream.Header.Set(key, value)
+				}
 			}
 		}
 	} else {
 		upstream.Header.Set("X-Goog-Api-Key", string(magpieKey))
 	}
-	upstream.Header.Set("X-Magpie-Account", slot.Account)
+	account := slot.Account
+	if pin, ok := r.Context().Value(managedPinKey{}).(string); ok {
+		account = pin
+	}
+	upstream.Header.Set("X-Magpie-Account", account)
 	session := sessionFromBody(body)
 	if protocol == "anthropic" {
 		session = sessionFromHeaders(envelope.Headers)
@@ -1091,6 +1123,14 @@ func (k *Kernel) proxyTurn(w http.ResponseWriter, r *http.Request, slotID string
 	defer response.Body.Close()
 	k.metrics.status(response.StatusCode)
 	sm.status(response.StatusCode)
+	if k.managed != nil && (response.StatusCode == http.StatusUnauthorized || response.StatusCode == http.StatusNotFound) {
+		k.managed.invalidate()
+	}
+	if k.managed != nil && response.StatusCode == http.StatusNotFound {
+		k.finishTurn(requestID, slotID, slot, response.StatusCode, "magpie_slot_not_configured", started)
+		writeError(w, http.StatusNotFound, "magpie_slot_not_configured", "managed Magpie account or model is unavailable")
+		return
+	}
 	switch {
 	case response.StatusCode == http.StatusOK:
 		k.clearRest(limiterKey)
@@ -1107,6 +1147,14 @@ func (k *Kernel) proxyTurn(w http.ResponseWriter, r *http.Request, slotID string
 	for _, name := range []string{"Content-Type", "Cache-Control", "X-Request-Id", "Retry-After"} {
 		if value := response.Header.Get(name); value != "" {
 			w.Header().Set(name, value)
+		}
+	}
+	for name, values := range response.Header {
+		if !strings.HasPrefix(strings.ToLower(name), "anthropic-ratelimit-") {
+			continue
+		}
+		for _, value := range values {
+			w.Header().Add(name, value)
 		}
 	}
 	if requestID != "" && w.Header().Get("X-Request-Id") == "" {
@@ -1703,7 +1751,11 @@ func (k *Kernel) upstreamReady(ctx context.Context, slotID string) (bool, string
 		return false, "slot key is unavailable"
 	}
 	req.Header.Set("X-Goog-Api-Key", string(key))
-	req.Header.Set("X-Magpie-Account", slot.Account)
+	account := slot.Account
+	if pin, ok := ctx.Value(managedPinKey{}).(string); ok {
+		account = pin
+	}
+	req.Header.Set("X-Magpie-Account", account)
 	response, err := k.client.Do(req)
 	if err != nil {
 		k.setHealth(slotID, err.Error())

@@ -32,9 +32,11 @@ import { manualScheduleLevelOf, parseScheduleLevelInput } from '../pool/credenti
 import { vmQuotaOverrideOf } from '../pool/vm-quota-override.mjs'
 import { activeHoursOf, parseActiveHoursInput } from '../pool/active-hours.mjs'
 import { rollWindowHistory } from '../pool/window-history.mjs'
+import { listQuotaFromHeaders } from '../pool/quota-window.mjs'
 import { normalizeOwnerId, vmOriginOf, vmOwnerId, VM_ORIGIN } from '../admin/resource-owner.mjs'
 import { fingerprintDir, syncSlotIdentityTimezoneAndPreset } from '../identity/slot-computer.mjs'
-import { isCodexVm, normalizeVmKind } from './vm-kind.mjs'
+import { invalidateMagpieEgress, magpieEgressReady, magpieProxyFingerprint } from './magpie-egress.mjs'
+import { isCodexVm, isManagedMagpieVm, normalizeVmKind } from './vm-kind.mjs'
 import { canClaudeResetCredits } from '../oauth/credential-mode.mjs'
 import { validTimezone } from '../core/timezone.mjs'
 import { flattenOauthIdentity, normalizeSubscriptionType } from '../oauth/oauth-identity.mjs'
@@ -80,7 +82,7 @@ export function getVm(projectRoot, id) {
 export function summarizeVm(vm, projectRoot = null, routing = null) {
   const kind = normalizeVmKind(vm)
   const codex = kind.kind === 'codex' ? summarizeCodexSlot(projectRoot, vm) : null
-  const quota = codex?.usage?.quota || {}
+  const quota = isManagedMagpieVm(vm) ? listQuotaFromHeaders(vm.magpie_usage || {}) : codex?.usage?.quota || {}
   const globalOpenAI = normalizeOpenAIQuotaPolicy(routing?.codex?.quota)
   const openAIPolicy = kind.kind === 'codex' ? effectiveOpenAIPolicy(vm, globalOpenAI) : null
   const quotaGate = kind.kind === 'codex' ? evaluateCodexQuotaSchedule(vm, Date.now(), globalOpenAI) : null
@@ -90,6 +92,7 @@ export function summarizeVm(vm, projectRoot = null, routing = null) {
     status: vm.status || 'unknown',
     kernel: vm.kernel || null,
     runtime_type: vm.magpie_slot ? 'magpie-kernel' : runtimeKind(vm),
+    managed: isManagedMagpieVm(vm),
     migration_pending: ['running', 'needs_attention'].includes(vm.slot_migration?.status),
     machine: vm.machine || null,
     inference_engine: vm.inference_engine || null,
@@ -119,7 +122,26 @@ export function summarizeVm(vm, projectRoot = null, routing = null) {
     family: kind.family,
     magpie_slot: vm.magpie_slot || null,
     magpie_account: vm.magpie_account || null,
+    magpie_account_verified: vm.magpie_account_verified === true,
+    ...(isManagedMagpieVm(vm)
+      ? {
+          proxy_sha256: vm.proxy_sha256 || null,
+          egress_proxy_sha256: vm.egress_proxy_sha256 || null,
+          egress_timezone: vm.egress_timezone || null,
+          egress_verified: vm.egress_verified === true,
+          egress_error: vm.egress_error || null,
+          egress_ip: vm.egress_ip || null,
+          egress_checked_at: vm.egress_checked_at || null,
+        }
+      : {}),
     magpie_model: vm.magpie_model || null,
+    magpie_usage: vm.magpie_usage || null,
+    last_usage_error: vm.last_usage_error || null,
+    magpie_usage_attempted_at: vm.magpie_usage_attempted_at || null,
+    login_at: vm.login_at || null,
+    login_egress_ip: vm.login_egress_ip || null,
+    login_egress_geo: vm.login_egress_geo || null,
+    unified: vm.magpie_usage || null,
     codex_kernel: kind.kind === 'codex',
     email: kind.kind === 'codex' ? codex?.email || vm.email || null : vm.claude?.email || vm.email || null,
     account_uuid: kind.kind === 'codex' ? null : vm.claude?.account_uuid || vm.account_uuid || null,
@@ -203,7 +225,7 @@ export function summarizeVm(vm, projectRoot = null, routing = null) {
     proxy_id: vm.proxy?.id || null,
     proxy_cli_enabled: !!vm.proxy_cli_enabled,
     created_at: vm.created_at || null,
-    runtime: vm.magpie_slot ? { type: 'magpie-kernel' } : vm.runtime || null,
+    runtime: vm.magpie_slot && !isManagedMagpieVm(vm) ? { type: 'magpie-kernel' } : vm.runtime || null,
     ip: vm.runtime?.ip || null,
     pid: vm.runtime?.pid || null,
     container: vm.runtime?.container || null,
@@ -547,6 +569,51 @@ export function vmHasClaudeCredential(vm) {
   return hasCredentialPresence(vm?.claude)
 }
 
+export function recordManagedMagpieVerification(
+  projectRoot,
+  observed,
+  verified,
+  at = Date.now(),
+  { authFailed = false, automatic = false, pin = null } = {},
+) {
+  if (!projectRoot || !isManagedMagpieVm(observed)) return false
+  const current = getVm(projectRoot, observed.id)
+  if (
+    !isManagedMagpieVm(current) ||
+    current.status !== 'running' ||
+    current.magpie_account !== observed.magpie_account ||
+    current.runtime?.started_at !== observed.runtime?.started_at ||
+    (current.magpie_verified_at || 0) > at ||
+    (verified && !magpieEgressReady(current)) ||
+    (automatic && verified && current.magpie_auth_failed) ||
+    (current.magpie_account_verified === verified &&
+      (verified || current.unschedulable) &&
+      (!authFailed || current.magpie_auth_failed) &&
+      (!pin || current.magpie_account_pin === pin))
+  )
+    return false
+  patchVmRecord(projectRoot, current.id, (record) => {
+    migrateScheduleRecord(record)
+    const firstVerifiedLogin = verified && record.magpie_account_verified !== true && magpieEgressReady(record)
+    record.magpie_account_verified = verified
+    record.magpie_verified_at = at
+    if (firstVerifiedLogin) {
+      record.login_at = new Date(at).toISOString()
+      record.login_egress_ip = record.egress_ip
+      record.login_egress_geo = record.egress_geo || null
+    }
+    if (verified && typeof pin === 'string' && /^claude\/[^\s/@!]+$/.test(pin)) record.magpie_account_pin = pin
+    if (verified) delete record.magpie_auth_failed
+    else if (authFailed) record.magpie_auth_failed = true
+    if (verified && record.unschedulable?.reason === 'no_credential') {
+      applyClearUnschedulable(record, { by: 'credential_present' })
+    } else if (!verified && !record.unschedulable) {
+      applyUnschedulable(record, 'no_credential')
+    }
+  })
+  return true
+}
+
 /**
  * Credential presence for whichever platform the slot actually runs.
  *
@@ -558,6 +625,7 @@ export function vmHasClaudeCredential(vm) {
  */
 export function vmHasSchedulableCredential(vm, projectRoot = null) {
   if (!vm) return false
+  if (isManagedMagpieVm(vm)) return vm.magpie_account_verified === true
   if (typeof vm.magpie_slot === 'string' && vm.magpie_slot && vm.magpie_account && vm.runtime?.kernel_socket)
     return true
   if (!isCodexVm(vm)) {
@@ -825,10 +893,11 @@ export function clearKernelRestartPending(project, id) {
   })
 }
 
-export function bindVmProxy(projectRoot, id, proxyInfo) {
+export function bindVmProxy(projectRoot, id, proxyInfo, { acceptMagpieProxyChange = false } = {}) {
   const file = path.join(projectRoot, 'vms', `${id}.json`)
   if (!fs.existsSync(file)) return null
   const vm = JSON.parse(fs.readFileSync(file, 'utf8'))
+  const oldProxyId = vm.proxy?.id
   vm.proxy = proxyInfo
     ? {
         id: proxyInfo.id,
@@ -840,6 +909,13 @@ export function bindVmProxy(projectRoot, id, proxyInfo) {
         password: proxyInfo.password == null ? null : proxyInfo.password,
       }
     : null
+  if (isManagedMagpieVm(vm)) {
+    const nextPin = magpieProxyFingerprint(vm.proxy)
+    if (oldProxyId !== vm.proxy?.id || nextPin !== vm.proxy_sha256) {
+      invalidateMagpieEgress(vm)
+      if (acceptMagpieProxyChange || !vm.proxy_sha256) vm.proxy_sha256 = nextPin
+    }
+  }
   // Eligibility (`slotHasBoundProxy`) and CLI egress both require this flag.
   // It is not an operator toggle — it follows whether an exit is bound.
   vm.proxy_cli_enabled = hasBoundExit(vm.proxy)

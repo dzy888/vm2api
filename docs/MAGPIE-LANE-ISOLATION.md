@@ -101,7 +101,7 @@
 | --- | --- |
 | Magpie 进程 / 配置卷 / HOME | 每槽独立容器或 VM，独立卷与登录 |
 | CLI 与版本 | 每槽容器内固定镜像 digest；升级分批 |
-| 出口 IP | 每槽独立代理（容器）或独立公网 IP（VM）；启动做出口校验 |
+| 出口 IP | 托管 Claude 启动时从容器内实测并对照绑定的 SOCKS5，同出口 IP 告警。外部 VM 可报告独立公网 IP。 |
 | gateway key | 每槽独立 key，Magpie key `Accounts` 只含该账号 |
 | 账号 | 每槽唯一，配置与 Magpie 双侧一致，pin 固定 |
 | 并发 / RPM / 冷却 | 每槽独立作用域 |
@@ -127,8 +127,9 @@
   - Gemini body 仍可用于 `claude` 槽（兼容现有 Gemini 车道），迁移期不中断；Claude 账号应改由 `/v1/messages` 调用。
 - vm2api 侧：Magpie 槽位在 `runtime.kernel_socket` 和 `runtime.worker_socket` 都指向内核 socket，`runtime.worker_token_file` 指向内部 token，并在槽记录上带 `magpie_slot`；Rust hop 与 `go-worker-client` 会下发 `x-craggemini-account`，内核据此选槽。
 - 面板同步按 `runtime.kernel_socket` 分组，POST 清单是该内核的完整 Claude 槽集合；空清单必须显式带 `replace: true`。不同 kernel socket 的同步互不停用，已移除槽须重新同步后才能重新调度。
-- 同账号跨 kernel socket 重复登记会在同步响应 `warnings` 中报告；传 `strict_accounts: true` 时返回 409。原生 Claude 槽即使处于 stopped 状态，仍视为已占用账号；请先移除或禁用该原生槽，再把同一账号登记到 Magpie。部署清单仍应保持账号全局唯一。
-- `/internal/health?slot=` 检查的是 Magpie `/v1/models` 可达性，不证明 CLI 账号仍登录。账号登出时该端点可能继续返回 200；真实推理遇到 401 后，vm2api 会只冷却对应 Magpie 槽 60 秒并保留上游错误。
+- 同账号跨 kernel socket 重复登记默认返回 409；仅传 `strict_accounts: false` 才会以 warning 放行。原生 Claude 槽即使处于 stopped 状态，仍视为已占用账号且始终拒绝重复；请先移除或禁用该原生槽，再把同一账号登记到 Magpie。部署清单仍应保持账号全局唯一。
+- `/internal/health?slot=` 检查的是 Magpie `/v1/models` 可达性，不证明 CLI 账号仍登录。账号登出时该端点可能继续返回 200；真实推理遇到 401 后，vm2api 按槽冷却 60 秒、5 分钟、30 分钟递增，验证成功或管理员清除冷却会重置退避。
+- Claude 上游返回的 `anthropic-ratelimit-*` 响应头会透传并写入 vm2api 的窗口准入；没有可用头时，页面把额度显示为“未知”。队列等待超时会对对应槽短暂冷却 10 秒。
 - Magpie 内核只解码 `request_id`、`stream`、`body` 和 `headers`，不实现 cli-node 的顶层 `prompt_spec` 编译，也不读取顶层 `cache_ttl`。因此 Magpie 槽不会应用 vm2api 的 `official`、`official_full`、`zero`、`custom` persona、环境注入段或缓存 TTL；请求 body 中已有的 system 文本仍会转发，其余提示词行为由 Magpie CLI/provider 默认值决定。当前不能视为与原生 cli-node persona/缓存行为等价。
 - `verify_isolated_slots` + 每槽 `admin_key_file`、`gateway_key_id`：启动时及每 3 分钟确认 provider 只启用固定账号、该 gateway key 的 Accounts 白名单只含该 provider 的一个启用账号（Magpie 存的是稳定 id，不是邮箱），且 provider/账号代理与槽位出口一致。明确不匹配与管理接口不可达分别计数。
 - `strict_isolation` 开启后有默认 10 分钟首启宽限；确认账号/key/proxy 不匹配连续两次后拒绝该槽新请求。管理 API 不可达默认只告警，可用 `strict_isolation_fail_on_unavailable` 选择 fail closed。失败后 30 秒复检并指数退避，最长 5 分钟；校验恢复自动放行。可用 manifest 的 `isolation_startup_grace_seconds`、`isolation_retry_initial_seconds`、`isolation_retry_max_seconds` 调整。
@@ -158,11 +159,13 @@
 
 ### 5.5 调度器 `scheduler.mjs`
 
+- Claude Code 槽从 VM 列表的“创建 Magpie 槽”入口登记；Gemini 环境在新建表单选择 `Magpie / agy CLI` 或 `Magpie / Claude Code` 并指定模型。Gemini 环境 ID 必须作为 Magpie kernel manifest 的 slot ID，backend/model 也要一致，再开启调度。
+
 - 保持 Magpie 槽位不要求 Google 授权/代理，且跨槽位故障转移：
   `magpie_slot_unavailable`、`magpie_slot_key_unavailable`、`magpie_queue_full`、`magpie_queue_timeout`、`magpie_account_resting`、`magpie_unavailable` 进入 `FAILOVER_ERRORS`。
 - 转移前按目标槽位是否支持该模型过滤，回归测试覆盖不兼容槽位排除。
 - 不把环境标成不可调度（除配置漂移）；`excludedNodeKeys` 防止回跳同一槽位。冷却只存在于调度器进程内存，不写槽位偏好。
-- `magpie_queue_full` / `magpie_account_resting` 的 Retry-After 不超过 5 秒时，先在同槽重试一次；持续错误触发 60 秒起步、最长 5 分钟的槽级内存冷却，成功请求解除。冷却过期后计数归 1，孤立的一次失败重新从 60 秒起算。
+- `magpie_queue_full` / `magpie_account_resting` 的 Retry-After 不超过 5 秒时，先在同槽重试一次；队列等待超时触发 10 秒槽冷却；其他持续错误触发 60 秒起步、最长 5 分钟的槽级内存冷却，成功请求解除。冷却过期后计数归 1，孤立的一次失败重新从 60 秒起算。
 - 全部槽位都在冷却时，仍从冷却槽里挑一个探测（`cooldown_fallback`），而不是整池直接 429。只有确实没有任何可用槽位时才 `429 gemini_pool_overloaded`（Retry-After 5）。
 
 ### 5.6 测试
@@ -198,7 +201,7 @@
 | 风险 | 缓解 |
 | --- | --- |
 | 实例多、运维重 | 生成脚本、统一镜像 digest、manifest 单一事实源 |
-| 容器同 IP | 强制每槽代理 + 启动出口校验；高价值号用 VM 独立 IP |
+| 容器同 IP | 托管槽记录实测 IP 并标记同项目的重复出口，容器仍需独占 SOCKS5。 |
 | 新 IP 触发验证 | 预热轮、低价值号先接 |
 | 配置漂移（槽位与 Magpie 账号不一致） | 启动核验账号集合；面板显示不一致 |
 | 一槽一号后 Magpie 内部轮换失效 | 跨槽故障转移承担可用性；rest 语义按槽冷却 |

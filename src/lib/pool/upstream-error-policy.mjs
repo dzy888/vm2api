@@ -22,6 +22,26 @@ const ENTITLEMENT_PATTERNS = [
   /fast (?:mode|request).*(?:credit|entitlement)/i,
 ]
 
+const MAGPIE_AUTH_STREAK_WINDOW_MS = 60 * 60_000
+const MAGPIE_AUTH_COOLDOWNS_MS = [60_000, 5 * 60_000, 30 * 60_000]
+
+export const magpieAuthFailureTracker = {
+  states: new Map(),
+  record(slot, now = Date.now()) {
+    if (!slot) return MAGPIE_AUTH_COOLDOWNS_MS[0]
+    const previous = this.states.get(slot)
+    const failures = previous && now - previous.lastAt <= MAGPIE_AUTH_STREAK_WINDOW_MS ? previous.failures + 1 : 1
+    this.states.set(slot, { failures, lastAt: now })
+    return MAGPIE_AUTH_COOLDOWNS_MS[Math.min(failures - 1, MAGPIE_AUTH_COOLDOWNS_MS.length - 1)]
+  },
+  clear(slot) {
+    if (slot) this.states.delete(slot)
+  },
+  reset() {
+    this.states.clear()
+  },
+}
+
 // A Fable 429 with one of these bodies is the account's plan, not this request:
 // Pro seats whose included Fable allowance is gone answer every Fable request
 // this way until credits are bought. Any other model keeps the request stop.
@@ -516,6 +536,7 @@ function classifyUpstreamResultRaw(
     })
   }
   if (completeAssistant) {
+    if (result.magpie_slot) magpieAuthFailureTracker.clear(result.magpie_slot)
     return { scope: 'success', action: 'complete', cooldownUntil: null }
   }
   const status = Number(result.status) || 0
@@ -526,11 +547,13 @@ function classifyUpstreamResultRaw(
 
   const hay = `${code} ${message} ${workerCode}`
   if (result.magpie_slot && status === 401) {
+    const cooldownMs = magpieAuthFailureTracker.record(result.magpie_slot, now)
     return {
       scope: 'slot',
       action: 'continue-and-cooldown',
-      reason: code || workerCode || 'magpie_auth_failed',
-      cooldownUntil: now + 60_000,
+      reason: 'magpie_auth_failed',
+      detail: { upstream_code: code || workerCode || null },
+      cooldownUntil: now + cooldownMs,
       retrySameAccount: false,
       circuit: false,
     }
@@ -566,7 +589,7 @@ function classifyUpstreamResultRaw(
   }
   const magpieCode = String(result?.body?.error?.code || result?.code || '')
   if (
-    /^(?:magpie_(?:kernel_unavailable|kernel_config_managed|backend_not_allowed|model_invalid|key_not_allowed|account_invalid|queue_full|account_resting|slot_unavailable|slot_key_unavailable|key_unavailable|slot_not_configured|slot_config_invalid|slot_isolation_failed|protocol_mismatch|queue_timeout)|slot_(?:required|mismatch))$/.test(
+    /^(?:magpie_(?:kernel_unavailable|kernel_config_managed|backend_not_allowed|model_invalid|key_not_allowed|account_invalid|queue_full|account_resting|slot_unavailable|slot_key_unavailable|key_unavailable|slot_not_configured|slot_config_invalid|slot_isolation_failed|egress_unverified|proxy_changed|protocol_mismatch|queue_timeout)|slot_(?:required|mismatch))$/.test(
       magpieCode,
     )
   ) {
@@ -590,6 +613,8 @@ function classifyUpstreamResultRaw(
         : null
     const slotCooldownMs = {
       magpie_slot_unavailable: 60_000,
+      magpie_egress_unverified: 60_000,
+      magpie_proxy_changed: 60_000,
       magpie_slot_key_unavailable: 300_000,
       magpie_key_unavailable: 300_000,
       magpie_slot_not_configured: 60_000,
@@ -601,6 +626,7 @@ function classifyUpstreamResultRaw(
       magpie_model_invalid: 300_000,
       magpie_key_not_allowed: 300_000,
       magpie_account_invalid: 60_000,
+      magpie_queue_timeout: 10_000,
       slot_required: 60_000,
       slot_mismatch: 60_000,
     }

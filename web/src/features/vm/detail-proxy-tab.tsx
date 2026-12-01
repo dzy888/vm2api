@@ -95,7 +95,7 @@ export function VmProxyTab(props: VmProxyTabProps) {
       )
     : free
 
-  if (vm.magpie_slot) {
+  if (vm.magpie_slot && !vm.managed) {
     return (
       <TabsContent value='proxy' className='space-y-3 pt-4'>
         <Card>

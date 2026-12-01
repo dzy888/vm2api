@@ -233,22 +233,43 @@ function notifyVmWrite(filePath) {
   } catch {}
 }
 
+function lockFileFor(key) {
+  if (path.isAbsolute(key) && path.basename(key) === '.magpie-egress.json') return `${key}.lock`
+  return null
+}
+
+async function withFileLock(lockFile, fn) {
+  fs.mkdirSync(path.dirname(lockFile), { recursive: true })
+  let descriptor
+  try {
+    descriptor = fs.openSync(lockFile, fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY, 0o600)
+  } catch (error) {
+    if (error.code === 'EEXIST') throw Object.assign(new Error(`VM lock is busy: ${lockFile}`), { code: 'VM_LOCK_BUSY' })
+    throw error
+  }
+  try {
+    fs.writeFileSync(descriptor, `${process.pid}\n`)
+    invalidateReadCache()
+    return await fn()
+  } finally {
+    fs.closeSync(descriptor)
+    try {
+      const owner = fs.readFileSync(lockFile, 'utf8').trim()
+      if (owner === String(process.pid)) fs.unlinkSync(lockFile)
+    } catch {}
+  }
+}
+
 export function withVmLock(key, fn) {
   const prev = locks.get(key) || Promise.resolve()
   pendingLocks.set(key, (pendingLocks.get(key) || 0) + 1)
-  const run = prev.then(fn, fn).finally(() => {
+  const lockFile = lockFileFor(key)
+  const run = prev.then(() => lockFile ? withFileLock(lockFile, fn) : fn(), () => lockFile ? withFileLock(lockFile, fn) : fn()).finally(() => {
     const pending = pendingLocks.get(key) - 1
     if (pending) pendingLocks.set(key, pending)
     else pendingLocks.delete(key)
   })
-  // Keep the chain alive but never reject the stored promise.
-  locks.set(
-    key,
-    run.then(
-      () => {},
-      () => {},
-    ),
-  )
+  locks.set(key, run.then(() => {}, () => {}))
   return run
 }
 

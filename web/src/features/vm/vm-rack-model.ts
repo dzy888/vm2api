@@ -161,7 +161,9 @@ export function vmWindows(vm: Vm): WindowReadout[] {
   if (vm.gemini) {
     if (vm.gemini.auth_method === 'api_key') return []
     const probed = (w: '5h' | '7d') =>
-      vm.has_token && !vm.magpie_slot && windowProbed(vm, w) ? usedPctOf(vm, w) : null
+      (vm.has_token || vm.magpie_slot) && windowProbed(vm, w)
+        ? usedPctOf(vm, w)
+        : null
     return [
       {
         key: '5h',
@@ -196,7 +198,9 @@ export function vmWindows(vm: Vm): WindowReadout[] {
     })
   }
   const probed = (w: '5h' | '7d') =>
-    vm.has_token && !vm.magpie_slot && windowProbed(vm, w) ? usedPctOf(vm, w) : null
+    (vm.has_token || vm.magpie_slot) && windowProbed(vm, w)
+      ? usedPctOf(vm, w)
+      : null
   const windows: WindowReadout[] = [
     {
       key: '5h',

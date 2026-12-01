@@ -6,11 +6,49 @@ Standalone Unix-socket adapter from the vm2api Gemini host contract to isolated 
 
 Each configured slot ID is the isolation-domain ID and owns exactly one Magpie URL, gateway key file, backend, model and pinned account. There is no global URL/key fallback, backend override header, lane indirection or dynamic-slot routing. Duplicate accounts, normalized URLs or key-file paths fail startup. A request for an unknown slot returns `404 magpie_slot_not_configured`.
 
-Run a separate Magpie container or VM per slot, with separate config volume, HOME, CLI sign-in, gateway key and outbound proxy. Configure the provider proxy inside that Magpie instance. The vm2api slot proxy is not applied to Magpie requests.
+## vm2api-managed Claude slots
 
-## Config
+Administrators can select **创建托管 Magpie** in the slot dialog or call `POST /api/panel/vms/create`. Managed Claude slots run on local Linux Docker. Use the external deployment section for agy, KVM, and other hosts.
 
-The P1 generator builds the adapter config, private key files and one Compose service/network/volume per slot from a single manifest. Start with `slots.manifest.example.json`, replace every example account, gateway key and proxy, keep the real manifest out of version control, and use a dedicated output directory:
+```json
+{
+  "name": "Magpie Claude",
+  "runtime_type": "magpie-kernel",
+  "managed": true,
+  "magpie_account": "claude@example.com",
+  "magpie_model": "claude/claude-sonnet-4-6",
+  "proxy_id": "px-replace-with-an-unused-socks5",
+  "start": true
+}
+```
+
+Each managed slot runs Magpie, its adapter, and its Web listener inside one container. The gateway listens on `127.0.0.1:3425`. The control plane uses `vms/<id>/run/adapter-state/adapter.sock`. The slot's token, adapter configuration, gateway key, admin key, and Web key live in the read-only `run/adapter` mount. The separate writable `run/adapter-state` mount holds the socket and enrolled account pin. Its only Docker network is the slot's SOCKS5 egress bridge. The root filesystem is read-only and the slot writes its own `/config`, adapter directory, and temporary files.
+
+Sign in to the Claude account named in `magpie_account`. The watchdog or **探测** verifies the single enabled account and model, sets an unset account proxy to `direct` at enrollment, and binds the gateway key to the account's stable Magpie pin. Inference reuses successful verification for up to three seconds and combines concurrent refreshes. An upstream 401 or 404 invalidates the cache. When Magpie confirms a new stable pin still maps to the enrolled account, the adapter updates its local pin atomically. If a second account is enabled, the configured model disappears, or the key or proxy settings drift, the slot returns 503 and vm2api takes it out of scheduling. The admin key is local to the container.
+
+On start, reload and **探测**, vm2api resolves the bound SOCKS5's public IPv4 and timezone. It then runs a direct HTTPS request to `api.ipify.org` inside the slot and compares the result with the proxy reference. Both readings must identify the same IPv4. Rotating proxies that return different IPs for those requests cannot pass this calibration. The persisted `proxy_sha256` pins the normalized SOCKS5 connection, including credentials. Explicit edits and rebinds revoke calibration before updating the helper. The next start or reload refreshes the timezone, checks the new exit and restores eligibility only after a match. **出口探测** repeats the check on a running slot. The control plane stores the measured IP, its SHA-256, and the proxy geolocation. The identity matrix shows calibration and warns when two running managed slots in this project report the same exit IP. On upgrade, previously running slots need to pass calibration before scheduling resumes.
+
+Magpie starts Claude Code for subscription inference. Claude Code handles OAuth and device state inside the account directory persisted under `/config`. The slot runs as the nonroot `dev` user and gives Claude Code a private `TMPDIR` at `/run/kin/tmp/<slot-id>`. The image provides the supported UTF-8 locales.
+
+The image pins Claude Code to `2.1.332`. The build validates the native binary against Anthropic's release manifest, and startup checks the version and Magpie's binary selection. Set `KIN_MAGPIE_CLAUDE_CODE_VERSION` to select a fixed release for a vm2api-built image, or pass `CLAUDE_CODE_VERSION` to Docker when building it yourself. The slot sets `DISABLE_AUTOUPDATER=1`, `DISABLE_TELEMETRY=1`, `DISABLE_ERROR_REPORTING=1`, and `DO_NOT_TRACK=1`. Docker restarts the container after a child failure. The control plane handles recovery and egress calibration after a host reboot.
+
+The container's Web listener publishes a random loopback port on the Docker host. Open **获取 Magpie 登录地址** in the running slot's details or fetch it through the admin API `GET /api/panel/vms/magpie-slots?web_login=<slot-id>`. Forward that port over SSH when operating remotely. The Web listener sets `Cache-Control: no-store` and `Referrer-Policy: no-referrer` and exchanges the key for a cookie. To rotate the Web key, remove `vms/<id>/run/adapter/<id>.web-key` and reload the slot.
+
+Reload and reset with `{"mode":"keep"}` preserve the login, hardware identity and credentials. Reset with `{"mode":"traits"}` replaces the identity and keys and clears the login. Delete removes the container, HOME and adapter directory. When upgrading a slot from the shared adapter, reload it to copy its keys and preserve its login. vm2api removes the old shared service after the last registered slot moves. Stopped slots' keys are retained until those slots move or are deleted.
+
+The slot image builds from the project root using `docker/kin-magpie/Dockerfile`, which compiles the adapter and includes it in the pinned Magpie image. `KIN_MAGPIE_IMAGE` selects a compatible combined image. Existing `KIN_MAGPIE_ADAPTER_IMAGE` settings have no effect on managed slots.
+
+### Docker identity and host boundaries
+
+The identity matrix checks unique hostname, MAC, machine-id, DMI UUID and serials, and allocated boot ID across slots in this project. The container reads the slot's `os-release`, CPU model view and DMI files. Model and vendor strings can legitimately match across devices. The complete generated DMI set is visible at `/etc/kin-dmi`. Docker projects each entry to sysfs when the relevant target exists. The panel displays missing targets. Available LXCFS views provide memory and uptime reporting when those views are available to the control plane.
+
+Docker runtimes can reject the bind mount over `/proc/sys/kernel/random/boot_id`. On those runtimes, the matrix reports the guest's boot ID as unmounted while retaining its separately allocated value. CPU instructions, `uname`, the kernel, host clock and Docker daemon remain shared. A deployment that requires independent kernel and clock views needs separate VMs. The managed creation flow supports local Docker.
+
+## Legacy external deployment
+
+Run one Magpie container or VM per slot with separate HOME, sign-in, gateway key and outbound proxy. Configure the provider proxy on each Magpie instance.
+
+The legacy generator builds the adapter config, private key files and one Compose service, network and volume per slot. Copy `slots.manifest.example.json` to a private file and fill in the account, key, proxy and IANA `timezone` for each slot. Set the zone to match the proxy exit. Older manifests without a timezone use UTC. Keep the generated `identity/` directory with the Compose files so each slot keeps its machine-id and MAC when rebuilt. The agy service receives `USER=agy`, `LOGNAME=agy`, `TERM=xterm-256color`, `LANG=C.UTF-8`, the terminal environment, and `AGY_CLI_DISABLE_AUTO_UPDATE=1`. Keep each slot's `/config` volume to preserve the CLI's sign-in, installation ID, and default project.
 
 ```sh
 cd magpie-kernel
@@ -65,11 +103,13 @@ Because both the containers and the VM unit are IPv4-only, an IPv6 proxy endpoin
 
 A quick check is to query a resolver-echo endpoint (for example `https://edns.ip-api.com/json`) through the slot's proxy and compare the DNS server it reports with the adapter's `magpie_kernel_slot_egress_ip_info` value; equal means the lookup left through the intended exit.
 
-Defaults are 2 concurrent turns, 30 requests per rolling minute, 2 queued requests, a 30-second queue wait and 250 ms minimum spacing. Slot fields can override concurrency, RPM, queue wait and spacing. Limits and rest are keyed strictly by `slot:<id>`. The host scheduler retries `magpie_queue_full` and `magpie_account_resting` once in the same slot when `Retry-After` is at most 5 seconds. Persistent slot errors trigger a 60-second exponential cooldown up to 5 minutes; a successful turn clears it, and a lone failure after an expired cooldown starts again at 60 seconds. Other isolated slots remain eligible during the cooldown, and when every slot is cooling a cooling slot is still probed rather than failing the whole pool outright.
+Defaults are 2 concurrent turns, 30 requests per rolling minute, 2 queued requests, a 30-second queue wait and 250 ms minimum spacing. Slot fields can override concurrency, RPM, queue wait and spacing. Limits and rest are keyed strictly by `slot:<id>`. The host scheduler retries `magpie_queue_full` and `magpie_account_resting` once in the same slot when `Retry-After` is at most 5 seconds. Queue timeouts cool their slot for 10 seconds. Repeated account 401s cool a slot for 60 seconds, then 5 minutes, then 30 minutes; a verified successful turn clears this streak. Other persistent slot errors trigger a 60-second exponential cooldown up to 5 minutes; a successful turn clears it, and a lone failure after an expired cooldown starts again at 60 seconds. Other isolated slots remain eligible during cooldowns, and when every slot is cooling a cooling slot is still probed rather than failing the whole pool outright.
+
+For Claude slots, the adapter forwards upstream `anthropic-ratelimit-*` response headers. vm2api does not query Magpie usage directly, so usage windows show `未知` until quota observations are available through an upstream integration.
 
 ## Protocol and Observability
 
-The adapter accepts authenticated `POST /internal/v1/messages` and `/internal/v1/accounts/{slot}/messages`. The account header and route slot must match. It forwards the caller's request ID, conversation session and retry-after/provider response headers.
+The adapter accepts authenticated `POST /internal/v1/messages` and `/internal/v1/accounts/{slot}/messages`. The account header and route slot must match. It forwards the caller's request ID, conversation session and retry-after/provider response headers. Anthropic Messages and count_tokens preserve the raw query string and the allowed Anthropic, x-app, x-stainless-`*` and x-claude-code-`*` headers. The adapter sets the upstream auth and routing headers from its slot configuration.
 
 The account type picked at import decides the protocol, and the adapter carries it end to end:
 
@@ -84,7 +124,7 @@ The adapter's request envelope currently decodes `request_id`, `stream`, `body` 
 
 `-healthcheck` checks adapter liveness only, so one isolated slot being down does not mark the whole kernel unhealthy; `-healthcheck-slots` adds every slot. Configure the same runtime config and secret paths for the service and healthcheck. `metrics_addr` is validated as `host:port`.
 
-The slot health probe checks Magpie `/v1/models` reachability, not CLI sign-in state. A Magpie account can return 200 from `/v1/models` after its CLI login expires. In that case inference receives the upstream 401, vm2api cools only that slot for 60 seconds, and preserves the upstream error; health may still report the Magpie service as reachable.
+The slot health probe checks Magpie `/v1/models` reachability, not CLI sign-in state. A Magpie account can return 200 from `/v1/models` after its CLI login expires. In that case inference receives the upstream 401, vm2api cools only that slot for 60 seconds, then 5 minutes and 30 minutes on repeated 401s; a verified success or administrator cooldown clear resets the streak. Health may still report the Magpie service as reachable.
 
 Prometheus alert rules, scrape guidance and a Grafana dashboard are in `deploy/monitoring/`. The scrape listener requires the generated bearer token and should stay on host loopback. Gateway key files and the internal token are re-read on every turn, so they can be rotated without a restart.
 
@@ -92,7 +132,9 @@ Prometheus alert rules, scrape guidance and a Grafana dashboard are in `deploy/m
 
 ### Register Claude Code slots in vm2api
 
-POST the Claude entries from the generated manifest to `/api/panel/vms/magpie-slots` as an administrator. The API accepts this shape:
+After the Magpie instances and adapter are running, use the administrator VM list's **创建 Magpie 槽** action to register or synchronize the Claude slots. It edits the full slot set for one kernel socket and rejects duplicate accounts across kernels by default. The same operation is available through `POST /api/panel/vms/magpie-slots` for automation. The API accepts this shape:
+
+For a Gemini host environment, choose **Magpie / agy CLI** or **Magpie / Claude Code** in the Gemini environment creation form and set its Magpie model. The generated Gemini environment ID is the kernel slot ID, so add that exact ID with the same backend and model to the Magpie kernel manifest before enabling scheduler traffic. Gemini environments remain managed by the Gemini host; they are not VM slot records.
 
 ```json
 {
@@ -110,7 +152,7 @@ POST the Claude entries from the generated manifest to `/api/panel/vms/magpie-sl
 
 GET the same path to inspect synchronized records. Only Claude slots are accepted. Each POST is the complete slot set for the specified `worker_socket`, so include every Claude slot served by that kernel. An empty `slots` value requires `"replace": true`. Syncing another kernel socket only updates that kernel's slots. The upstream API keys stay in kernel secret files and are not copied to vm2api. This API registers the existing local kernel socket as a running scheduler slot. It does not create or start Magpie instances.
 
-Email duplicate checks also include stopped native Claude slots until they are disabled or removed. A duplicate account found on another kernel socket in this vm2api project appears in the response `warnings`; add `"strict_accounts": true` to reject the sync with HTTP 409. The API scopes removal by socket, while account warnings compare all registered Magpie slots in this project. Keep upstream accounts unique across separately managed vm2api projects too, since those registries cannot see one another.
+Email duplicate checks also include stopped native Claude slots until they are disabled or removed. Duplicate accounts on another kernel socket are rejected with HTTP 409 by default. Automation can explicitly set `"strict_accounts": false` to accept the sync and receive a warning instead. The API scopes removal by socket, while account checks compare all registered Magpie slots in this project. Keep upstream accounts unique across separately managed vm2api projects too, since those registries cannot see one another. When strict checking is explicitly disabled, vm2api may share runtime cooldowns by normalized Magpie account ID across those kernel slots.
 
 The endpoint is administrator-only. Its socket and token paths are read by the vm2api process, so use files owned by the service account with restrictive permissions and never point them at unrelated local sockets or files.
 

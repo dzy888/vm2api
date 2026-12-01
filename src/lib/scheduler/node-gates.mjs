@@ -25,6 +25,8 @@ import { FABLE_FAMILY_KEY, isFableModel, modelCooldownKeys, normalizeModelKey } 
 import { applyVmQuotaConfig, applyVmQuotaPolicy, vmQuotaOverrideOf } from '../pool/vm-quota-override.mjs'
 import { splitBlocksModel } from '../pool/weekly-split.mjs'
 import { vmHasClaudeCredential } from '../vm/vm-registry.mjs'
+import { magpieEgressReady } from '../vm/magpie-egress.mjs'
+import { isManagedMagpieVm } from '../vm/vm-kind.mjs'
 import { rustKernelBusy, rustKernelProcessUp, rustKernelReachable } from '../transport/rust-kernel-client.mjs'
 
 /** 238 pool-scheduler `cooldownActive`. */
@@ -42,9 +44,9 @@ export function claudeQuotaGate({ vm, account = null, routing = {}, now = Date.n
   // Production getVms() returns listVms summaries; other callers may supply vm.json.
   const override = vmQuotaOverrideOf(vm) || vmQuotaOverrideOf({ policy: { quota: vm?.quota_override } })
   const quota = applyVmQuotaConfig(routing.quota, override)
-  const tier = account?.unified?.account_tier || account?.account_tier || vm?.claude?.account_tier || vm?.account_tier
+  const unified = (isManagedMagpieVm(vm) ? vm?.magpie_usage : null) || account?.unified || vm?.unified || {}
+  const tier = unified.account_tier || account?.account_tier || vm?.claude?.account_tier || vm?.account_tier
   const policy = applyVmQuotaPolicy(resolveTierPolicy(routing, tier), override)
-  const unified = account?.unified || vm?.unified || {}
   const listed = listQuotaFromHeaders(unified, { now })
   const gate = quotaGateOf(quota)
   for (const key of ['5h', '7d']) {
@@ -84,11 +86,15 @@ export function claudeNodeGate({
 } = {}) {
   if (!vm) return null
   const magpieRuntime = isMagpieRuntimeSlot(vm)
+  if (magpieRuntime && !isManagedMagpieVm(vm)) return 'magpie_legacy_runtime_disabled'
   // PS238 checkEligibility: accounts row disabled.
   if (account && account.status && account.status !== 'active') return 'account_disabled'
-  // Magpie owns the upstream proxy and egress for managed runtime slots.
-  if (!magpieRuntime) {
+  if (!magpieRuntime || isManagedMagpieVm(vm)) {
     if (!slotHasBoundProxy(vm)) return 'proxy_required'
+  }
+  if (isManagedMagpieVm(vm) && !magpieEgressReady(vm)) return 'magpie_egress_unverified'
+  if (isManagedMagpieVm(vm) && vm.magpie_account_verified !== true) return 'no_credential'
+  if (!magpieRuntime) {
     const sync = evaluateProxySync({ vm, workerProxyEndpoint, egressMode })
     if (!sync.ok) return sync.reason
   }

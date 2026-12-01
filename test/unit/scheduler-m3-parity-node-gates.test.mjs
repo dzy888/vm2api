@@ -41,6 +41,16 @@ test('claudeNodeGate: healthy slot passes', () => {
 test('claudeNodeGate: managed Magpie slot uses its kernel health and does not require VM proxy or OAuth', () => {
   const managed = {
     id: 'slot-claude',
+    managed: true,
+    runtime_type: 'magpie-kernel',
+    proxy_cli_enabled: true,
+    proxy: { id: 'proxy-magpie', url: 'socks5://proxy.example.test:1080', enabled: true },
+    proxy_sha256: '3c27a7a573d76f9ef830d0bf9e75a20df64011bd42771e6056f7b7cdd6ee14dc',
+    egress_proxy_sha256: '3c27a7a573d76f9ef830d0bf9e75a20df64011bd42771e6056f7b7cdd6ee14dc',
+    egress_verified: true,
+    egress_timezone: 'Asia/Tokyo',
+    timezone: 'Asia/Tokyo',
+    magpie_account_verified: true,
     platform: 'anthropic',
     family: 'claude',
     status: 'running',
@@ -56,6 +66,16 @@ test('claudeNodeGate: managed Magpie slot uses its kernel health and does not re
   }
   assert.equal(claudeNodeGate({ vm: managed, health: { ok: true, ready: true }, now: NOW }), null)
   assert.equal(claudeNodeGate({ vm: managed, health: { ok: false, ready: false }, now: NOW }), 'worker_unhealthy')
+})
+
+test('claudeNodeGate: legacy non-managed Magpie runtime is not schedulable', () => {
+  const legacy = {
+    ...slot(),
+    magpie_slot: 'legacy-slot',
+    magpie_account: 'claude@example.test',
+    runtime: { worker_socket: '/run/magpie/kernel.sock', worker_token_file: '/run/secrets/internal-token' },
+  }
+  assert.equal(claudeNodeGate({ vm: legacy, now: NOW }), 'magpie_legacy_runtime_disabled')
 })
 
 test('claudeNodeGate: accounts row disabled -> account_disabled (238 PS:2190)', () => {

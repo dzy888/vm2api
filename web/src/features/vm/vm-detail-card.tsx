@@ -240,7 +240,7 @@ function CardBody({ vm, accounts }: { vm: Vm; accounts?: UsageAccountRow[] }) {
               <span className='font-mono text-xs'>{vm.id}</span>
             </Field>
             <Field label='代理' compact>
-              {vm.magpie_slot ? (
+              {vm.magpie_slot && !vm.managed ? (
                 <span className='text-xs text-muted-foreground'>由 Magpie 管理</span>
               ) : (
                 <ProxyChip vm={vm} compact />

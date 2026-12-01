@@ -4,6 +4,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { clearVmCooldown } from '../../src/lib/admin/panel-api.mjs'
+import { classifyUpstreamResult, magpieAuthFailureTracker } from '../../src/lib/pool/upstream-error-policy.mjs'
 
 function seedVm(project, id = 'vm-11') {
   const dir = path.join(project, 'vms')
@@ -24,6 +25,40 @@ test('clearVmCooldown 404s unknown slots', () => {
   const out = clearVmCooldown({ cfg: { paths: { project } }, id: 'vm-missing' })
   assert.equal(out.status, 404)
   assert.equal(out.body.ok, false)
+})
+
+test('clearVmCooldown resets Magpie authentication backoff for that slot', () => {
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-magpie-cool-'))
+  const dir = path.join(project, 'vms')
+  fs.mkdirSync(dir, { recursive: true })
+  fs.writeFileSync(
+    path.join(dir, 'magpie-11.json'),
+    JSON.stringify({
+      id: 'magpie-11',
+      status: 'running',
+      magpie_slot: 'claude-one',
+      magpie_account: 'claude@example.test',
+      runtime: { kernel_socket: '/run/magpie/kernel.sock' },
+    }),
+  )
+  const now = 1_700_000_000_000
+  magpieAuthFailureTracker.reset()
+  const failure = () =>
+    classifyUpstreamResult(
+      {
+        ok: false,
+        status: 401,
+        magpie_slot: 'claude-one',
+        body: { error: { code: 'oauth_revoked', message: 'expired' } },
+      },
+      { now },
+    )
+  assert.equal(failure().cooldownUntil, now + 60_000)
+  assert.equal(failure().cooldownUntil, now + 5 * 60_000)
+  clearVmCooldown({ cfg: { paths: { project } }, id: 'magpie-11' })
+  assert.equal(failure().cooldownUntil, now + 60_000)
+  magpieAuthFailureTracker.reset()
+  fs.rmSync(project, { recursive: true, force: true })
 })
 
 test('clearVmCooldown drops runtime leftover and usage 429 flag', () => {

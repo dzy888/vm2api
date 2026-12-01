@@ -8,6 +8,8 @@ import { expiresAtToMs, hasRefreshPresence } from '../oauth/oauth-credentials.mj
 import { rustKernelBusy } from '../transport/rust-kernel-client.mjs'
 import { socksProxyEndpoint } from '../vm/socks-address.mjs'
 import { proxyBlockedReason } from '../vm/proxy-policy.mjs'
+import { magpieEgressReady } from '../vm/magpie-egress.mjs'
+import { isManagedMagpieVm } from '../vm/vm-kind.mjs'
 
 // Only a dead grant / operator disable should keep the slot out of the pool.
 // Stale access 401 (`authentication_failed_after_refresh`) is not fatal when
@@ -99,6 +101,7 @@ export function isCredentialRuntimeBlocked(state, now = Date.now(), vm = null) {
 
 export function slotHasBoundProxy(vm) {
   if (!vm?.proxy_cli_enabled || !vm?.proxy) return false
+  if (isManagedMagpieVm(vm) && isLocalEgressProxy(vm.proxy)) return false
   return hasBoundExit(vm.proxy)
 }
 
@@ -118,6 +121,7 @@ export function isMagpieRuntimeSlot(vm) {
 export function evaluateSlotGate(vm) {
   if (isCodexVm(vm)) return { ok: false, reason: 'codex_vm' }
   const magpieRuntime = isMagpieRuntimeSlot(vm)
+  if (magpieRuntime && !isManagedMagpieVm(vm)) return { ok: false, reason: 'magpie_legacy_runtime_disabled' }
   const blocked = proxyBlockedReason(vm?.proxy)
   if (blocked) return { ok: false, reason: blocked }
   const oauthProjection = /^oauth_/.test(String(vm?.schedule_disabled_reason || ''))
@@ -125,7 +129,10 @@ export function evaluateSlotGate(vm) {
     if (!oauthProjection) return { ok: false, reason: 'vm_unschedulable' }
   }
   if (!vmHasClaudeCredential(vm) && !oauthProjection && !magpieRuntime) return { ok: false, reason: 'no_credential' }
-  if (!magpieRuntime && !slotHasBoundProxy(vm)) return { ok: false, reason: 'proxy_required' }
+  if ((!magpieRuntime || isManagedMagpieVm(vm)) && !slotHasBoundProxy(vm))
+    return { ok: false, reason: 'proxy_required' }
+  if (isManagedMagpieVm(vm) && !magpieEgressReady(vm)) return { ok: false, reason: 'magpie_egress_unverified' }
+  if (isManagedMagpieVm(vm) && vm.magpie_account_verified !== true) return { ok: false, reason: 'no_credential' }
   return { ok: true }
 }
 
@@ -195,6 +202,7 @@ export function isLiveAccess({ extras = {}, expiresAt = null, now = Date.now(), 
 }
 
 export function evaluateCredentialEligibility({ vm, workerStatus = null, now = Date.now() } = {}) {
+  if (isManagedMagpieVm(vm) && vm.magpie_account_verified !== true) return { ok: false, reason: 'no_credential' }
   if (isMagpieRuntimeSlot(vm)) {
     if (workerStatus && workerStatus.ok !== true && workerStatus.ready !== true) {
       return { ok: false, reason: 'worker_unhealthy' }

@@ -25,9 +25,19 @@ const (
 
 func main() {
 	configPath := flag.String("config", "/etc/vm2api-magpie/kernel.json", "path to kernel config")
+	managedDir := flag.String("managed-dir", "", "directory of vm2api-managed registrations")
+	managedSlotID := flag.String("managed-slot", "", "slot served by the managed adapter")
+	managedStateDir := flag.String("managed-state-dir", "", "writable managed adapter state directory")
 	healthcheck := flag.Bool("healthcheck", false, "probe the running adapter over its socket and exit")
 	healthcheckSlots := flag.Bool("healthcheck-slots", false, "with -healthcheck, probe every slot instead of adapter liveness only")
 	flag.Parse()
+	if *managedDir != "" {
+		if err := serveManaged(*managedDir, *managedStateDir, *managedSlotID); err != nil {
+			log.Printf("managed Magpie adapter: %v", err)
+			os.Exit(1)
+		}
+		return
+	}
 	if *healthcheck {
 		os.Exit(runHealthcheck(*configPath, *healthcheckSlots))
 	}

@@ -234,12 +234,13 @@ export function dockerLxcfsMountArgs({
   lxcfs,
   env,
   lxcfsProcDir = DEFAULT_LXCFS_PROC_DIR,
+  exclude = [],
   hostOf = (p) => p,
   existsSync = fs.existsSync,
 } = {}) {
   if (!isDockerLxcfsEnabled({ lxcfs, env })) return []
   const base = String(lxcfsProcDir || DEFAULT_LXCFS_PROC_DIR).replace(/\/+$/, '')
-  const pairs = LXCFS_PROC_FILES.map((name) => ({
+  const pairs = LXCFS_PROC_FILES.filter((name) => !exclude.includes(name)).map((name) => ({
     hostPath: `${base}/${name}`,
     guestPath: `/proc/${name}`,
   }))

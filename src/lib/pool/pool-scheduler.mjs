@@ -16,7 +16,7 @@ import {
   markVmRestriction,
   clearVmQuotaRestriction,
 } from '../oauth/oauth-credentials.mjs'
-import { isAuthCooldownReason } from './schedule-eligibility.mjs'
+import { isAuthCooldownReason, isMagpieRuntimeSlot } from './schedule-eligibility.mjs'
 import {
   evaluateAccount,
   isAccountRestrictionReason,
@@ -1611,7 +1611,7 @@ export class PoolScheduler extends EventEmitter {
         temp_unschedulable_reason: undefined,
       },
       account: { ...account, last_used_at: lastUsedAt },
-      hasToken: !!(vm?.claude?.has_access || vm?.has_token),
+      hasToken: isMagpieRuntimeSlot(vm) || !!(vm?.claude?.has_access || vm?.has_token),
       hasRefresh: hasRefreshPresence(vm?.claude) || !!vm?.has_refresh,
       schedulable: true,
       scheduleDisabledReason: null,

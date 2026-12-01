@@ -231,6 +231,19 @@ describe('vmWindows', () => {
       null,
     ])
   })
+
+  it('uses forwarded usage headers for Magpie slots without local OAuth tokens', () => {
+    expect(
+      vmWindows(
+        vm({
+          has_token: false,
+          magpie_slot: 'claude-one',
+          utilization_5h: 0.92,
+          utilization_7d: 0.4,
+        })
+      ).map((window) => window.pct)
+    ).toEqual([92, 40])
+  })
 })
 
 describe('bladeState', () => {

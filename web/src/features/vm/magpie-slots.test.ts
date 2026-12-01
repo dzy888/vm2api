@@ -1,0 +1,182 @@
+import { describe, expect, it } from 'vitest'
+import {
+  buildMagpieSyncPayload,
+  draftsForMagpieGroup,
+  groupMagpieSlots,
+  managedMagpieCreatePayload,
+  magpieLoginEgressStatus,
+  magpieWebLoginURL,
+  magpieGroupActiveSlotCount,
+  type MagpieSlotDraft,
+  type MagpieSlotRecord,
+} from './magpie-slots'
+
+const slots: MagpieSlotRecord[] = [
+  {
+    id: 'panel-one',
+    name: 'Claude one',
+    magpie_slot: 'claude-one',
+    magpie_account: 'one@example.test',
+    magpie_model: 'claude/claude-sonnet-5-5',
+    runtime: {
+      kernel_socket: '/run/magpie/one.sock',
+      worker_socket: '/run/magpie/one.sock',
+      worker_token_file: '/run/secrets/one-token',
+    },
+  },
+  {
+    id: 'panel-two',
+    name: 'Claude two',
+    magpie_slot: 'claude-two',
+    magpie_account: 'two@example.test',
+    magpie_model: 'claude/claude-opus-5-5',
+    runtime: {
+      kernel_socket: '/run/magpie/one.sock',
+      worker_socket: '/run/magpie/one.sock',
+      worker_token_file: '/run/secrets/one-token',
+    },
+  },
+]
+
+describe('Magpie slot management form data', () => {
+  it('groups registered slots by kernel socket and restores editable fields', () => {
+    const groups = groupMagpieSlots(slots)
+    expect(groups).toHaveLength(1)
+    expect(groups[0].socket).toBe('/run/magpie/one.sock')
+    expect(groups[0].tokenFile).toBe('/run/secrets/one-token')
+    expect(draftsForMagpieGroup(groups[0])).toMatchObject([
+      { id: 'claude-one', name: 'Claude one', account: 'one@example.test' },
+      { id: 'claude-two', name: 'Claude two', model: 'claude/claude-opus-5-5' },
+    ])
+  })
+
+  it('does not restore slots removed from the manifest, but keeps manually paused slots', () => {
+    const group = groupMagpieSlots([
+      ...slots,
+      {
+        id: 'panel-removed',
+        magpie_slot: 'claude-removed',
+        magpie_account: 'removed@example.test',
+        magpie_model: 'claude/claude-sonnet-5-5',
+        schedulable: false,
+        unschedulable_reason: 'magpie_slot_removed',
+        runtime: {
+          kernel_socket: '/run/magpie/one.sock',
+          worker_socket: '/run/magpie/one.sock',
+          worker_token_file: '/run/secrets/one-token',
+        },
+      },
+      {
+        id: 'panel-paused',
+        magpie_slot: 'claude-paused',
+        magpie_account: 'paused@example.test',
+        magpie_model: 'claude/claude-sonnet-5-5',
+        schedulable: false,
+        unschedulable_reason: 'disabled',
+        runtime: {
+          kernel_socket: '/run/magpie/one.sock',
+          worker_socket: '/run/magpie/one.sock',
+          worker_token_file: '/run/secrets/one-token',
+        },
+      },
+    ])[0]
+
+    expect(draftsForMagpieGroup(group).map((slot) => slot.id)).toEqual([
+      'claude-one',
+      'claude-two',
+      'claude-paused',
+    ])
+    expect(magpieGroupActiveSlotCount(group)).toBe(3)
+  })
+
+  it('builds a full-replacement payload and requires explicit empty replacement', () => {
+    const row: MagpieSlotDraft = {
+      key: 'row-1',
+      id: 'claude-one',
+      name: '',
+      account: 'one@example.test',
+      model: 'claude/claude-sonnet-5-5',
+    }
+    expect(
+      buildMagpieSyncPayload({
+        socket: ' /run/magpie/one.sock ',
+        tokenFile: ' /run/secrets/one-token ',
+        slots: [row],
+        strictAccounts: true,
+        replace: false,
+      })
+    ).toEqual({
+      worker_socket: '/run/magpie/one.sock',
+      worker_token_file: '/run/secrets/one-token',
+      slots: [
+        {
+          id: 'claude-one',
+          backend: 'claude',
+          model: 'claude/claude-sonnet-5-5',
+          account: 'one@example.test',
+        },
+      ],
+      strict_accounts: true,
+    })
+    expect(
+      buildMagpieSyncPayload({
+        socket: '/run/magpie/one.sock',
+        tokenFile: '/run/secrets/one-token',
+        slots: [],
+        strictAccounts: true,
+        replace: true,
+      }).replace
+    ).toBe(true)
+  })
+})
+
+describe('managed Magpie setup', () => {
+  it('reports login egress comparison as matching, different, or unknown', () => {
+    expect(magpieLoginEgressStatus('2026-01-01', '203.0.113.1', '203.0.113.1')).toBe('一致')
+    expect(magpieLoginEgressStatus('2026-01-01', '203.0.113.1', '203.0.113.2')).toBe('不一致')
+    expect(magpieLoginEgressStatus('2026-01-01', '203.0.113.1', null)).toBe('未知')
+    expect(magpieLoginEgressStatus(null, '203.0.113.1', '203.0.113.1')).toBe('未知')
+  })
+
+  it('submits a managed Claude slot with the chosen SOCKS5 ID', () => {
+    expect(
+      managedMagpieCreatePayload(
+        ' Lab ',
+        ' test@example.test ',
+        'claude/sonnet',
+        'px-1'
+      )
+    ).toEqual({
+      name: 'Lab',
+      managed: true,
+      runtime_type: 'magpie-kernel',
+      magpie_account: 'test@example.test',
+      magpie_model: 'claude/sonnet',
+      proxy_id: 'px-1',
+      start: true,
+    })
+    expect(
+      managedMagpieCreatePayload(
+        '',
+        'test@example.test',
+        'agy-cli/flash',
+        'px-1'
+      )
+    ).toBeNull()
+    expect(
+      managedMagpieCreatePayload('', 'test@example.test', 'claude/sonnet', '')
+    ).toBeNull()
+  })
+
+  it('opens only the slot loopback Web login URL', () => {
+    const key = 'a'.repeat(64)
+    expect(magpieWebLoginURL('http://127.0.0.1:3435/?k=' + key)).toBe(
+      'http://127.0.0.1:3435/?k=' + key
+    )
+    expect(
+      magpieWebLoginURL('https://outside.example.test/?k=' + key)
+    ).toBeNull()
+    expect(magpieWebLoginURL('http://127.0.0.1:3435/?k=bad')).toBeNull()
+    expect(magpieWebLoginURL('javascript:alert(1)')).toBeNull()
+  })
+})

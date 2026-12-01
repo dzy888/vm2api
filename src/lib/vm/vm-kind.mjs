@@ -6,6 +6,15 @@
 export const VM_KIND_CLAUDE = 'claude'
 export const VM_KIND_CODEX = 'codex'
 
+export function isManagedMagpieVm(vm = {}) {
+  return (
+    vm?.managed === true &&
+    String(vm?.runtime_type || '')
+      .trim()
+      .toLowerCase() === 'magpie-kernel'
+  )
+}
+
 function labelOf(vm, key) {
   return String(vm?.[key] || '')
     .trim()

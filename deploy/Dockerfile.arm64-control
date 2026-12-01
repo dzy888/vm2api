@@ -80,6 +80,8 @@ COPY scripts ./scripts
 COPY VERSION CHANGELOG.md ./
 COPY deploy/payload.json ./deploy/payload.json
 COPY docker/kin-os ./docker/kin-os
+COPY docker/kin-magpie ./docker/kin-magpie
+COPY magpie-kernel/Dockerfile magpie-kernel/go.mod magpie-kernel/*.go ./magpie-kernel/
 COPY docker/kin-kvm/guest/kin-kernel-cpu ./docker/kin-kvm/guest/kin-kernel-cpu
 COPY docker/kin-kvm/guest/kin-crag-apparmor ./docker/kin-kvm/guest/kin-crag-apparmor
 COPY docker/kin-kvm/guest/kin-crag-license ./docker/kin-kvm/guest/kin-crag-license

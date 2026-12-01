@@ -1689,6 +1689,22 @@ export function createGeminiPanelHandler({
         if (!name || name.length > 80 || !validId(body?.proxy_id) || !['oauth', 'api_key'].includes(method)) {
           return fail(400, 'gemini_invalid_environment')
         }
+        const inferenceBackend = body?.inference_backend ?? 'native'
+        const magpieModel = typeof body?.magpie_model === 'string' ? body.magpie_model.trim() : ''
+        if (!['native', 'agy-cli', 'claude'].includes(inferenceBackend)) {
+          return fail(400, 'gemini_invalid_inference_backend', '推理后端必须是 native、agy-cli 或 claude')
+        }
+        if (
+          inferenceBackend !== 'native' &&
+          (magpieModel.length > 140 ||
+            !/^(agy-cli|claude)\/[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$/.test(magpieModel) ||
+            !magpieModel.startsWith(`${inferenceBackend}/`))
+        ) {
+          return fail(400, 'gemini_invalid_magpie_model', `Magpie 模型必须使用 ${inferenceBackend}/<model> 格式`)
+        }
+        if (inferenceBackend === 'native' && body?.magpie_model != null) {
+          return fail(400, 'gemini_invalid_magpie_model', 'native 后端不能设置 Magpie 模型')
+        }
         const apiKey = typeof body?.api_key === 'string' ? body.api_key.trim() : ''
         if ((method === 'api_key' && !API_KEY.test(apiKey)) || (method === 'oauth' && body?.api_key != null)) {
           return fail(400, 'gemini_invalid_api_key', '请提供有效格式的 Gemini API Key')
@@ -1730,6 +1746,15 @@ export function createGeminiPanelHandler({
             },
           }),
         })
+        if (inferenceBackend !== 'native') {
+          slotPrefs.patch(created.id, {
+            inference_backend: inferenceBackend,
+            magpie_model: magpieModel,
+            // The kernel manifest must contain the generated environment ID.
+            // Keep this slot off until the operator has added that exact entry.
+            schedulable: false,
+          })
+        }
         if (ownerUserId && geminiOwnersRepo?.setOwner) {
           geminiOwnersRepo.setOwner(created.id, ownerUserId)
         }

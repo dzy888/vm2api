@@ -35,7 +35,8 @@ import { slotExecContainer } from './slot-exec.mjs'
 import { slotHost } from './slot-host.mjs'
 import { slotExec, startSlotReady, stopSlot } from './slot-runtime.mjs'
 import { withCragRuntimeAdmission } from './slot-runtime-admission.mjs'
-import { isCodexVm } from './vm-kind.mjs'
+import { checkPinnedMagpieProxy } from './magpie-egress.mjs'
+import { isCodexVm, isManagedMagpieVm } from './vm-kind.mjs'
 import { isKvmRuntime } from './runtime-kind.mjs'
 import { isMagpieRuntimeSlot } from '../pool/schedule-eligibility.mjs'
 import { slotDockerCpus } from './machine-spec.mjs'
@@ -201,7 +202,8 @@ function relayCheck(status, internal) {
 
 async function egressCheck(vm, projectRoot, probes, { sshUnavailable = false } = {}) {
   const label = '出口代理 / 出口桥'
-  if (vm?.magpie_slot) return check('egress', label, 'skip', null, '上游代理与出口由该 Magpie 槽管理')
+  if (vm?.magpie_slot && !isManagedMagpieVm(vm))
+    return check('egress', label, 'skip', null, '上游代理与出口由该 Magpie 槽管理')
   const proxy = vm.proxy
   if (!hasBoundExit(proxy)) return check('egress', label, 'error', 'proxy_required', '未绑定出口代理')
   const blocked = proxyBlockedReason(proxy)
@@ -237,7 +239,8 @@ async function egressCheck(vm, projectRoot, probes, { sshUnavailable = false } =
 /** Tenants get state, exit code, restarts and OOM; Docker's error text and the log tail are admin-only. */
 async function containerCheck(vm, probes, internal) {
   const label = '槽位容器'
-  if (vm?.magpie_slot) return check('container', label, 'skip', null, 'Magpie 槽不使用 vm2api 容器')
+  if (vm?.magpie_slot && !isManagedMagpieVm(vm))
+    return check('container', label, 'skip', null, 'Magpie 槽不使用 vm2api 容器')
   const st = await probes.container(vm)
   if (st.running) return check('container', label, 'ok', null, '运行中')
   if (!st.exists) return check('container', label, 'error', 'container_missing', '容器不存在')
@@ -351,7 +354,8 @@ async function kernelCheck(vm, projectRoot, engine, hasCredential, probes, inter
 }
 
 function watchdogCheck(vm, engine, watchdog, internal) {
-  if (vm?.magpie_slot) return check('watchdog', '内核 watchdog', 'skip', null, 'Magpie 内核由独立服务管理')
+  if (vm?.magpie_slot && !isManagedMagpieVm(vm))
+    return check('watchdog', '内核 watchdog', 'skip', null, 'Magpie 内核由独立服务管理')
   const label = '自动恢复'
   if (engine !== 'rust') return check('watchdog', label, 'skip', null, '仅 rust 内核槽有自动恢复')
   const fault = kernelFaults.get(vm.id)
@@ -442,7 +446,7 @@ export async function powerOnSlot({
 }) {
   let vm = getVm(projectRoot, id)
   if (!vm) return { ok: false, status: 404, code: 'vm_not_found', error: 'vm not found' }
-  if (isMagpieRuntimeSlot(vm)) {
+  if (isMagpieRuntimeSlot(vm) && !isManagedMagpieVm(vm)) {
     if (vm.unschedulable?.reason === 'magpie_slot_removed') {
       return {
         ok: false,
@@ -475,12 +479,17 @@ export async function powerOnSlot({
   } catch (error) {
     return { ok: false, status: 400, code: error.code, error: error.message }
   }
-  const bound = proxyPool.ensureBoundToVm(id, vm.proxy?.id || null)
-  if (!bound) {
+  const managedMagpie = isManagedMagpieVm(vm)
+  const bound = managedMagpie ? proxyPool.getProxyForVm(id) : proxyPool.ensureBoundToVm(id, vm.proxy?.id || null)
+  if (!bound || (managedMagpie && (isLocalEgressProxy(bound) || bound.bound_vm_ids?.some((vmId) => vmId !== id)))) {
     return { ok: false, status: 409, code: 'proxy_required', error: 'No SOCKS5 is bound or free for this VM' }
   }
+  if (managedMagpie) {
+    const pinned = checkPinnedMagpieProxy(projectRoot, vm, bound)
+    if (!pinned.ok) return pinned
+  }
   bindVmProxy(projectRoot, id, bound)
-  await (fillTimezone || ((vmId) => fillVmTimezoneFromExit(projectRoot, proxyPool, vmId)))(id)
+  if (!managedMagpie) await (fillTimezone || ((vmId) => fillVmTimezoneFromExit(projectRoot, proxyPool, vmId)))(id)
   vm = getVm(projectRoot, id) || vm
   const runtimeBeforeBoot = structuredClone(vm.runtime || {})
   const boot = await (ops.startSlotReady || startSlotReady)(vm, projectRoot, { ...runtimeOptions, routing })
@@ -573,7 +582,7 @@ export async function recoverSlot({
 }) {
   const vm = getVm(projectRoot, id)
   if (!vm) return { ok: false, status: 404, code: 'vm_not_found', error: 'vm not found' }
-  if (isMagpieRuntimeSlot(vm)) {
+  if (isMagpieRuntimeSlot(vm) && !isManagedMagpieVm(vm)) {
     if (vm.unschedulable?.reason === 'magpie_slot_removed') {
       return {
         ok: false,
@@ -684,7 +693,7 @@ export async function recoverSlot({
           }
           if (proceed) {
             proceed = await step('stop', async () => {
-              const halted = await stop(vm)
+              const halted = await stop(vm, projectRoot)
               if (!halted?.ok) return { ok: false, code: 'stop_failed', message: halted?.error || '关机失败' }
               return { ok: true, message: STOP_MESSAGES[halted.action] || '已关机' }
             })
@@ -764,7 +773,7 @@ export async function reviveDownSlots({
 }) {
   const revived = []
   for (const vm of vms) {
-    if (vm?.magpie_slot) continue
+    if (vm?.magpie_slot && !isManagedMagpieVm(vm)) continue
     if (vm?.status !== 'running') continue
     if (vm.migration_pending || ['running', 'needs_attention'].includes(vm.slot_migration?.status)) continue
     const nodeId = vmNodeId(vm)

@@ -21,6 +21,14 @@ export function DeleteActiveVmHint({
       </p>
     )
   }
+  if (target.magpie_slot && !target.managed) {
+    return (
+      <p className='mt-2 text-destructive'>
+        只删除 vm2api 槽位记录，不会停止或删除 Magpie
+        服务。请先从对应内核清单移除此槽，否则下次同步会重新登记。
+      </p>
+    )
+  }
   const plan = planDeleteActiveVm(target, vms)
   const forceNote = force ? (
     <p className='mt-2 text-destructive'>

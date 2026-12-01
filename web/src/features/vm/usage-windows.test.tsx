@@ -1,7 +1,11 @@
 import type { Vm } from '@/types/panel-vm'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
-import { ClaudeQuotaObservations, VmUsageWindows } from './usage-windows'
+import {
+  ClaudeQuotaObservations,
+  VmUsageWindows,
+  VmUsageWindowsInline,
+} from './usage-windows'
 
 function render(five: number | null, seven: number | null) {
   const vm: Vm = {
@@ -161,5 +165,37 @@ describe('Codex quota readings after a quota error', () => {
     expect(html).toContain('2%')
     expect(html).toContain('32%')
     expect(html).not.toContain('>—<')
+  })
+})
+
+describe('Magpie quota readings', () => {
+  it('labels unavailable usage as unknown instead of implying a zero quota', () => {
+    const vm = { id: 'magpie-one', magpie_slot: 'claude-one' } as Vm
+    for (const html of [
+      renderToStaticMarkup(<VmUsageWindows vm={vm} now={0} />),
+      renderToStaticMarkup(<VmUsageWindowsInline vm={vm} now={0} />),
+    ]) {
+      expect(html.match(/>未知</g)).toHaveLength(2)
+      expect(html).toContain('额度由 Magpie 管理')
+      expect(html).not.toMatch(/>0%</)
+    }
+  })
+
+  it('shows forwarded Anthropic usage measurements in Magpie windows', () => {
+    const html = renderToStaticMarkup(
+      <VmUsageWindows
+        vm={
+          {
+            id: 'magpie-one',
+            magpie_slot: 'claude-one',
+            utilization_5h: 0.92,
+            utilization_7d: 0.4,
+          } as Vm
+        }
+        now={0}
+      />
+    )
+    expect(html).toContain('92%')
+    expect(html).toContain('40%')
   })
 })

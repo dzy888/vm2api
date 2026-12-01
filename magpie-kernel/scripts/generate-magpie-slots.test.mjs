@@ -66,6 +66,32 @@ test('generator writes per-slot config, secrets and independent compose services
   assert.equal((fs.statSync(path.join(out, 'docker-compose.slots.yml')).mode & 0o777), 0o600)
 })
 
+test('generator keeps distinct machine IDs and MACs across regeneration and secret rotation', (t) => {
+  const out = fs.mkdtempSync(path.join(os.tmpdir(), 'magpie-identity-'))
+  t.after(() => fs.rmSync(out, { recursive: true, force: true }))
+  const value = manifest()
+  value.slots[0].timezone = 'Asia/Tokyo'
+  value.slots[1].timezone = 'America/New_York'
+  const compose = () => fs.readFileSync(path.join(out, 'docker-compose.slots.yml'), 'utf8')
+  const machineIds = () => value.slots.map(({ id }) => fs.readFileSync(path.join(out, 'identity', `${id}.machine-id`), 'utf8').trim())
+  const macs = () => Array.from(compose().matchAll(/mac_address: "(02:[^"]+)"/g), ([, mac]) => mac)
+  generateMagpieSlots(value, out)
+  const ids = machineIds()
+  const addresses = macs()
+  assert.equal(new Set(ids).size, 2)
+  assert.equal(new Set(addresses).size, 2)
+  assert.match(compose(), /hostname: "magpie-a"/)
+  assert.match(compose(), /TZ: "Asia\/Tokyo"[\s\S]*USER: agy[\s\S]*AGY_CLI_DISABLE_AUTO_UPDATE: "1"/)
+  assert.equal(compose().match(/AGY_CLI_DISABLE_AUTO_UPDATE/g)?.length, 1)
+  assert.match(compose(), /TZ: "America\/New_York"/)
+  assert.match(compose(), /slot-a\.machine-id:\/etc\/machine-id:ro/)
+  generateMagpieSlots(value, out, { rotateSecrets: true })
+  assert.deepEqual(machineIds(), ids)
+  assert.deepEqual(macs(), addresses)
+  value.slots[0].timezone = 'Unknown/Zone'
+  assert.throws(() => generateMagpieSlots(value, out), /invalid timezone/)
+})
+
 test('generator keeps the host token and web keys unless rotation is requested', (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'magpie-slots-rerun-'))
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))

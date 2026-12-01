@@ -236,6 +236,7 @@ export type VmPhysicalDmi = {
 export type VmPhysicalFeatures = {
   observed_at?: string | null
   runtime_type?: RuntimeType | 'magpie-kernel' | string | null
+  managed?: boolean
   hostname?: string | null
   os_id?: string | null
   os_pretty?: string | null
@@ -323,6 +324,7 @@ export type ActiveUsageQueryResult = {
 
 export type Vm = {
   id: string
+  managed?: boolean
   gemini?: GeminiEnvironment
   name?: string
   owner_user_id?: string | null
@@ -501,6 +503,16 @@ export type Vm = {
   magpie_slot?: string | null
   magpie_account?: string | null
   magpie_model?: string | null
+  egress_verified?: boolean
+  egress_ip?: string | null
+  egress_asn?: string | null
+  egress_isp?: string | null
+  egress_net24?: string | null
+  egress_asn_policy?: string | null
+  login_at?: string | null
+  login_egress_ip?: string | null
+  login_egress_geo?: string | null
+  last_usage_error?: string | null
   /** 创建时固化的机器规格；旧槽可能缺省。 */
   machine?: VmMachine | null
   /** 观测到的客户机特征；列表也可能带上。缺省按未采集展示。 */

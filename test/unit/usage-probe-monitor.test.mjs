@@ -1,10 +1,19 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import http from 'node:http'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { getVm, patchVmRecord } from '../../src/lib/vm/vm-registry.mjs'
+import { evaluateAccount } from '../../src/lib/pool/availability.mjs'
+import { magpieProxyFingerprint } from '../../src/lib/vm/magpie-egress.mjs'
 import {
   isUsageProbeDue,
   isUsageProbeTarget,
   normalizeUsageProbeConfig,
   createUsageProbeMonitor,
+  mapMagpieQuotaSnapshot,
 } from '../../src/lib/oauth/usage-probe-monitor.mjs'
 import {
   codexUnifiedForUsageProbe,
@@ -18,6 +27,130 @@ const live = {
   has_refresh: true,
   proxy: { host: '127.0.0.1', port: 1080, url: 'socks5h://127.0.0.1:1080' },
 }
+
+function managedVm(id, overrides = {}) {
+  const proxy = { id: 'proxy-a', host: '127.0.0.1', port: 1080, url: 'socks5h://127.0.0.1:1080' }
+  const proxySha = magpieProxyFingerprint(proxy)
+  return {
+    id, status: 'running', managed: true, runtime_type: 'magpie-kernel',
+    magpie_slot: id, magpie_account: 'claude@example.test', magpie_account_verified: true,
+    proxy, proxy_sha256: proxySha, egress_verified: true,
+    egress_proxy_sha256: proxySha, timezone: 'UTC', egress_timezone: 'UTC',
+    runtime: { worker_socket: '/tmp/unused.sock', worker_token_file: '/tmp/unused-token', started_at: '2026-12-01T10:00:00Z' },
+    ...overrides,
+  }
+}
+
+async function withMagpieFixture(handler) {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'usage-probe-'))
+  const vm = managedVm('magpie-vm')
+  fs.mkdirSync(path.join(root, 'vms'), { recursive: true })
+  const token = 'c'.repeat(64)
+  await writeFile(path.join(root, 'vms', `${vm.id}.json`), JSON.stringify(vm))
+  const tokenPath = path.join(root, 'worker.token')
+  const socketPath = path.join(root, 'worker.sock')
+  await writeFile(tokenPath, `${token}\n`, { mode: 0o600 })
+  vm.runtime.worker_token_file = tokenPath
+  vm.runtime.worker_socket = socketPath
+  await writeFile(path.join(root, 'vms', `${vm.id}.json`), JSON.stringify(vm))
+  const requests = []
+  let responseStatus = 200
+  const payload = { data: [{ kind: 'subscription', user: vm.magpie_account, plan: 'Max', readAt: '2026-12-01T12:00:00Z', windows: [
+    { name: '5 hours', used: 91, remaining: 9, resetsAt: '2026-12-01T16:00:00Z' },
+    { name: '7 days', used: 72, remaining: 28, resetsAt: '2026-12-07T12:00:00Z' },
+  ] }] }
+  const server = http.createServer((req, res) => {
+    requests.push({ path: req.url, token: req.headers['x-kin-internal-token'], account: req.headers['x-craggemini-account'] })
+    res.writeHead(responseStatus, { 'content-type': 'application/json' })
+    res.end(responseStatus === 200 ? JSON.stringify(payload) : 'temporary failure')
+  })
+  try {
+    await new Promise((resolve, reject) => server.listen(socketPath, (error) => error ? reject(error) : resolve()))
+    await handler({ root, vm, requests, token, payload, setStatus: (status) => { responseStatus = status } })
+  } finally {
+    await new Promise((resolve) => server.close(resolve))
+    await rm(root, { recursive: true, force: true })
+  }
+}
+
+test('Magpie probe requests the internal socket and persists VM and unified quota for gate reads', async () => {
+  await withMagpieFixture(async ({ root, vm, requests, token, payload }) => {
+    let account = { account_id: 'acct-1', vm_id: vm.id, unified: { prior: true } }
+    const repo = { get: () => account, list: () => [account], save: (next) => { account = structuredClone(next); return account } }
+    const monitor = createUsageProbeMonitor({
+      projectRoot: root, config: { magpie_interval_sec: 1200 }, listTargets: () => [getVm(root, vm.id)],
+      accountForVm: () => account, accountsRepo: repo, now: () => Date.parse('2026-12-01T12:01:00Z'),
+    })
+    const result = await monitor.probeNow(vm.id)
+    assert.equal(result.ok, true, `${JSON.stringify(result)} ${JSON.stringify(getVm(root, vm.id))}`)
+    assert.deepEqual(requests, [{ path: '/internal/magpie/quotas', token, account: vm.id }])
+    assert.equal(getVm(root, vm.id).magpie_usage.headers['5h'].utilization, 0.91)
+    assert.equal(account.unified.source, 'magpie-quotas')
+    assert.equal(account.unified.headers['7d'].utilization, 0.72)
+    assert.equal(evaluateAccount({ vm: getVm(root, vm.id), account, quota: account.unified, policy: { limit_5h: 0.8 }, hasToken: true, hasRefresh: true, now: Date.parse('2026-12-01T12:01:00Z') }).reason, 'quota_5h_safety')
+    assert.equal(mapMagpieQuotaSnapshot(payload, vm.magpie_account).headers['5h'].status, 'allowed')
+  })
+})
+
+test('same-account probeNow and runOnce obey the 20-minute throttle', async () => {
+  await withMagpieFixture(async ({ root, vm, requests }) => {
+    const now = Date.parse('2026-12-01T12:01:00Z')
+    const repo = { get: () => ({ account_id: 'acct-1', unified: {} }), list: () => [], save: () => {} }
+    const monitor = createUsageProbeMonitor({ projectRoot: root, config: { magpie_interval_sec: 1200 }, listTargets: () => [getVm(root, vm.id)], accountsRepo: repo, accountForVm: () => ({ account_id: 'acct-1', unified: {} }), now: () => now })
+    assert.equal((await monitor.probeNow(vm.id)).ok, true)
+    assert.equal((await monitor.probeNow(vm.id)).reason, 'magpie_probe_throttled')
+    await monitor.runOnce()
+    assert.equal(requests.length, 1)
+  })
+})
+
+test('three consecutive HTTP 503 errors retain prior quota and running status', async () => {
+  await withMagpieFixture(async ({ root, vm, requests, setStatus }) => {
+    setStatus(503)
+    const existing = { source: 'magpie-quotas', headers: { '5h': { utilization: 0.4, status: 'allowed' } } }
+    const account = { account_id: 'acct-1', unified: existing }
+    const repo = { get: () => account, list: () => [account], save: (next) => Object.assign(account, next) }
+    let now = Date.parse('2026-12-01T12:01:00Z')
+    patchVmRecord(root, vm.id, { magpie_usage: existing })
+    const monitor = createUsageProbeMonitor({ projectRoot: root, config: { magpie_interval_sec: 900 }, listTargets: () => [getVm(root, vm.id)], accountsRepo: repo, accountForVm: () => account, now: () => now })
+    await new Promise((resolve) => monitor.start() && resolve())
+    monitor.stop()
+    for (let i = 0; i < 3; i++) {
+      const result = await monitor.probeNow(vm.id)
+      assert.equal(result.ok, false)
+      now += 900_001
+    }
+    assert.equal(requests.length, 3)
+    assert.deepEqual(account.unified, existing)
+    const savedVm = getVm(root, vm.id)
+    assert.equal(savedVm.status, 'running')
+    assert.deepEqual(savedVm.magpie_usage, existing)
+    assert.equal(savedVm.last_usage_error.message, 'Magpie quota request returned HTTP 503')
+    assert.equal(savedVm.last_usage_error.at, new Date(now - 900_001).toISOString())
+  })
+})
+
+test('Magpie defaults enabled while legacy usage probing defaults disabled', () => {
+  const config = normalizeUsageProbeConfig()
+  assert.equal(config.enabled, false)
+  assert.equal(config.magpie_enabled, true)
+})
+
+test('Magpie quota windows map into the unified 5h/7d schema by exact account', () => {
+  const unified = mapMagpieQuotaSnapshot({ data: [
+    { kind: 'subscription', user: 'claude@example.test', plan: 'Max', readAt: '2026-12-01T12:00:00Z', windows: [
+      { name: '5 hours', used: 35, remaining: 65, resetsAt: '2026-12-01T16:00:00Z' },
+      { name: '7 days', used: 72, remaining: 28, resetsAt: '2026-12-07T12:00:00Z' },
+    ] },
+  ] }, 'claude@example.test')
+  assert.equal(unified.source, 'magpie-quotas')
+  assert.equal(unified.account_tier, 'Max')
+  assert.equal(unified.headers['5h'].utilization, 0.35)
+  assert.equal(unified.headers['5h'].reset, '2026-12-01T16:00:00Z')
+  assert.equal(unified.headers['7d'].utilization, 0.72)
+  assert.equal(unified.last_probe.at, '2026-12-01T12:00:00.000Z')
+  assert.throws(() => mapMagpieQuotaSnapshot({ data: [] }, 'other@example.test'), /matching subscription account/)
+})
 
 test('normalize fills usage-probe defaults', () => {
   const n = normalizeUsageProbeConfig({ interval_sec: 3, concurrency: 99, stale_sec: 10 })
@@ -159,12 +292,12 @@ test('monitor reconciles Extra and does not call probeAccount', async () => {
   )
 })
 
-test('usage monitor skips Magpie accounts because they have no local OAuth usage endpoint', async () => {
+test('usage monitor skips legacy Magpie accounts without the managed runtime', async () => {
   const probed = []
   const reconciled = []
   const monitor = createUsageProbeMonitor({
     config: { interval_sec: 60, stale_sec: 60, run_on_start: false },
-    listTargets: () => [{ ...live, id: 'magpie-slot', magpie_slot: 'slot-a', magpie_account: 'a@example.test' }],
+    listTargets: () => [{ ...live, id: 'magpie-slot', magpie_slot: 'slot-a', managed: false, runtime_type: 'external-magpie', magpie_account: 'a@example.test' }],
     accountForVm: () => ({ account_id: 'magpie:a@example.test', unified: {} }),
     reconcile: (vm) => reconciled.push(vm.id),
     probeOne: async (vm) => {

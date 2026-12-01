@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
+import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import {
@@ -11,6 +12,56 @@ import {
 const { buildProbeOne, buildVmDetail } = await import('../../src/lib/admin/panel-api.mjs')
 const { AccountQuota } = await import('../../src/lib/pool/account-quota.mjs')
 const { createDatabase } = await import('../../src/lib/db/database.mjs')
+
+test('Magpie probe checks the configured kernel socket without requiring local OAuth', async (t) => {
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), 'magpie-probe-'))
+  fs.mkdirSync(path.join(project, 'vms'), { recursive: true })
+  const runtime = path.join(project, 'runtime')
+  fs.mkdirSync(runtime, { recursive: true })
+  const socketPath = path.join(runtime, 'kernel.sock')
+  const tokenPath = path.join(runtime, 'internal.token')
+  fs.writeFileSync(tokenPath, 'probe-token\n', { mode: 0o600 })
+  fs.writeFileSync(
+    path.join(project, 'vms', 'magpie-one.json'),
+    JSON.stringify({
+      id: 'magpie-one',
+      status: 'running',
+      magpie_slot: 'claude-one',
+      magpie_account: 'claude@example.test',
+      magpie_model: 'claude/claude-sonnet-5-5',
+      runtime: {
+        kernel_socket: socketPath,
+        worker_socket: socketPath,
+        worker_token_file: tokenPath,
+      },
+    }),
+  )
+  const server = http.createServer((req, res) => {
+    assert.equal(req.url, '/internal/health')
+    assert.equal(req.headers['x-kin-internal-token'], 'probe-token')
+    assert.equal(req.headers['x-craggemini-account'], 'claude-one')
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({ ok: true, ready: true, slot: 'claude-one' }))
+  })
+  await new Promise((resolve, reject) => {
+    server.once('error', reject)
+    server.listen(socketPath, resolve)
+  })
+  t.after(async () => {
+    await new Promise((resolve) => server.close(resolve))
+    fs.rmSync(project, { recursive: true, force: true })
+  })
+
+  const result = await buildProbeOne({
+    cfg: { paths: { project } },
+    id: 'magpie-one',
+    accountQuota: null,
+  })
+  assert.equal(result.data.ok, true)
+  assert.equal(result.data.source, 'magpie-kernel')
+  assert.equal(result.data.slot, 'claude-one')
+  assert.equal(result.data.ready, true)
+})
 
 function usageCache(probe) {
   return {

@@ -3,6 +3,7 @@
  * timezone / proxy / seed / concurrency), wipe guest home + credentials,
  * then the caller destroys the container and starts a new one.
  */
+import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { validTimezone } from '../core/timezone.mjs'
@@ -13,7 +14,7 @@ import { writeSlotSeedFiles } from './slot-seed.mjs'
 import { manualScheduleLevelOf } from '../pool/credential-weight.mjs'
 import { applyUnschedulable, deriveScheduleFields, pickScheduleFields } from '../pool/schedule-state.mjs'
 import { activeHoursOf } from '../pool/active-hours.mjs'
-import { isCodexVm, stampVmKind } from './vm-kind.mjs'
+import { isCodexVm, isManagedMagpieVm, stampVmKind } from './vm-kind.mjs'
 import { isKvmRuntime } from './runtime-kind.mjs'
 import { resolveKernelDataplane } from './slot-engine.mjs'
 import {
@@ -131,6 +132,11 @@ export function preflightFreshClaudeKernels(projectRoot, vm, runtimeOptions = {}
 }
 
 export function seedFreshCliHome(projectRoot, vm, { routing, preinstallBoth = false, ...runtimeOptions } = {}) {
+  if (isManagedMagpieVm(vm)) {
+    const homeDir = path.join(projectRoot, 'vms', vm.id, 'cli-home')
+    fs.mkdirSync(homeDir, { recursive: true, mode: 0o700 })
+    return { homeDir }
+  }
   const host = slotHost(vm)
   const crag = resolveKernelDataplane(vm, routing) === 'crag'
   const written = writeSlotSeedFiles(projectRoot, vm, null, {
@@ -259,6 +265,29 @@ export function buildRecreatedVmRecord(prev, generated, { mode = 'traits' } = {}
   else applyUnschedulable(next, 'no_credential')
   deriveScheduleFields(next)
   stampVmKind(next, prev)
+  if (isManagedMagpieVm(prev)) {
+    for (const key of [
+      'managed',
+      'runtime_type',
+      'magpie_slot',
+      'magpie_account',
+      'magpie_model',
+      'account_uuid',
+      'email',
+    ]) {
+      next[key] = prev[key]
+    }
+    next.claude = { account_uuid: prev.account_uuid }
+    next.proxy_sha256 = prev.proxy_sha256 || null
+    next.egress_verified = false
+    next.magpie_account_verified = keep && prev.magpie_account_verified === true
+    if (keep && prev.magpie_account_pin) next.magpie_account_pin = prev.magpie_account_pin
+    if (keep && prev.magpie_auth_failed) next.magpie_auth_failed = true
+    delete next.seed_policy
+    if (keep) Object.assign(next, pickScheduleFields(prev))
+    deriveScheduleFields(next)
+    return next
+  }
   if (keep && account.codex) next.codex = account.codex
   else if (keep) next.claude = account.claude
   return next
@@ -267,11 +296,12 @@ export function buildRecreatedVmRecord(prev, generated, { mode = 'traits' } = {}
 export function recreateVmFiles(projectRoot, prev, { mode = 'traits', ...runtimeOptions } = {}) {
   if (!projectRoot || !prev?.id) throw new Error('projectRoot and vm id required')
   const keep = mode === 'keep'
-  wipeSlotHome(projectRoot, prev.id, { keepData: keep })
+  if (!(keep && isManagedMagpieVm(prev))) wipeSlotHome(projectRoot, prev.id, { keepData: keep })
   const generated = keep
     ? null
     : assignComputerFingerprint(projectRoot, prev, {
         taken: takenFingerprintKeys(listVms(projectRoot), { exceptId: prev.id }),
+        computerId: isManagedMagpieVm(prev) ? 'magpie-' + randomUUID() : undefined,
       })
   const vm = buildRecreatedVmRecord(prev, generated, { mode: keep ? 'keep' : 'traits' })
   const vmPath = path.join(projectRoot, 'vms', `${prev.id}.json`)

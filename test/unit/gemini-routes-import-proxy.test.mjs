@@ -5,6 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import { callGeminiHost, createGeminiPanelHandler } from '../../src/lib/gemini/routes.mjs'
+import { createGeminiSlotPrefs } from '../../src/lib/gemini/slot-prefs.mjs'
 
 const root = '/api/panel/gemini'
 const baseEnv = {
@@ -15,7 +16,7 @@ const baseEnv = {
   auth_method: 'oauth',
 }
 
-function makePanel({ proxies = [], callHost, owners = new Map() }) {
+function makePanel({ proxies = [], callHost, owners = new Map(), slotPrefs = null }) {
   const response = { setHeader() {} }
   const proxyPool = () => ({
     snapshot: ({ ownerUserId = null } = {}) => ({
@@ -39,10 +40,67 @@ function makePanel({ proxies = [], callHost, owners = new Map() }) {
     readBody: async (req) => req.body,
     proxyPool,
     geminiOwnersRepo,
+    geminiSlotPrefs: slotPrefs,
     callHost,
   })
   return (method, pathname, body) => panel({ method, pathname, body }, response, pathname)
 }
+
+test('POST /environments can select a Magpie backend and immediately stores its model preference', async () => {
+  const slotPrefs = createGeminiSlotPrefs()
+  const run = makePanel({
+    proxies: [
+      {
+        id: 'px-platform',
+        enabled: true,
+        status: 'ok',
+        owner_user_id: null,
+        url: 'socks5h://192.0.2.8:1080',
+      },
+    ],
+    slotPrefs,
+    callHost: (_operation, payload) => ({ ...baseEnv, id: 'gemini-created', name: payload.name }),
+  })
+
+  const created = await run('POST', `${root}/environments`, {
+    name: 'Gemini Magpie',
+    proxy_id: 'px-platform',
+    auth_method: 'oauth',
+    inference_backend: 'agy-cli',
+    magpie_model: 'agy-cli/gemini-4-flash',
+  })
+
+  assert.equal(created.status, 200)
+  assert.equal(created.body.data.id, 'gemini-created')
+  assert.equal(created.body.data.inference_backend, 'agy-cli')
+  assert.equal(created.body.data.magpie_model, 'agy-cli/gemini-4-flash')
+  assert.equal(created.body.data.schedulable, false)
+  assert.equal(slotPrefs.resolved('gemini-created').inference_backend, 'agy-cli')
+  assert.equal(slotPrefs.resolved('gemini-created').schedulable, false)
+})
+
+test('POST /environments rejects a Magpie model from another backend before creating', async () => {
+  let createCalls = 0
+  const run = makePanel({
+    proxies: [{ id: 'px-platform', enabled: true, status: 'ok', owner_user_id: null, url: 'socks5h://192.0.2.8:1080' }],
+    callHost: () => {
+      createCalls += 1
+      return baseEnv
+    },
+  })
+
+  const response = await run('POST', `${root}/environments`, {
+    name: 'Invalid Magpie',
+    proxy_id: 'px-platform',
+    auth_method: 'oauth',
+    inference_backend: 'claude',
+    magpie_model: 'agy-cli/gemini-4-flash',
+  })
+
+  assert.equal(response.status, 400)
+  assert.equal(response.body.error.code, 'gemini_invalid_magpie_model')
+  assert.equal(createCalls, 0)
+})
 
 test('POST /environments forwards Format 1 & Format 2 metadata (oauth_client_key, is_gcp_tos, project_id) and multi-account index', async () => {
   const calls = []

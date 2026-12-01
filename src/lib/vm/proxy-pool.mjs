@@ -442,6 +442,7 @@ export class ProxyPool extends EventEmitter {
     geoLookup,
     geoV6Lookup,
     vmNodeOf,
+    vmNeedsExclusiveProxy = () => false,
     localExitUrl,
     localExitHealth,
   } = {}) {
@@ -461,6 +462,7 @@ export class ProxyPool extends EventEmitter {
     this.geoV6Lookup = geoV6Lookup || lookupProxyGeoV6
     // Per-node local egress: which node a slot runs on, and how to reach / check that node's own route.
     this.vmNodeOf = vmNodeOf // (vmId) => nodeId | null
+    this.vmNeedsExclusiveProxy = vmNeedsExclusiveProxy
     this.localExitUrl = localExitUrl // (nodeId) => SOCKS url through the node
     this.localExitHealth = localExitHealth // (nodeId) => { ok, latency_ms, error }
     this.state = { config: { ...DEFAULT_CONFIG }, proxies: [] }
@@ -893,6 +895,7 @@ export class ProxyPool extends EventEmitter {
       this.ensureLocalForNode(localEgressNodeId(localTarget))
     }
     const candidates = this.state.proxies.filter((p) => {
+      if (!this.canShareProxy(p, vmId)) return false
       if (isLocalEgressProxy(p) && p.id !== localTarget) return false
       if (!p.enabled || p.status === 'dead' || p.status === 'fail') return false
       if (proxyBlockedReason(p, this.state.config.ipv6_enabled)) return false
@@ -910,7 +913,13 @@ export class ProxyPool extends EventEmitter {
     return bound.ok ? bound.proxy : null
   }
 
-  bind(proxyId, vmId, { force = false } = {}) {
+  canShareProxy(proxy, vmId, exclusive = this.vmNeedsExclusiveProxy(vmId)) {
+    const others = boundVmIdsOf(proxy).filter((id) => id !== vmId)
+    if (exclusive) return !isLocalEgressProxy(proxy) && proxy.scheme !== 'http' && others.length === 0
+    return !others.some(this.vmNeedsExclusiveProxy)
+  }
+
+  bind(proxyId, vmId, { force = false, exclusive } = {}) {
     const vm = String(vmId || '').trim()
     if (isLocalEgressId(proxyId) && vm) {
       // Local egress is the slot's own VPS route: a generic px-local request lands
@@ -926,6 +935,12 @@ export class ProxyPool extends EventEmitter {
     const blocked = proxyBlockedReason(p, this.state.config.ipv6_enabled)
     if (blocked) return { ok: false, error: blocked }
     if (!vm) return { ok: false, error: 'vm_id_required' }
+    if (!this.canShareProxy(p, vm, exclusive)) return { ok: false, error: 'proxy_exclusive_binding' }
+    const ids = boundVmIdsOf(p)
+    const limit = this.bindLimit()
+    if (!force && !ids.includes(vm) && ids.length >= limit) {
+      return { ok: false, error: 'proxy_bind_limit', max: limit, bound_vm_ids: ids }
+    }
     for (const x of this.state.proxies) {
       if (x.id === proxyId) continue
       const ids = boundVmIdsOf(x)
@@ -935,14 +950,9 @@ export class ProxyPool extends EventEmitter {
           ids.filter((id) => id !== vm),
         )
     }
-    const ids = boundVmIdsOf(p)
     if (ids.includes(vm)) {
       this.save()
       return { ok: true, proxy: this.publicProxy(p) }
-    }
-    const limit = this.bindLimit()
-    if (!force && ids.length >= limit) {
-      return { ok: false, error: 'proxy_bind_limit', max: limit, bound_vm_ids: ids }
     }
     setBoundVmIds(p, [...ids, vm])
     this.save()
@@ -1065,6 +1075,9 @@ export class ProxyPool extends EventEmitter {
       if (isLocalEgressProxy(p)) return { ok: false, error: 'scheme_unsupported' }
       scheme = proxyScheme(patch.scheme)
       if (!scheme) return { ok: false, error: 'invalid_scheme' }
+    }
+    if (scheme === 'http' && boundVmIdsOf(p).some(this.vmNeedsExclusiveProxy)) {
+      return { ok: false, error: 'scheme_unsupported' }
     }
     const username = has('username') ? patch.username : p.username
     // SOCKS5 has no password-only auth: socks5Record() drops the password

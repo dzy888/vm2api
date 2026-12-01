@@ -49,6 +49,8 @@ COPY VERSION CHANGELOG.md ./
 COPY deploy/payload.json ./deploy/payload.json
 COPY docker/kin-os ./docker/kin-os
 COPY docker/kin-kvm ./docker/kin-kvm
+COPY docker/kin-magpie ./docker/kin-magpie
+COPY magpie-kernel/Dockerfile magpie-kernel/go.mod magpie-kernel/*.go ./magpie-kernel/
 COPY --from=web /src/web/dist ./web/dist
 COPY --from=payload /payload/bin/ /opt/vm2api/image-bin/
 COPY --from=helpers /out/ /opt/vm2api/image-bin/

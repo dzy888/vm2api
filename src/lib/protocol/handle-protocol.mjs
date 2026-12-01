@@ -4277,6 +4277,19 @@ export function createHandleProtocol(deps) {
                   ),
                 )
               : outboundReqHeaders
+          if (candidate.vm?.magpie_slot && candidate.exec) {
+            const magpieCallerHeaders = { ...req.headers }
+            if (attemptMeta?.stripClientBeta) delete magpieCallerHeaders['anthropic-beta']
+            candidate = {
+              ...candidate,
+              exec: {
+                ...candidate.exec,
+                magpieCallerHeaders,
+                magpieQuery:
+                  protocol === 'anthropic.messages' ? new URL(req.url || '/', 'http://localhost').search.slice(1) : '',
+              },
+            }
+          }
           if (!clientStream) {
             return streamAndAssembleClaudeMessage({
               candidate,

@@ -102,7 +102,7 @@ export function VmActionMenu({
             <SlidersHorizontal />
             管理详情
           </DropdownMenuItem>
-          {actions.openProxy && !vm.magpie_slot ? (
+          {actions.openProxy && (!vm.magpie_slot || vm.managed) ? (
             <DropdownMenuItem onSelect={() => actions.openProxy?.(vm)}>
               <Globe />
               代理配置

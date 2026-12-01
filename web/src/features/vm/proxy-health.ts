@@ -12,7 +12,7 @@ export type ProxyHealth = {
  * 有票无代理是 fail-closed，直接 0 分。
  */
 export function proxyHealthOf(vm: Vm, proxy: VmProxySnap): ProxyHealth {
-  if (vm.magpie_slot) {
+  if (vm.magpie_slot && !vm.managed) {
     return {
       score: 0,
       tone: { key: 'none', text: '外部管理', cls: 'none', label: '出口状态由 Magpie 内核报告' },

@@ -4,6 +4,7 @@ import {
   CREDENTIAL_ENSURE_COOLDOWN_MS,
   classifyUpstreamResult,
   isPreFirstFrameTransportFailure,
+  magpieAuthFailureTracker,
   repairAnthropicRequest,
   shouldContinue,
 } from '../../src/lib/pool/upstream-error-policy.mjs'
@@ -139,6 +140,7 @@ test('Magpie persistent slot failures receive lane-scoped bounded cooldowns', ()
 })
 
 test('Magpie 401 keeps upstream auth errors slot-scoped instead of invalidating local OAuth', () => {
+  magpieAuthFailureTracker.reset()
   const now = Date.now()
   const policy = classifyUpstreamResult(
     {
@@ -154,8 +156,73 @@ test('Magpie 401 keeps upstream auth errors slot-scoped instead of invalidating 
   )
   assert.equal(policy.scope, 'slot')
   assert.equal(policy.action, 'continue-and-cooldown')
-  assert.equal(policy.reason, 'oauth_revoked')
+  assert.equal(policy.reason, 'magpie_auth_failed')
+  assert.equal(policy.detail.upstream_code, 'oauth_revoked')
   assert.equal(policy.cooldownUntil, now + 60_000)
+  assert.equal(policy.circuit, false)
+
+  const second401 = classifyUpstreamResult(
+    {
+      ok: false,
+      status: 401,
+      magpie_slot: 'slot-claude',
+      body: { error: { code: 'oauth_revoked', message: 'upstream rejected' } },
+    },
+    { now: now + 60_000 },
+  )
+  assert.equal(second401.cooldownUntil, now + 60_000 + 5 * 60_000)
+
+  const third401 = classifyUpstreamResult(
+    {
+      ok: false,
+      status: 401,
+      magpie_slot: 'slot-claude',
+      body: { error: { code: 'oauth_revoked', message: 'upstream rejected' } },
+    },
+    { now: now + 6 * 60_000 },
+  )
+  assert.equal(third401.cooldownUntil, now + 6 * 60_000 + 30 * 60_000)
+
+  classifyUpstreamResult(
+    {
+      ok: true,
+      status: 200,
+      magpie_slot: 'slot-claude',
+      terminalState: 'verified',
+      body: {
+        role: 'assistant',
+        content: [{ type: 'text', text: 'recovered' }],
+        stop_reason: 'end_turn',
+      },
+    },
+    { now: now + 7 * 60_000 },
+  )
+  const afterRecovery = classifyUpstreamResult(
+    {
+      ok: false,
+      status: 401,
+      magpie_slot: 'slot-claude',
+      body: { error: { code: 'oauth_revoked', message: 'upstream rejected' } },
+    },
+    { now: now + 8 * 60_000 },
+  )
+  assert.equal(afterRecovery.cooldownUntil, now + 8 * 60_000 + 60_000)
+  magpieAuthFailureTracker.reset()
+})
+
+test('Magpie queue timeout applies a short slot cooldown', () => {
+  const now = 1_700_000_000_000
+  const policy = classifyUpstreamResult(
+    {
+      ok: false,
+      status: 504,
+      body: { error: { code: 'magpie_queue_timeout', message: 'queue timed out' } },
+    },
+    { now },
+  )
+  assert.equal(policy.scope, 'slot')
+  assert.equal(policy.action, 'continue-and-cooldown')
+  assert.equal(policy.cooldownUntil, now + 10_000)
   assert.equal(policy.circuit, false)
 })
 

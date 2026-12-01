@@ -8,6 +8,7 @@ import {
   ArrowUpNarrowWide,
   LayoutGrid,
   List,
+  Network,
 } from 'lucide-react'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
@@ -59,6 +60,7 @@ import {
 import { FleetPulse } from '@/features/vm/fleet-pulse'
 import { geminiSlot } from '@/features/vm/gemini-slot'
 import { VmListSkeleton } from '@/features/vm/list-skeleton'
+import { MagpieSlotsDialog } from '@/features/vm/magpie-slots-dialog'
 import { vmsListQueryOptions } from '@/features/vm/queries'
 import { usePoolSeatStream } from '@/features/vm/use-pool-seat-stream'
 import { VmActionsProvider } from '@/features/vm/vm-actions-provider'
@@ -183,6 +185,7 @@ export function VmListPage() {
   const [forceDelete, setForceDelete] = useState(false)
   const nodeGone = useNodeGone(deleteTarget)
   const [createOpen, setCreateOpen] = useState(false)
+  const [magpieOpen, setMagpieOpen] = useState(false)
   const resetVm = useMutation({
     mutationFn: ({ id, mode }: { id: string; mode: 'keep' | 'traits' }) =>
       api(`/api/panel/vms/${encodeURIComponent(id)}/reset`, {
@@ -306,6 +309,11 @@ export function VmListPage() {
                 <Link to='/import' search={{ tab: 'gemini' }}>
                   导入 Gemini
                 </Link>
+              </Button>
+            ) : null}
+            {isAdmin ? (
+              <Button variant='outline' onClick={() => setMagpieOpen(true)}>
+                <Network /> 创建 Magpie 槽
               </Button>
             ) : null}
             {isAdmin && kind !== 'gemini' && geminiNeedsMaintenance ? (
@@ -648,7 +656,15 @@ export function VmListPage() {
           }}
         />
       </ConfirmDialog>
-      <CreateVmDialog open={createOpen} onOpenChange={setCreateOpen} />
+      <CreateVmDialog
+        open={createOpen}
+        onOpenChange={setCreateOpen}
+        onUseMagpie={() => {
+          setCreateOpen(false)
+          setMagpieOpen(true)
+        }}
+      />
+      <MagpieSlotsDialog open={magpieOpen} onOpenChange={setMagpieOpen} />
     </PageHeader>
   )
 }

@@ -6,6 +6,8 @@ import {
   repairAnthropicRequest,
   shouldContinue,
 } from './upstream-error-policy.mjs'
+import { recordManagedMagpieVerification } from '../vm/vm-registry.mjs'
+import { isManagedMagpieVm } from '../vm/vm-kind.mjs'
 import { listQuotaFromHeaders } from './quota-window.mjs'
 import { flattenSearchResultHistory, searchHistoryFingerprint } from '../protocol/request-rectifier.mjs'
 import { MIN_THINKING_BUDGET } from '../protocol/thinking.mjs'
@@ -704,18 +706,21 @@ export function adoptProviderResponseHeaders(result) {
 function applyCooldown(scheduler, selected, policy, model, { diagnosticPin = false } = {}) {
   if (!scheduler?.markCooldown) return
   if (policy?.action !== 'continue-and-cooldown' && policy?.action !== 'disable' && policy?.action !== 'pause') return
+  const magpieSlot = Boolean(selected?.vm?.magpie_slot)
   if (diagnosticPin && (policy.reason === 'oauth_no_refresh' || policy.reason === 'oauth_revoked')) {
     return
   }
   scheduler.markCooldown(selected, {
     until:
-      policy.action === 'disable' || policy.reason === 'oauth_no_refresh' || policy.reason === 'oauth_revoked'
+      policy.action === 'disable' ||
+      (!magpieSlot && (policy.reason === 'oauth_no_refresh' || policy.reason === 'oauth_revoked'))
         ? Number.MAX_SAFE_INTEGER
         : policy.cooldownUntil,
     reason: policy.reason,
     model: policy.scope === 'model' ? policy.model || model : null,
     status:
-      policy.action === 'disable' || policy.reason === 'oauth_no_refresh' || policy.reason === 'oauth_revoked'
+      policy.action === 'disable' ||
+      (!magpieSlot && (policy.reason === 'oauth_no_refresh' || policy.reason === 'oauth_revoked'))
         ? 'disabled'
         : 'cooldown',
   })
@@ -815,6 +820,26 @@ export class FailoverRunner {
   noteUnitHealth(selected, policy, result, { sessionKey = null } = {}) {
     const circuit = this.scheduler?.unitCircuit
     const vmId = selected?.vmId
+    if (isManagedMagpieVm(selected?.vm)) {
+      const success = verifiedSuccess(result)
+      if (success || Number(result?.status) === 401 || policy?.reason === 'magpie_slot_not_configured') {
+        try {
+          const changed = recordManagedMagpieVerification(
+            this.scheduler?.projectRoot,
+            selected.vm,
+            success,
+            result?.attemptStartedAt,
+            { authFailed: Number(result?.status) === 401 },
+          )
+          if (changed)
+            void this.getSchedulerRuntime()
+              ?.pushTelemetryNow?.()
+              .catch(() => {})
+        } catch (error) {
+          console.warn('[magpie] could not persist account verification for', vmId, error.code || error.name)
+        }
+      }
+    }
     if (selected?.vm?.magpie_slot && verifiedSuccess(result)) {
       kernelFaults.delete(vmId)
       vmTimeoutTracker.reset(vmId)

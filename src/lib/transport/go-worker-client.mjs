@@ -1,5 +1,7 @@
 import http from 'node:http'
 import { randomUUID } from 'node:crypto'
+import { managedMagpieTurnEgress } from '../vm/magpie-egress.mjs'
+import { isManagedMagpieVm } from '../vm/vm-kind.mjs'
 import fs from 'node:fs'
 import path from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
@@ -166,19 +168,36 @@ async function workerRequest(
     // One Magpie kernel serves every slot on one socket; a Magpie-backed slot
     // names itself so the kernel picks its own key, account and model.
     const magpieSlot = typeof exec?.vm?.magpie_slot === 'string' ? exec.vm.magpie_slot.trim() : ''
+    const magpieTurn =
+      magpieSlot &&
+      (requestPath === '/internal/v1/messages' ||
+        requestPath === '/internal/v1/messages/count_tokens' ||
+        /^\/internal\/v1\/accounts\/[^/]+\/messages(?:\/count_tokens)?$/.test(requestPath || ''))
+    const inferenceQuery = magpieTurn ? exec.magpieQuery : ''
+    if (magpieTurn && isManagedMagpieVm(exec.vm)) {
+      const projectRoot = exec.projectRoot || (exec.vmPath && path.dirname(path.dirname(exec.vmPath)))
+      const verdict = managedMagpieTurnEgress(projectRoot, exec.vm)
+      if (!verdict.ok) {
+        reject(
+          new InferencePostDenied({
+            ok: false,
+            status: verdict.status,
+            body: { type: 'error', error: { type: 'api_error', code: verdict.code, message: verdict.error } },
+            headers: {},
+            terminalState: 'rejected',
+          }),
+        )
+        return
+      }
+    }
     if (magpieSlot) {
       requestHeaders['x-craggemini-account'] = magpieSlot
-      if (
-        requestPath === '/internal/v1/messages' ||
-        requestPath === '/internal/v1/messages/count_tokens' ||
-        /^\/internal\/v1\/accounts\/[^/]+\/messages(?:\/count_tokens)?$/.test(requestPath || '')
-      ) {
+      if (magpieTurn) {
         if (typeof exec.vm.magpie_model === 'string' && exec.vm.magpie_model.trim()) {
           requestHeaders['x-magpie-model'] = exec.vm.magpie_model.trim()
         }
-        if (typeof exec.vm.magpie_account === 'string' && exec.vm.magpie_account.trim()) {
-          requestHeaders['x-magpie-account'] = exec.vm.magpie_account.trim()
-        }
+        const account = exec.vm.managed === true ? exec.vm.magpie_account_pin : exec.vm.magpie_account
+        if (typeof account === 'string' && account.trim()) requestHeaders['x-magpie-account'] = account.trim()
       }
     }
     if (payload) {
@@ -209,7 +228,7 @@ async function workerRequest(
     const req = http.request(
       {
         socketPath,
-        path: requestPath,
+        path: inferenceQuery ? requestPath + '?' + inferenceQuery : requestPath,
         method,
         headers: requestHeaders,
         signal,
@@ -269,6 +288,9 @@ async function inferenceRequest(
   const safeGatewayRequestId = correlationIdForLog(gatewayRequestId)
   if (safeGatewayRequestId) headers['x-gateway-request-id'] = safeGatewayRequestId
   const body = { ...envelope, request_id: requestId }
+  if (exec?.vm?.magpie_slot && exec.magpieCallerHeaders) {
+    body.headers = { ...envelope.headers, ...magpieCallerHeaders(exec.magpieCallerHeaders) }
+  }
   const authenticatedPolicy = managedCrag && requestPath === '/internal/v1/messages'
   // Managed CRAG serializes synchronously. Check first so the worker receives only the remaining queue budget.
   if (authenticatedPolicy && beforeInferencePost && !options.signal?.aborted)
@@ -2809,6 +2831,21 @@ export async function countTokensViaWorker(exec, { body, headers = {}, timeoutMs
  * upstream response headers and error envelopes cleanly across OAuth, Setup
  * Token, and API Key slots.
  */
+export function magpieCallerHeaders(headers) {
+  const forwarded = {}
+  for (const [name, value] of Object.entries(headers || {})) {
+    const key = name.toLowerCase()
+    if (typeof value !== 'string') continue
+    if (
+      ['anthropic-beta', 'anthropic-version', 'user-agent', 'x-app'].includes(key) ||
+      key.startsWith('x-stainless-') ||
+      key.startsWith('x-claude-code-')
+    )
+      forwarded[key] = value
+  }
+  return forwarded
+}
+
 export async function countTokensViaKernel(exec, { body, headers = {}, timeoutMs = 45000, signal } = {}) {
   if (isCrsMock()) {
     return { ok: true, status: 200, body: { input_tokens: 8 }, headers: {}, via: 'rust-kernel-mock' }
@@ -2863,6 +2900,7 @@ export async function countTokensViaKernel(exec, { body, headers = {}, timeoutMs
     }
   } catch (error) {
     if (signal?.aborted) return clientCancelledResult({ via: 'rust-kernel' })
+    if (error instanceof InferencePostDenied) return error.result
     return {
       ok: false,
       status: error.status === 413 ? 413 : 0,

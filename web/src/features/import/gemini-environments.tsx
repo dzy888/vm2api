@@ -1273,6 +1273,10 @@ export function GeminiEnvironments({
   const [authMethod, setAuthMethod] = useState<
     GeminiEnvironment['auth_method'] | 'oauth_file'
   >('oauth')
+  const [createInferenceBackend, setCreateInferenceBackend] = useState<
+    'native' | 'agy-cli' | 'claude'
+  >('native')
+  const [createMagpieModel, setCreateMagpieModel] = useState('')
   const [apiKey, setApiKey] = useState('')
   const [accountFile, setAccountFile] = useState<File | null>(null)
   const [accountText, setAccountText] = useState('')
@@ -1392,6 +1396,21 @@ export function GeminiEnvironments({
     }) => {
       const resource = `${ROOT}/environments${action.id ? `/${encodeURIComponent(action.id)}` : ''}`
       if (action.type === 'create') {
+        const magpieModel = createMagpieModel.trim()
+        if (
+          createInferenceBackend !== 'native' &&
+          (!magpieModel.startsWith(`${createInferenceBackend}/`) ||
+            magpieModel.length > 140)
+        ) {
+          throw new Error(`Magpie 模型需填写 ${createInferenceBackend}/<model>`)
+        }
+        const inferenceFields =
+          createInferenceBackend === 'native'
+            ? {}
+            : {
+                inference_backend: createInferenceBackend,
+                magpie_model: magpieModel,
+              }
         let parsedResult = accountImport
         if (authMethod === 'oauth_file' && !parsedResult) {
           parsedResult = accountFile
@@ -1422,6 +1441,7 @@ export function GeminiEnvironments({
                   name: itemName,
                   proxy_id: proxyId,
                   auth_method: item.kind === 'api_key' ? 'api_key' : 'oauth',
+                  ...inferenceFields,
                   ...(item.kind === 'oauth'
                     ? { oauth_account: item.oauth_account }
                     : {}),
@@ -1494,6 +1514,7 @@ export function GeminiEnvironments({
             name,
             proxy_id: proxyId,
             auth_method: effectiveMethod,
+            ...inferenceFields,
             ...(effectiveOAuthAccount
               ? { oauth_account: effectiveOAuthAccount }
               : {}),
@@ -2080,6 +2101,66 @@ export function GeminiEnvironments({
                 </option>
               ))}
             </select>
+          </div>
+          <div className='space-y-2 rounded-md border p-3'>
+            <Label htmlFor='gemini-create-backend'>创建时选择推理后端</Label>
+            <select
+              id='gemini-create-backend'
+              className='h-10 w-full rounded-md border border-input bg-background px-3 text-sm'
+              value={createInferenceBackend}
+              disabled={busy}
+              onChange={(event) => {
+                const next = event.target.value as typeof createInferenceBackend
+                setCreateInferenceBackend(next)
+                if (next === 'native') setCreateMagpieModel('')
+                else if (!createMagpieModel.startsWith(`${next}/`)) {
+                  setCreateMagpieModel(
+                    next === 'agy-cli'
+                      ? 'agy-cli/gemini-4-flash'
+                      : 'claude/claude-sonnet-5-5'
+                  )
+                }
+              }}
+            >
+              <option value='native'>CRAGGemini 官方 / 自研内核</option>
+              <option value='agy-cli'>Magpie / agy CLI</option>
+              <option value='claude'>Magpie / Claude Code</option>
+            </select>
+            {createInferenceBackend !== 'native' ? (
+              <>
+                <Label htmlFor='gemini-create-magpie-model'>Magpie 模型</Label>
+                <Input
+                  id='gemini-create-magpie-model'
+                  value={createMagpieModel}
+                  placeholder={
+                    createInferenceBackend === 'agy-cli'
+                      ? 'agy-cli/gemini-4-flash'
+                      : 'claude/claude-sonnet-5-5'
+                  }
+                  disabled={busy}
+                  onChange={(event) => setCreateMagpieModel(event.target.value)}
+                />
+                <p className='text-xs text-muted-foreground'>
+                  创建环境后，把对应环境 ID 作为 Magpie 内核槽位 ID，并配置相同
+                  backend/model，再开启调度。
+                </p>
+                {createdId ? (
+                  <p
+                    role='status'
+                    className='text-xs font-medium text-[color:var(--status-caution)]'
+                  >
+                    最近创建的环境 ID：
+                    <code className='font-mono'>{createdId}</code>。请先将此 ID
+                    加入 Magpie
+                    manifest；该环境已保持调度关闭，配置完成后再开启。
+                  </p>
+                ) : null}
+              </>
+            ) : (
+              <p className='text-xs text-muted-foreground'>
+                使用 Gemini 宿主当前配置的 CRAGGemini 内核。
+              </p>
+            )}
           </div>
           {proxies.isError ? <p role='alert'>读取代理列表失败。</p> : null}
           {batchImportSummary ? (

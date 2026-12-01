@@ -17,7 +17,9 @@ import {
   writeCodexKernelConfig,
 } from '../transport/codex-kernel-supervisor.mjs'
 import { runtimeKind, isKvmRuntime } from './runtime-kind.mjs'
-import { getVm, listVms, isCodexVm, persistVmRuntime } from './vm-registry.mjs'
+import { getVm, listVms, isCodexVm, persistVmRuntime, patchVmRecord } from './vm-registry.mjs'
+import { invalidateMagpieEgress } from './magpie-egress.mjs'
+import { isManagedMagpieVm } from './vm-kind.mjs'
 import { resolveCragKernelVersion, resolveInferenceEngine, resolveKernelDataplane } from './slot-engine.mjs'
 import {
   containerHasKernelMount,
@@ -66,6 +68,12 @@ export async function startSlotReady(vm, projectRoot, opts = {}) {
 }
 
 async function startSlotReadyAdmitted(vm, projectRoot, opts) {
+  if (isManagedMagpieVm(vm)) {
+    const boot = await (opts.ops?.startSlot || startSlot)(vm, projectRoot, opts)
+    if (!boot?.ok) return boot
+    persistVmRuntime(projectRoot, vm.id, boot.runtime)
+    return { ok: true, engine: 'magpie', docker: boot }
+  }
   const codex = isCodexVm(vm)
   if (codex && !slotHost(vm).supports('codex')) return unsupportedOnHost('codex')
   const boot = await (opts.ops?.startSlot || startSlot)(vm, projectRoot, opts)
@@ -80,10 +88,14 @@ async function startSlotReadyAdmitted(vm, projectRoot, opts) {
   return attachInferenceRuntime(boot, vm, projectRoot, opts)
 }
 
-export async function stopSlot(vm) {
+export async function stopSlot(vm, projectRoot) {
   if (isCodexVm(vm)) stopCodexKernel(vm.id)
   if (vm?.desktop?.enabled === true) await quietDesktop(vm, stopSlotDesktop)
-  return slotHost(vm).stop(vm)
+  const result = await slotHost(vm).stop(vm, projectRoot)
+  if (result.ok && projectRoot && isManagedMagpieVm(vm)) {
+    patchVmRecord(projectRoot, vm.id, (record) => { invalidateMagpieEgress(record) })
+  }
+  return result
 }
 
 /** Destroy the slot container. Used only by explicit reset / delete. */
@@ -119,6 +131,7 @@ async function reloadSlotReadyAdmitted(vm, projectRoot, opts) {
   if (!boot?.ok) return boot
   persistVmRuntime(projectRoot, vm.id, boot.runtime)
   followSlotDesktop(getVm(projectRoot, vm.id) || vm)
+  if (isManagedMagpieVm(vm)) return { ok: true, engine: 'magpie', docker: boot }
   if (isCodexVm(vm)) {
     // The GPT container holds identity/egress; the actual inference process is
     // in the control plane. Reusing its health would keep the old proxy/client.

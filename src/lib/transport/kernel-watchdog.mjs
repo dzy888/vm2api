@@ -25,11 +25,17 @@ import {
   slotContainerName,
 } from './rust-kernel-supervisor.mjs'
 import { resolveInferenceEngine } from '../vm/slot-engine.mjs'
+import { magpieEgressReady, checkPinnedMagpieProxy } from '../vm/magpie-egress.mjs'
+import { isManagedMagpieVm } from '../vm/vm-kind.mjs'
 import { slotHost } from '../vm/slot-host.mjs'
 import { dockerRequest } from '../cluster/docker-remote.mjs'
 import { clusterManager, vmNodeId } from '../cluster/placement.mjs'
 import { TIMEOUT_FAULT_PREFIX, vmTimeoutTracker } from '../pool/failover-runner.mjs'
-import { clearStaleRuntimeMaintenanceHold, clearUnschedulable } from '../vm/vm-registry.mjs'
+import {
+  clearStaleRuntimeMaintenanceHold,
+  clearUnschedulable,
+  recordManagedMagpieVerification,
+} from '../vm/vm-registry.mjs'
 import path from 'node:path'
 import { checkCragLicense } from '../vm/crag-license.mjs'
 import { withCragRuntimeAdmission } from '../vm/slot-runtime-admission.mjs'
@@ -110,7 +116,7 @@ const HARD_DOWN = new Set(['stopped', 'dead', 'error', 'disabled'])
 
 export function isKernelWatchdogTarget(vm, routing = {}) {
   if (!vm?.id) return false
-  if (vm.magpie_slot) return false
+  if (vm.magpie_slot && !isManagedMagpieVm(vm)) return false
   if (vm.migration_pending || ['running', 'needs_attention'].includes(vm.slot_migration?.status)) return false
   if (HARD_DOWN.has(String(vm.status || '').toLowerCase())) return false
   // Effective engine, not the slot's own fields: panel-created slots omit
@@ -266,6 +272,26 @@ export function createKernelWatchdog({
       withCragRuntimeAdmission(vm, root, { routing, action: 'recovery' }, () => {
         if (!held.has(vm.id)) return run()
       })
+    if (isManagedMagpieVm(vm)) {
+      const observed = await observeRuntime(vm)
+      if (held.has(vm.id)) return
+      if (observed?.state === 'running') {
+        if (vm.magpie_auth_failed || !magpieEgressReady(vm)) return
+        if (root && !checkPinnedMagpieProxy(root, vm).ok) return
+        const at = now()
+        const current = await health({ vmId: vm.id, vm, homeDir: home }, { timeoutMs: 5000 })
+        if (held.has(vm.id)) return
+        if (current?.ok && current.ready === true)
+          recordManagedMagpieVerification(root, vm, true, at, { automatic: true, pin: current.account_pin })
+        else if (current?.error?.code === 'magpie_slot_not_configured')
+          recordManagedMagpieVerification(root, vm, false, at)
+        return
+      }
+      if (['missing', 'stopped', 'restarting'].includes(observed?.state)) {
+        return reviveDownContainer(vm, observed.state, admit)
+      }
+      return
+    }
     const probed = probeVm(vm)
     if (!probed) {
       // The kernel cannot be probed without its relay; only a container that is really down is revived.

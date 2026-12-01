@@ -273,7 +273,8 @@ export function renderSlotPasswdGroupContent({
   baseGroup = '',
 } = {}) {
   const cleanUser = String(username || '').trim()
-  if (cleanUser !== DEFAULT_SLOT_USER && !isValidSlotUsername(cleanUser)) {
+  const managedMagpieUser = cleanUser === 'dev' && homeDir === '/config/home'
+  if (cleanUser !== DEFAULT_SLOT_USER && !managedMagpieUser && !isValidSlotUsername(cleanUser)) {
     throw new Error(`invalid slot username for passwd/group rendering: ${cleanUser}`)
   }
   const numUid = Number(uid)
@@ -405,10 +406,12 @@ function overwriteRegularFileInPlaceOrCreate(dest, buf) {
  * Write `vms/<id>/kvm/fingerprint/runtime-etc/{passwd,group}` (0644) for a local
  * Docker slot. Never writes `/etc/shadow` or private keys.
  */
-export function ensureDockerSlotPasswdFiles(projectRoot, vm, { uid, gid, basePasswd, baseGroup } = {}) {
+export function ensureDockerSlotPasswdFiles(
+  projectRoot,
+  vm,
+  { uid, gid, basePasswd, baseGroup, username = slotUser(vm), homeDir = slotHome(vm) } = {},
+) {
   if (!projectRoot || !vm?.id) throw new Error('projectRoot and vm id required')
-  const username = slotUser(vm)
-  const homeDir = slotHome(vm)
   const { passwd, group } = renderSlotPasswdGroupContent({
     username,
     uid,
@@ -676,7 +679,7 @@ export function ensureSlotComputer(projectRoot, vm, opts = {}) {
   if (fs.existsSync(dir)) fs.rmSync(dir, { recursive: true, force: true })
   fs.mkdirSync(dir, { recursive: true })
 
-  const argv = [bin, 'create', '--runtime', kvm ? 'kvm' : 'docker', '--vm-id', vm.id, '--out', dir]
+  const argv = [bin, 'create', '--runtime', kvm ? 'kvm' : 'docker', '--vm-id', opts.computerId || vm.id, '--out', dir]
   const cpuVendor = String(opts.cpuVendor || (kvm ? detectHostCpuVendor() : 'any'))
     .trim()
     .toLowerCase()
@@ -728,8 +731,8 @@ export function ensureSlotComputer(projectRoot, vm, opts = {}) {
 }
 
 /** Control-plane device_id plus the computer hostname, machine-id, and random username. */
-export function assignComputerFingerprint(projectRoot, vm, { taken, now, cpuVendor } = {}) {
-  const computer = ensureSlotComputer(projectRoot, vm, { taken, cpuVendor })
+export function assignComputerFingerprint(projectRoot, vm, { taken, now, cpuVendor, computerId } = {}) {
+  const computer = ensureSlotComputer(projectRoot, vm, { taken, cpuVendor, computerId })
   if (
     taken?.hostname?.has(computer.hostname) ||
     taken?.guest_machine_id?.has(computer.guest_machine_id) ||

@@ -27,7 +27,12 @@ import { canCountTokens, canOfficialUsage, credentialModeOfVm, isApiKeyMode } fr
 import { attachUsageFetchMeta, getUsageCache, getUsageFetchMeta } from '../oauth/usage-cache.mjs'
 import { probeAccount } from '../oauth/usage-probe.mjs'
 import { isOfficialUsageRateLimited, shouldHopOfficialUsage } from '../oauth/crs-usage-probe.mjs'
-import { countTokensViaKernel, countTokensViaWorker, extractCragCallerHeaders } from '../transport/go-worker-client.mjs'
+import {
+  countTokensViaKernel,
+  countTokensViaWorker,
+  extractCragCallerHeaders,
+  magpieCallerHeaders,
+} from '../transport/go-worker-client.mjs'
 import { peekRustHealth } from '../transport/kernel-router.mjs'
 import { apiKeyBetaHeader, setupTokenBetaHeader } from './claude-code-betas.mjs'
 import { listQuotaFromHeaders, publicUsageWindow, usageWindowsEmpty } from '../pool/quota-window.mjs'
@@ -628,7 +633,11 @@ export async function handleUserCountTokens(req, res, deps) {
       const beta = req?.headers?.['anthropic-beta']
       if (typeof beta === 'string' && beta.trim()) kernelHeaders['anthropic-beta'] = beta.trim()
     }
-    const hop = await (deps.countTokensViaKernel || countTokensViaKernel)(peeked.exec, {
+    const exec = peeked.vm?.magpie_slot
+      ? { ...peeked.exec, magpieQuery: new URL(req.url || '/', 'http://localhost').search.slice(1) }
+      : peeked.exec
+    if (peeked.vm?.magpie_slot) Object.assign(kernelHeaders, magpieCallerHeaders(req.headers))
+    const hop = await (deps.countTokensViaKernel || countTokensViaKernel)(exec, {
       body: rectifyCrag321Request(outboundBody, {
         strictPassthrough: officialTraffic === true,
         countTokens: true,

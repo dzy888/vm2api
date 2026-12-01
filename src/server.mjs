@@ -136,6 +136,9 @@ import {
   syncCodexQuotaSchedule,
 } from './lib/vm/vm-registry.mjs'
 import { createCragSubscription } from './lib/vm/crag-subscription.mjs'
+import { configureManagedMagpieEgress } from './lib/vm/magpie-egress.mjs'
+import { startMagpieEgressMonitor, stopMagpieEgressMonitor } from './lib/vm/magpie-egress-monitor.mjs'
+import { isManagedMagpieVm } from './lib/vm/vm-kind.mjs'
 import { createCragRuntimeInventory } from './lib/vm/crag-runtime-inventory.mjs'
 import { configureCragRuntimeAdmission } from './lib/vm/slot-runtime-admission.mjs'
 import {
@@ -643,6 +646,7 @@ runAtActivation('request-log-cleanup', () => {
 let localEgressCluster = null
 proxyPool = new ProxyPool({
   dataDir,
+  vmNeedsExclusiveProxy: (vmId) => isManagedMagpieVm(getVm(cfg.paths.project, vmId)),
   // null = control plane; undefined = no such slot.
   vmNodeOf: (vmId) => {
     const vm = getVm(cfg.paths.project, vmId)
@@ -668,6 +672,16 @@ proxyPool = new ProxyPool({
   egressCheck: (proxy) => proxyEgressReady(proxy, cfg.paths.project),
   repairEgress: (proxy, shouldStart) => ensureProxyEgress(cfg.paths.project, proxy, { shouldStart }),
 })
+configureManagedMagpieEgress(cfg.paths.project, { proxyPool })
+function startManagedMagpieEgressChecks() {
+  const options = routingConfig.magpie_egress || {}
+  configureManagedMagpieEgress(cfg.paths.project, { proxyPool, asnPolicy: options.asn_policy })
+  startMagpieEgressMonitor(cfg.paths.project, {
+    enabled: options.enabled !== false && process.env.KIN_CRS_MOCK !== '1',
+    intervalMs: Number(options.interval_sec || 1200) * 1000,
+  })
+}
+runAtActivation('magpie-egress-monitor', startManagedMagpieEgressChecks)
 // An upgrade replaces bin/ files; slots mounting data/run/slot-guest-bin must see the new ones.
 // A blue/green standby has not refreshed bin/ yet: the exclusive pass does this after the sync.
 function refreshGuestBin() {
@@ -914,6 +928,7 @@ const slotCapacityReconciler = createSlotCapacityReconciler({
 })
 
 usageProbeMonitor = createUsageProbeMonitor({
+  projectRoot: cfg.paths.project,
   config: routingConfig.usage_probe,
   listTargets: () => listVms(cfg.paths.project),
   // Codex quota lives on the slot file (vm.codex.extra), not in the accounts
@@ -1022,6 +1037,7 @@ backupService.onRestored(async (db) => {
   cragZombieGuard?.setConfig(routingConfig.crag_zombie_guard)
   configureSlotCapacity(routingConfig.slot_capacity)
   usageProbeMonitor?.setConfig(routingConfig.usage_probe)
+  if (!STANDBY) startManagedMagpieEgressChecks()
   warmupMonitor?.setConfig(routingConfig.warmup)
   notifyMonitor?.setConfig(routingConfig.notify)
 
@@ -1941,6 +1957,7 @@ function stopLeaderJobs() {
   try {
     cragZombieGuard?.stop?.()
   } catch {}
+  stopMagpieEgressMonitor(cfg.paths.project)
   try {
     usageProbeMonitor?.stop?.()
   } catch {}

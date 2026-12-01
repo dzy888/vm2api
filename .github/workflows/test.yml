@@ -17,6 +17,10 @@ on:
         description: Build and smoke-test the native ARM image
         type: boolean
         default: false
+      magpie:
+        description: Run the managed Magpie Docker smoke test
+        type: boolean
+        default: false
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -67,6 +71,7 @@ jobs:
               - 'api-kernel/**'
               - 'redact/**'
               - 'protofront/**'
+              - 'magpie-kernel/**'
               - '.github/workflows/test.yml'
             rust_scheduler:
               - 'scheduler/**'
@@ -120,7 +125,7 @@ jobs:
           git fetch --no-tags origin "$BASE_REF"
           git -c user.name=ci -c user.email=ci@localhost merge --no-edit FETCH_HEAD
       - uses: actions/setup-node@v7
-        if: needs.changes.outputs.backend == 'true' || needs.changes.outputs.web == 'true' || needs.changes.outputs.packaging == 'true'
+        if: needs.changes.outputs.backend == 'true' || needs.changes.outputs.go == 'true' || needs.changes.outputs.web == 'true' || needs.changes.outputs.packaging == 'true'
         with:
           node-version: '22'
           cache: npm
@@ -200,6 +205,7 @@ jobs:
           (cd api-kernel && go test ./...)
           (cd redact && go test ./...)
           (cd protofront && go test ./...)
+          (cd magpie-kernel && go test -race ./... && node --test scripts/generate-magpie-slots.test.mjs)
       - name: Rust scheduler checks
         if: needs.changes.outputs.rust_scheduler == 'true' || inputs.full
         working-directory: scheduler
@@ -269,3 +275,30 @@ jobs:
           docker run --network none --cpus 2 --memory 3g --pids-limit 256 \
             --entrypoint python3 -v "$PWD/test/deploy/smoke_native_cli.py:/smoke.py:ro" \
             vm2api-native-cli-ci /smoke.py
+
+  magpie-managed:
+    if: github.event_name == 'workflow_dispatch' && inputs.magpie
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+      - run: npm ci
+      - name: Stage verified guest helpers
+        run: node scripts/fetch-payload.mjs --dest "$RUNNER_TEMP/magpie-payload"
+      - name: Test managed Magpie on Linux Docker
+        env:
+          KIN_MAGPIE_IMAGE: vm2api/magpie-slot:smoke
+        run: |
+          docker build -q -f docker/kin-magpie/Dockerfile -t "$KIN_MAGPIE_IMAGE" \
+            --build-arg MAGPIE_BASE=ghcr.io/yetone/magpie@sha256:294cb09a17d32103906bac5c653c571f9fed56340290aedb72410df7253f0064 .
+          trap 'docker image rm "$KIN_MAGPIE_IMAGE"' EXIT
+          sudo env \
+            KIN_EGRESS_RUNTIME=process \
+            KIN_COMPUTER_BIN="$RUNNER_TEMP/magpie-payload/bin/kin-computer" \
+            KIN_EGRESS_BIN="$RUNNER_TEMP/magpie-payload/bin/kin-egress" \
+            KIN_MAGPIE_SMOKE_PROJECT="$PWD" \
+            KIN_MAGPIE_IMAGE="$KIN_MAGPIE_IMAGE" \
+            "$(command -v node)" test/deploy/magpie-managed-smoke.mjs

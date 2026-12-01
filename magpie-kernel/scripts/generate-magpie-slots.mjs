@@ -9,7 +9,7 @@ const ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/
 const ACCOUNT = /^[!-~]{1,256}$/
 const MODEL_SEGMENT = /^[A-Za-z0-9._~+@-]{1,128}$/
 const REQUIRED = ['id', 'base_url', 'backend', 'model', 'account', 'gateway_key', 'proxy']
-const OPTIONAL = ['max_concurrency', 'max_rpm', 'queue_wait_seconds', 'min_interval_ms', 'web_port', 'web_key', 'admin_key', 'gateway_key_id', 'egress_report_token', 'proxy_ip']
+const OPTIONAL = ['max_concurrency', 'max_rpm', 'queue_wait_seconds', 'min_interval_ms', 'web_port', 'web_key', 'admin_key', 'gateway_key_id', 'egress_report_token', 'proxy_ip', 'timezone']
 
 function fail(message) {
   throw new Error(message)
@@ -111,6 +111,9 @@ function validateManifest(manifest, previousWebKeys = {}) {
     for (const [field, min, max] of [['max_concurrency', 1, 1000], ['max_rpm', 1, 10000], ['queue_wait_seconds', 1, 3600], ['min_interval_ms', 0, 600000]]) {
       if (slot[field] != null && (!Number.isInteger(slot[field]) || slot[field] < min || slot[field] > max)) fail(`slot ${slot.id}: invalid ${field}`)
     }
+    const timezone = slot.timezone ?? 'UTC'
+    if (typeof timezone !== 'string' || !/^[A-Za-z0-9_+/-]+$/.test(timezone)) fail(`slot ${slot.id}: invalid timezone`)
+    try { new Intl.DateTimeFormat('en', { timeZone: timezone }) } catch { fail(`slot ${slot.id}: invalid timezone`) }
     const webPort = slot.web_port ?? 3430 + seen.ports.size
     if (!Number.isInteger(webPort) || webPort < 1024 || webPort > 65535 || seen.ports.has(webPort)) fail(`slot ${slot.id}: invalid or duplicate web_port`)
     seen.ports.add(webPort)
@@ -124,7 +127,7 @@ function validateManifest(manifest, previousWebKeys = {}) {
       if (seen.adminKeys.has(adminKey)) fail('duplicate admin_key across slots')
       seen.adminKeys.add(adminKey)
     }
-    return { ...slot, base_url: `${url.origin}${url.pathname}`, proxy: proxy.value, proxy_host: proxy.host, proxy_ip: proxy.ip, web_port: webPort, web_key: webKey }
+    return { ...slot, base_url: `${url.origin}${url.pathname}`, proxy: proxy.value, proxy_host: proxy.host, proxy_ip: proxy.ip, web_port: webPort, web_key: webKey, timezone, hostname }
   })
 }
 
@@ -197,12 +200,23 @@ function renderCompose(slots, outDir, kernelImage, metricsPort, metricsHostIP, e
       `  ${name}:`,
       '    image: ${MAGPIE_IMAGE:?set immutable Magpie image tag or digest}',
       '    restart: unless-stopped',
+      `    hostname: ${yamlString(slot.hostname)}`,
       '    mem_limit: 2g',
       '    cpus: 2.0',
       '    stop_grace_period: 25s',
       '    sysctls:',
       '      net.ipv6.conf.all.disable_ipv6: "1"',
       '    environment:',
+      `      TZ: ${yamlString(slot.timezone)}`,
+      ...(slot.backend === 'agy-cli' ? [
+        '      USER: agy',
+        '      LOGNAME: agy',
+        '      TERM: xterm-256color',
+        '      LANG: C.UTF-8',
+        '      SSH_TTY: /dev/pts/0',
+        '      SSH_CONNECTION: "127.0.0.1 12345 127.0.0.1 22"',
+        '      AGY_CLI_DISABLE_AUTO_UPDATE: "1"',
+      ] : []),
       '      HOME: /config/home',
       '      XDG_CONFIG_HOME: /config',
       '      XDG_CACHE_HOME: /config/cache',
@@ -221,9 +235,11 @@ function renderCompose(slots, outDir, kernelImage, metricsPort, metricsHostIP, e
       ...(slot.proxy_host ? ['    extra_hosts:', `      - ${yamlString(`${slot.proxy_host}=${slot.proxy_ip}`)}`] : []),
       '    volumes:',
       `      - ${name}-config:/config`,
+      `      - ./identity/${slot.id}.machine-id:/etc/machine-id:ro`,
       ...(slot.egress_report_token ? [`      - ${yamlString(`${relativeFrom(outDir, path.join(outDir, 'secrets', `${slot.id}.egress-report-token`))}:/run/secrets/egress-reporter-token:ro`)}`] : []),
       '    networks:',
       `      ${network}:`,
+      `        mac_address: ${yamlString(slot.mac)}`,
       `        aliases: [${yamlString(new URL(slot.base_url).hostname)}]`,
       `    ports: ["127.0.0.1:${slot.web_port}:3430"]`,
     )
@@ -344,6 +360,19 @@ export function generateMagpieSlots(manifest, outDir, { kernelImage = 'vm2api-ma
   fs.mkdirSync(path.join(outDir, 'run'), { recursive: true, mode: 0o770 })
   fs.chmodSync(path.join(outDir, 'run'), 0o770)
   if (process.getuid?.() === 0 && process.platform === 'linux') fs.chownSync(path.join(outDir, 'run'), 65532, 65532)
+  const identityDir = path.join(outDir, 'identity')
+  fs.mkdirSync(identityDir, { recursive: true, mode: 0o755 })
+  for (const slot of slots) {
+    const file = path.join(identityDir, `${slot.id}.machine-id`)
+    try {
+      fs.writeFileSync(file, crypto.randomBytes(16).toString('hex') + '\n', { mode: 0o644, flag: 'wx' })
+    } catch (error) {
+      if (error.code !== 'EEXIST') throw error
+    }
+    const machineID = fs.readFileSync(file, 'utf8').trim()
+    if (!/^[a-f0-9]{32}$/.test(machineID)) fail(`slot ${slot.id}: invalid persisted machine-id`)
+    slot.mac = '02:' + machineID.slice(0, 10).match(/../g).join(':')
+  }
   writeKernelConfig(path.join(outDir, 'config.json'), `${JSON.stringify(renderConfig(slots, manifest), null, 2)}\n`)
   // Re-running must not silently invalidate the host's token wiring or the
   // open web sessions. Rotate only on request.
