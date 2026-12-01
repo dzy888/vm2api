@@ -106,7 +106,39 @@ function createSecret(file, mode) {
   }
 }
 
+export function validateManagedMagpieDependencies(vm, { binary = process.env.KIN_MAGPIE_AGY_BIN, authFile = process.env.KIN_MAGPIE_AGY_AUTH_FILE } = {}) {
+  if (managedMagpieBackend(vm) !== 'agy-cli') return { ok: true }
+  const binarySource = String(binary || '').trim()
+  const authSource = String(authFile || '').trim()
+  if (!binarySource) return { ok: false, code: 'magpie_agy_binary_missing', error: 'KIN_MAGPIE_AGY_BIN is required for agy-cli' }
+  if (!authSource) return { ok: false, code: 'magpie_agy_auth_missing', error: 'KIN_MAGPIE_AGY_AUTH_FILE is required for agy-cli' }
+  try {
+    const binaryStat = fs.statSync(binarySource)
+    if (!binaryStat.isFile() || (binaryStat.mode & 0o111) === 0) {
+      return { ok: false, code: 'magpie_agy_binary_invalid', error: 'KIN_MAGPIE_AGY_BIN must be an executable regular file' }
+    }
+  } catch {
+    return { ok: false, code: 'magpie_agy_binary_invalid', error: 'KIN_MAGPIE_AGY_BIN must be an executable regular file' }
+  }
+  try {
+    const auth = withPrivateFile(authSource, (fd) => {
+      if (fs.fstatSync(fd).size > 1024 * 1024) return null
+      return JSON.parse(fs.readFileSync(fd, 'utf8'))
+    })
+    if (!auth?.token?.access_token || !auth.token.refresh_token || !auth.token.expiry) throw new Error('invalid')
+  } catch {
+    return { ok: false, code: 'magpie_agy_auth_invalid', error: 'KIN_MAGPIE_AGY_AUTH_FILE must contain a valid Antigravity OAuth token object' }
+  }
+  return { ok: true }
+}
+
 export function prepareManagedMagpie(projectRoot, vm, { uid, gid } = {}) {
+  const dependencyCheck = validateManagedMagpieDependencies(vm)
+  if (!dependencyCheck.ok) {
+    const error = new Error(dependencyCheck.error)
+    error.code = dependencyCheck.code
+    throw error
+  }
   const paths = managedMagpiePaths(projectRoot, vm.id)
   const legacy = path.join(projectRoot, 'vms', '.magpie-adapter')
   for (const directory of [paths.dir, paths.stateDir]) {
@@ -156,15 +188,64 @@ export function prepareManagedMagpie(projectRoot, vm, { uid, gid } = {}) {
     fs.chownSync(paths.stateDir, uid, gid)
     withPrivateFile(paths.config, (descriptor) => fs.fchownSync(descriptor, uid, gid))
   }
+  if (managedMagpieBackend(vm) === 'agy-cli') prepareManagedAgy(paths, vm, { uid, gid })
   vm.runtime = { ...vm.runtime, ...paths.runtime }
   return paths
 }
 
-export function managedMagpieMountArgs(paths, hostOf) {
-  return ['-v', `${hostOf(paths.dir)}:${ADAPTER_DIR}:ro`, '-v', `${hostOf(paths.stateDir)}:${ADAPTER_STATE_DIR}`]
+function prepareManagedAgy(paths, vm, { uid, gid, binary = process.env.KIN_MAGPIE_AGY_BIN, authFile = process.env.KIN_MAGPIE_AGY_AUTH_FILE }) {
+  const binarySource = String(binary || '').trim()
+  const authSource = String(authFile || '').trim()
+  if (!binarySource || !authSource) throw new Error('Managed agy-cli requires KIN_MAGPIE_AGY_BIN and KIN_MAGPIE_AGY_AUTH_FILE')
+  const binaryStat = fs.statSync(binarySource)
+  if (!binaryStat.isFile() || (binaryStat.mode & 0o111) === 0) throw new Error('KIN_MAGPIE_AGY_BIN must be an executable regular file')
+  const sourceAuth = withPrivateFile(authSource, (fd) => {
+    if (fs.fstatSync(fd).size > 1024 * 1024) throw new Error('AgY OAuth credential exceeds maximum size')
+    return JSON.parse(fs.readFileSync(fd, 'utf8'))
+  })
+  if (!sourceAuth?.token?.access_token || !sourceAuth.token.refresh_token || !sourceAuth.token.expiry) {
+    throw new Error('KIN_MAGPIE_AGY_AUTH_FILE must contain an Antigravity OAuth token object')
+  }
+  const binaryPath = path.join(paths.dir, 'agy')
+  const authPath = path.join(paths.dir, 'agy-oauth.json')
+  fs.copyFileSync(binarySource, binaryPath)
+  fs.chmodSync(binaryPath, 0o555)
+  try {
+    fs.writeFileSync(authPath, JSON.stringify(sourceAuth) + '\n', { mode: 0o400, flag: 'wx' })
+  } catch (error) {
+    if (error.code !== 'EEXIST') throw error
+  }
+  withPrivateFile(authPath, (descriptor) => fs.fchmodSync(descriptor, 0o400))
+  if (process.getuid?.() === 0 && uid != null) {
+    fs.chownSync(binaryPath, uid, gid)
+    fs.chownSync(authPath, uid, gid)
+  }
+  vm.runtime = { ...vm.runtime, magpie_agy_binary: binaryPath, magpie_agy_auth: authPath }
+}
+
+export function prepareManagedAgyArtifacts(paths, { binary, authFile, uid, gid } = {}) {
+  prepareManagedAgy(paths, {}, { uid, gid, binary, authFile })
+}
+
+export function managedMagpieMountArgs(paths, hostOf, backend = 'claude') {
+  const args = ['-v', `${hostOf(paths.dir)}:${ADAPTER_DIR}:ro`, '-v', `${hostOf(paths.stateDir)}:${ADAPTER_STATE_DIR}`]
+  if (backend === 'agy-cli') {
+    args.push('--mount', `type=bind,source=${hostOf(path.join(paths.dir, 'agy'))},target=/usr/local/bin/agy,readonly`)
+    args.push('--mount', `type=bind,source=${hostOf(path.join(paths.dir, 'agy-oauth.json'))},target=/config/home/.gemini/antigravity-cli/antigravity-oauth-token,readonly`)
+  }
+  return args
+}
+
+export function managedMagpieBackend(vm) {
+  const modelBackend = String(vm.magpie_model || '').split('/', 1)[0]
+  const backend = String(vm.magpie_backend || vm.magpie_provider || modelBackend || 'claude').trim()
+  if (!['claude', 'agy-cli'].includes(backend)) throw new Error('Managed Magpie backend must be claude or agy-cli')
+  if (modelBackend && modelBackend !== backend) throw new Error('Managed Magpie backend must match the model prefix')
+  return backend
 }
 
 export function managedMagpieConfig(vm) {
+  const backend = managedMagpieBackend(vm)
   return {
     socket: `${ADAPTER_STATE_DIR}/adapter.sock`,
     internal_token_file: `${ADAPTER_DIR}/internal.token`,
@@ -180,45 +261,66 @@ export function managedMagpieConfig(vm) {
         base_url: 'http://127.0.0.1:3425',
         api_key_file: `${ADAPTER_DIR}/${vm.id}.gateway-key`,
         admin_key_file: `${ADAPTER_DIR}/${vm.id}.admin-key`,
-        backend: 'claude',
+        backend,
         model: vm.magpie_model,
         account: vm.magpie_account,
         proxy: 'direct',
+        ...(Number.isInteger(vm.magpie_max_concurrency) && vm.magpie_max_concurrency > 0 ? { max_concurrency: vm.magpie_max_concurrency } : {}),
+        ...(Number.isInteger(vm.magpie_max_rpm) && vm.magpie_max_rpm > 0 ? { max_rpm: vm.magpie_max_rpm } : {}),
       },
     },
   }
 }
 
-function adapterReady(paths, id) {
+function adapterReady(paths, id, { requestTimeoutMs = 2500 } = {}) {
   return new Promise((resolve) => {
-    const req = http.get(
-      {
-        socketPath: paths.socket,
-        path: '/internal/health?gateway=1&slot=' + encodeURIComponent(id),
-        headers: { 'x-kin-internal-token': readSecret(paths.token) },
-        timeout: 2500,
-      },
-      (res) => {
-        res.resume()
-        resolve(res.statusCode === 200)
-      },
-    )
-    req.on('timeout', () => req.destroy())
-    req.on('error', () => resolve(false))
+    let settled = false
+    const finish = (result) => {
+      if (settled) return
+      settled = true
+      resolve(result)
+    }
+    let req
+    try {
+      req = http.get(
+        {
+          socketPath: paths.socket,
+          path: '/internal/health?gateway=1&slot=' + encodeURIComponent(id),
+          headers: { 'x-kin-internal-token': readSecret(paths.token) },
+          timeout: requestTimeoutMs,
+        },
+        (res) => {
+          res.resume()
+          finish(res.statusCode === 200 ? { ok: true } : { ok: false, code: 'magpie_gateway_unhealthy', error: 'Magpie gateway health check returned a non-200 status' })
+        },
+      )
+    } catch (error) {
+      finish({ ok: false, code: error.code === 'ENOENT' ? 'magpie_socket_absent' : error.code === 'EACCES' || error.code === 'EPERM' ? 'magpie_socket_permission_denied' : 'magpie_socket_error', error: 'Magpie adapter socket request failed' })
+      return
+    }
+    req.on('timeout', () => {
+      finish({ ok: false, code: 'magpie_socket_timeout', error: 'Magpie adapter socket request timed out' })
+      req.destroy()
+    })
+    req.on('error', (error) => finish({
+      ok: false,
+      code: error.code === 'ENOENT' ? 'magpie_socket_absent' : error.code === 'ECONNREFUSED' ? 'magpie_socket_refused' : error.code === 'EACCES' || error.code === 'EPERM' ? 'magpie_socket_permission_denied' : 'magpie_socket_error',
+      error: 'Magpie adapter socket request failed',
+    }))
   })
 }
 
-export async function waitManagedMagpie(paths, id) {
-  const deadline = Date.now() + 25_000
+export async function waitManagedMagpie(paths, id, { timeoutMs = 25_000, requestTimeoutMs = 2500, retryDelayMs = 400 } = {}) {
+  const deadline = Date.now() + timeoutMs
+  let last = { ok: false, code: 'magpie_socket_absent', error: 'Magpie adapter socket is absent' }
   do {
-    if (await adapterReady(paths, id)) return { ok: true }
-    await delay(400)
+    last = await adapterReady(paths, id, { requestTimeoutMs })
+    if (last.ok) return last
+    // The adapter can start before its gateway. Retry unhealthy responses until
+    // the same readiness deadline, preserving the last diagnostic on failure.
+    if (Date.now() < deadline) await delay(Math.min(retryDelayMs, Math.max(0, deadline - Date.now())))
   } while (Date.now() < deadline)
-  return {
-    ok: false,
-    code: 'magpie_slot_unavailable',
-    error: 'Magpie gateway did not become ready through its slot adapter',
-  }
+  return last
 }
 
 // Old installations transition slot by slot. Keep the old service until no

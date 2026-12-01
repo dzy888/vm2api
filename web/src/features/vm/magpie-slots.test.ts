@@ -3,6 +3,9 @@ import {
   buildMagpieSyncPayload,
   draftsForMagpieGroup,
   groupMagpieSlots,
+  groupUnifiedMagpieSlots,
+  magpieSlotBackend,
+  magpieSlotStatusGroup,
   managedMagpieCreatePayload,
   magpieLoginEgressStatus,
   magpieWebLoginURL,
@@ -127,6 +130,27 @@ describe('Magpie slot management form data', () => {
         replace: true,
       }).replace
     ).toBe(true)
+  })
+})
+
+describe('unified Magpie slots', () => {
+  it('groups slots by runtime status and filters using backend with provider compatibility', () => {
+    const data = [
+      { id: 'm1', backend: 'claude' as const, model: 'claude/sonnet', account: 'managed@test', mode: 'managed' as const, source: 'vm', status: 'running', concurrency: 3 },
+      { id: 'e1', provider: 'agy-cli' as const, model: 'agy-cli/flash', account: 'external@test', mode: 'external' as const, source: 'manifest', status: 'stopped' },
+      { id: 'r1', backend: 'claude' as const, model: 'claude/opus', account: 'repair@test', mode: 'managed' as const, source: 'drift', status: 'drift' },
+      { id: 'x1', backend: 'agy-cli' as const, model: 'agy-cli/pro', account: 'missing@test', mode: 'managed' as const, source: 'manifest', status: 'missing' },
+    ]
+    data[1].enable_status = 'pending_enable'
+    const all = groupUnifiedMagpieSlots(data)
+    expect(all.running.map((slot) => slot.id)).toEqual(['m1'])
+    expect(all.stopped.map((slot) => slot.id)).toEqual(['e1'])
+    expect(all.stopped[0].enable_status).toBe('pending_enable')
+    expect(all.drift.map((slot) => slot.id)).toEqual(['r1'])
+    expect(all.missing.map((slot) => slot.id)).toEqual(['x1'])
+    expect(groupUnifiedMagpieSlots(data, 'agy-cli').stopped.map((slot) => slot.id)).toEqual(['e1'])
+    expect(magpieSlotBackend(data[1])).toBe('agy-cli')
+    expect(magpieSlotStatusGroup('unregistered')).toBe('drift')
   })
 })
 

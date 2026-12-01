@@ -478,7 +478,7 @@ func mustParseURL(t *testing.T, raw string) *url.URL {
 	return parsed
 }
 
-func TestMissingSlotAccountAndEmptySlotTableAreRejected(t *testing.T) {
+func TestMissingSlotAccountRejectedAndEmptySlotTableAllowed(t *testing.T) {
 	f := newSlotFixture(t)
 	config := f.kernel.config
 	slot := config.Slots["slot-agy"]
@@ -489,8 +489,12 @@ func TestMissingSlotAccountAndEmptySlotTableAreRejected(t *testing.T) {
 	}
 	config = f.kernel.config
 	config.Slots = map[string]Slot{}
-	if err := validateConfig(config, f.kernel.token); err == nil || !strings.Contains(err.Error(), "at least one") {
-		t.Fatalf("empty slot table error=%v", err)
+	if err := validateConfig(config, f.kernel.token); err != nil {
+		t.Fatalf("empty slot table must support removing the last slot: %v", err)
+	}
+	config.Slots = nil
+	if err := validateConfig(config, f.kernel.token); err == nil {
+		t.Fatal("missing slots object must be rejected")
 	}
 }
 

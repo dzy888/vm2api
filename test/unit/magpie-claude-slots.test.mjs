@@ -14,10 +14,11 @@ import {
 import { slotAllowsModel } from '../../src/lib/pool/slot-model-gate.mjs'
 import { getVm, listVms } from '../../src/lib/vm/vm-registry.mjs'
 
-function setup(project, manifest) {
+function setup(project, manifest, getMagpieSlotsService = undefined) {
   const response = {}
   const handle = createPanelHandler({
     cfg: { paths: { project }, vm: { id: null } },
+    getMagpieSlotsService,
     requireAuth(req) {
       req.apiKeyKind = 'master'
       req.panelRole = 'admin'
@@ -38,6 +39,36 @@ function setup(project, manifest) {
   })
   return { handle, response }
 }
+
+test('managed internal creation validates both backends without invoking HTTP', async (t) => {
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), 'magpie-direct-create-'))
+  t.after(() => fs.rmSync(project, { recursive: true, force: true }))
+  const { handle } = setup(project, {})
+  for (const backend of ['claude', 'agy-cli']) {
+    await assert.rejects(handle.createManagedSlot({ id: `direct-${backend}`, backend, model: `${backend}/model`, account: '' }), (error) => error.status === 400)
+  }
+  assert.deepEqual(listVms(project), [])
+})
+
+test('Magpie slots GET delegates to the injected service contract', async (t) => {
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), 'magpie-slots-service-'))
+  t.after(() => fs.rmSync(project, { recursive: true, force: true }))
+  const calls = []
+  const { handle, response } = setup(project, {}, () => ({
+    async listSlots(options) {
+      calls.push(options)
+      return [{ id: 'injected-slot', magpie_slot: 'injected-slot' }]
+    },
+  }))
+  await handle(
+    { method: 'GET', url: '/api/panel/vms/magpie-slots' },
+    {},
+    new URL('http://localhost/api/panel/vms/magpie-slots'),
+  )
+  assert.equal(response.status, 200)
+  assert.deepEqual(calls, [{ projectRoot: project, webLoginId: null }])
+  assert.deepEqual(response.body.data.items, [{ id: 'injected-slot', magpie_slot: 'injected-slot' }])
+})
 
 test('Magpie Claude sync reaches health and Anthropic inference over the configured Unix socket', async (t) => {
   const project = fs.mkdtempSync(path.join(os.tmpdir(), 'magpie-claude-slots-'))

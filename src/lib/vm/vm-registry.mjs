@@ -121,6 +121,8 @@ export function summarizeVm(vm, projectRoot = null, routing = null) {
     platform: kind.platform,
     family: kind.family,
     magpie_slot: vm.magpie_slot || null,
+    magpie_provider: vm.magpie_provider || vm.magpie_backend || null,
+    magpie_deleted: vm.magpie_deleted === true,
     magpie_account: vm.magpie_account || null,
     magpie_account_verified: vm.magpie_account_verified === true,
     ...(isManagedMagpieVm(vm)

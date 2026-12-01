@@ -85,23 +85,24 @@ type Envelope struct {
 }
 
 type Kernel struct {
-	config        Config
-	startedAt     time.Time
-	token         []byte
-	client        *http.Client
-	transport     *http.Transport
-	limiterMu     sync.Mutex
-	limiters      map[string]*upstreamLimiter
-	metrics       kernelMetrics
-	healthMu      sync.Mutex
-	healthCache   map[string]slotHealth
-	slotMetricsMu sync.Mutex
-	slotMetrics   map[string]*slotMetrics
-	egressMu      sync.Mutex
-	egressChecks  map[string]egressCheck
-	isolationMu   sync.Mutex
-	isolation     map[string]slotIsolation
-	managed       *managedAccount
+	config         Config
+	limiterVersion uint64
+	startedAt      time.Time
+	token          []byte
+	client         *http.Client
+	transport      *http.Transport
+	limiterMu      sync.Mutex
+	limiters       map[string]*upstreamLimiter
+	metrics        kernelMetrics
+	healthMu       sync.Mutex
+	healthCache    map[string]slotHealth
+	slotMetricsMu  sync.Mutex
+	slotMetrics    map[string]*slotMetrics
+	egressMu       sync.Mutex
+	egressChecks   map[string]egressCheck
+	isolationMu    sync.Mutex
+	isolation      map[string]slotIsolation
+	managed        *managedAccount
 }
 
 type slotIsolation struct {
@@ -144,10 +145,13 @@ type slotHealth struct {
 }
 
 type upstreamLimiter struct {
-	sem       chan struct{}
 	mu        sync.Mutex
 	requests  []time.Time
+	version   uint64
 	waiters   int
+	active    int
+	limit     int
+	changed   chan struct{}
 	next      time.Time
 	restUntil time.Time
 }
@@ -390,8 +394,8 @@ func validateConfig(config Config, token []byte) error {
 			return errors.New("metrics_addr host must be empty, an IP or 0.0.0.0")
 		}
 	}
-	if len(config.Slots) == 0 {
-		return errors.New("slots must contain at least one isolated Magpie slot")
+	if config.Slots == nil {
+		return errors.New("slots must be an object; an empty object is allowed for discovery")
 	}
 	if config.MetricsAddr == "" {
 		for id, slot := range config.Slots {
@@ -1061,11 +1065,12 @@ func (k *Kernel) proxyTurn(w http.ResponseWriter, r *http.Request, slotID string
 		writeError(w, http.StatusServiceUnavailable, "magpie_slot_key_unavailable", "isolated Magpie slot key is unavailable")
 		return
 	}
-	if err := k.acquireUpstream(ctx, limiterKey, settings); err != nil {
+	limiter, err := k.acquireUpstreamLimiter(ctx, limiterKey, settings)
+	if err != nil {
 		k.writeLimiterError(w, r, slotID, err)
 		return
 	}
-	defer k.releaseUpstream(limiterKey)
+	defer k.releaseLimiter(limiter)
 	started := time.Now()
 	requestID := envelope.RequestID
 	if len(requestID) > 128 {
@@ -1353,9 +1358,20 @@ func (k *Kernel) getLimiter(key string, settings limiterSettings) *upstreamLimit
 	k.limiterMu.Lock()
 	defer k.limiterMu.Unlock()
 	limiter := k.limiters[key]
-	if limiter == nil || cap(limiter.sem) != settings.maxConcurrency {
-		limiter = &upstreamLimiter{sem: make(chan struct{}, settings.maxConcurrency)}
+	if limiter == nil {
+		limiter = &upstreamLimiter{limit: settings.maxConcurrency, version: k.limiterVersion, changed: make(chan struct{})}
 		k.limiters[key] = limiter
+	} else {
+		limiter.mu.Lock()
+		if k.limiterVersion >= limiter.version {
+			if limiter.limit != settings.maxConcurrency {
+				limiter.limit = settings.maxConcurrency
+				close(limiter.changed)
+				limiter.changed = make(chan struct{})
+			}
+			limiter.version = k.limiterVersion
+		}
+		limiter.mu.Unlock()
 	}
 	return limiter
 }
@@ -1367,40 +1383,18 @@ func (k *Kernel) limiterFor(key string) *upstreamLimiter {
 }
 
 func (k *Kernel) acquireUpstream(ctx context.Context, key string, settings limiterSettings) error {
+	_, err := k.acquireUpstreamLimiter(ctx, key, settings)
+	return err
+}
+
+func (k *Kernel) acquireUpstreamLimiter(ctx context.Context, key string, settings limiterSettings) (*upstreamLimiter, error) {
 	limiter := k.getLimiter(key, settings)
-	select {
-	case limiter.sem <- struct{}{}:
-	default:
-		limiter.mu.Lock()
-		if limiter.waiters >= settings.queueLimit {
-			limiter.mu.Unlock()
-			return errQueueFull
-		}
-		limiter.waiters++
-		limiter.mu.Unlock()
-		k.metrics.queueWaits.Add(1)
-		timer := time.NewTimer(settings.queueWait)
-		defer timer.Stop()
-		select {
-		case limiter.sem <- struct{}{}:
-			limiter.mu.Lock()
-			limiter.waiters--
-			limiter.mu.Unlock()
-		case <-ctx.Done():
-			limiter.mu.Lock()
-			limiter.waiters--
-			limiter.mu.Unlock()
-			return ctx.Err()
-		case <-timer.C:
-			limiter.mu.Lock()
-			limiter.waiters--
-			limiter.mu.Unlock()
-			return context.DeadlineExceeded
-		}
+	if err := limiter.acquire(ctx, settings.queueLimit, settings.queueWait); err != nil {
+		return nil, err
 	}
 	if err := limiter.waitRest(ctx, settings.queueWait); err != nil {
-		k.releaseUpstream(key)
-		return err
+		k.releaseLimiter(limiter)
+		return nil, err
 	}
 	if settings.maxRPM > 0 {
 		deadline := time.Now().Add(settings.queueWait)
@@ -1424,15 +1418,15 @@ func (k *Kernel) acquireUpstream(ctx context.Context, key string, settings limit
 				wait = time.Millisecond
 			}
 			if time.Now().Add(wait).After(deadline) {
-				k.releaseUpstream(key)
-				return context.DeadlineExceeded
+				k.releaseLimiter(limiter)
+				return nil, context.DeadlineExceeded
 			}
 			timer := time.NewTimer(wait)
 			select {
 			case <-ctx.Done():
 				timer.Stop()
-				k.releaseUpstream(key)
-				return ctx.Err()
+				k.releaseLimiter(limiter)
+				return nil, ctx.Err()
 			case <-timer.C:
 			}
 		}
@@ -1451,13 +1445,13 @@ func (k *Kernel) acquireUpstream(ctx context.Context, key string, settings limit
 			select {
 			case <-ctx.Done():
 				timer.Stop()
-				k.releaseUpstream(key)
-				return ctx.Err()
+				k.releaseLimiter(limiter)
+				return nil, ctx.Err()
 			case <-timer.C:
 			}
 		}
 	}
-	return nil
+	return limiter, nil
 }
 
 // waitRest waits for a resting upstream account, bounded by the queue wait.
@@ -1529,24 +1523,69 @@ func retryAfterHeader(response *http.Response) time.Duration {
 	return time.Duration(seconds) * time.Second
 }
 
+func (l *upstreamLimiter) acquire(ctx context.Context, queueLimit int, queueWait time.Duration) error {
+	l.mu.Lock()
+	if l.active < l.limit {
+		l.active++
+		l.mu.Unlock()
+		return nil
+	}
+	if l.waiters >= queueLimit {
+		l.mu.Unlock()
+		return errQueueFull
+	}
+	l.waiters++
+	changed := l.changed
+	l.mu.Unlock()
+	timer := time.NewTimer(queueWait)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			l.mu.Lock()
+			l.waiters--
+			l.mu.Unlock()
+			return ctx.Err()
+		case <-timer.C:
+			l.mu.Lock()
+			l.waiters--
+			l.mu.Unlock()
+			return context.DeadlineExceeded
+		case <-changed:
+			l.mu.Lock()
+			if l.active < l.limit {
+				l.active++
+				l.waiters--
+				l.mu.Unlock()
+				return nil
+			}
+			changed = l.changed
+			l.mu.Unlock()
+		}
+	}
+}
+
 func (k *Kernel) releaseUpstream(key string) {
-	limiter := k.limiterFor(key)
+	k.releaseLimiter(k.limiterFor(key))
+}
+
+func (k *Kernel) releaseLimiter(limiter *upstreamLimiter) {
 	if limiter == nil {
 		return
 	}
 	limiter.mu.Lock()
+	limiter.active--
+	if limiter.active < 0 {
+		limiter.active = 0
+	}
+	close(limiter.changed)
+	limiter.changed = make(chan struct{})
 	waiters := limiter.waiters
 	limiter.mu.Unlock()
 	if waiters > 0 {
-		// Stagger the slot freed under contention so the next turns do not
-		// leave in one burst.
 		if jitter := rand.N(80 * time.Millisecond); jitter > 0 {
 			time.Sleep(jitter)
 		}
-	}
-	select {
-	case <-limiter.sem:
-	default:
 	}
 }
 

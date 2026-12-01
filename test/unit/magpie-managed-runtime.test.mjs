@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
+import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
-import { managedMagpiePaths, prepareManagedMagpie, retireLegacyMagpieSlot } from '../../src/lib/vm/magpie-managed.mjs'
+import { managedMagpieConfig, managedMagpieMountArgs, managedMagpiePaths, prepareManagedAgyArtifacts, prepareManagedMagpie, retireLegacyMagpieSlot, validateManagedMagpieDependencies, waitManagedMagpie } from '../../src/lib/vm/magpie-managed.mjs'
 import { magpieProxyFingerprint } from '../../src/lib/vm/magpie-egress.mjs'
 import { getVm, recordManagedMagpieVerification } from '../../src/lib/vm/vm-registry.mjs'
 import test from 'node:test'
@@ -23,6 +24,92 @@ const managedVm = () => ({
     worker_socket: '/srv/vms/magpie-managed-1/run/worker.sock',
     worker_token_file: '/srv/vms/magpie-managed-1/run/internal.token',
   },
+})
+
+test('managed Magpie config selects backend from explicit field or model prefix', () => {
+  assert.equal(managedMagpieConfig({ id: 'slot-a', magpie_backend: 'agy-cli', magpie_model: 'agy-cli/gemini-4-flash' }).slots['slot-a'].backend, 'agy-cli')
+  assert.equal(managedMagpieConfig({ id: 'slot-c', magpie_model: 'claude/sonnet' }).slots['slot-c'].backend, 'claude')
+  assert.equal(managedMagpieConfig({ id: 'slot-p', magpie_provider: 'agy-cli', magpie_model: 'agy-cli/gemini-4-flash' }).slots['slot-p'].backend, 'agy-cli')
+  assert.throws(() => managedMagpieConfig({ id: 'slot-x', magpie_backend: 'claude', magpie_model: 'agy-cli/gemini-4-flash' }), /match the model prefix/)
+})
+
+test('managed concurrency and RPM settings reach the generated kernel slot', () => {
+  for (const backend of ['claude', 'agy-cli']) {
+    const config = managedMagpieConfig({ id: 'slot-limit', magpie_backend: backend, magpie_model: `${backend}/model`, magpie_max_concurrency: 7, magpie_max_rpm: 42 })
+    assert.equal(config.slots['slot-limit'].max_concurrency, 7)
+    assert.equal(config.slots['slot-limit'].max_rpm, 42)
+  }
+})
+
+test('managed agy-cli artifacts are copied into the isolated slot directory', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'magpie-agy-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const paths = managedMagpiePaths(root, 'slot-agy')
+  fs.mkdirSync(paths.dir, { recursive: true })
+  const binary = path.join(root, 'agy-source')
+  const auth = path.join(root, 'auth.json')
+  fs.writeFileSync(binary, 'agy binary', { mode: 0o755 })
+  const credential = { token: { access_token: 'access', refresh_token: 'refresh', expiry: '2099-01-01T00:00:00Z' } }
+  fs.writeFileSync(auth, JSON.stringify(credential), { mode: 0o600 })
+  prepareManagedAgyArtifacts(paths, { binary, authFile: auth })
+  assert.equal(fs.readFileSync(path.join(paths.dir, 'agy'), 'utf8'), 'agy binary')
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(paths.dir, 'agy-oauth.json'), 'utf8')), credential)
+  assert.equal(fs.statSync(path.join(paths.dir, 'agy-oauth.json')).mode & 0o777, 0o400)
+  fs.chmodSync(path.join(paths.dir, 'agy-oauth.json'), 0o644)
+  prepareManagedAgyArtifacts(paths, { binary, authFile: auth })
+  assert.equal(fs.statSync(path.join(paths.dir, 'agy-oauth.json')).mode & 0o777, 0o400)
+})
+
+test('managed agy-cli dependency validation returns stable codes without throwing', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'magpie-agy-validation-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const binary = path.join(root, 'agy')
+  const auth = path.join(root, 'auth.json')
+  const vm = { id: 'slot-agy', magpie_backend: 'agy-cli', magpie_model: 'agy-cli/gemini' }
+  assert.equal(validateManagedMagpieDependencies(vm, { binary, authFile: auth }).code, 'magpie_agy_binary_invalid')
+  assert.equal(validateManagedMagpieDependencies(vm, {}).code, 'magpie_agy_binary_missing')
+  fs.writeFileSync(binary, 'agy', { mode: 0o755 })
+  assert.equal(validateManagedMagpieDependencies(vm, { binary }).code, 'magpie_agy_auth_missing')
+  fs.writeFileSync(binary, 'agy', { mode: 0o644 })
+  assert.equal(validateManagedMagpieDependencies(vm, { binary, authFile: auth }).code, 'magpie_agy_binary_invalid')
+  fs.chmodSync(binary, 0o755)
+  assert.equal(validateManagedMagpieDependencies(vm, { binary, authFile: auth }).code, 'magpie_agy_auth_invalid')
+  fs.writeFileSync(auth, '{invalid')
+  assert.equal(validateManagedMagpieDependencies(vm, { binary, authFile: auth }).code, 'magpie_agy_auth_invalid')
+  fs.writeFileSync(auth, JSON.stringify({ token: { access_token: 'a', refresh_token: 'r', expiry: '2099-01-01T00:00:00Z' } }))
+  assert.deepEqual(validateManagedMagpieDependencies(vm, { binary, authFile: auth }), { ok: true })
+})
+
+test('managed Magpie readiness classifies socket and gateway failures without response bodies', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'magpie-readiness-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const paths = managedMagpiePaths(root, 'slot-health')
+  fs.mkdirSync(paths.dir, { recursive: true })
+  fs.writeFileSync(paths.token, 'a'.repeat(64))
+  const absent = await waitManagedMagpie(paths, 'slot-health', { timeoutMs: 10, requestTimeoutMs: 5, retryDelayMs: 1 })
+  assert.equal(absent.code, 'magpie_socket_absent')
+
+  const server = await new Promise((resolve) => {
+    const instance = http.createServer((req, res) => {
+      res.writeHead(503)
+      res.end('sensitive-token-body')
+    })
+    instance.listen(paths.socket, () => resolve(instance))
+  })
+  t.after(() => server.close())
+  const unhealthy = await waitManagedMagpie(paths, 'slot-health', { timeoutMs: 100, requestTimeoutMs: 50, retryDelayMs: 1 })
+  assert.equal(unhealthy.code, 'magpie_gateway_unhealthy')
+  assert.doesNotMatch(unhealthy.error, /sensitive-token-body/)
+})
+
+test('managed agy-cli mount uses the real executable and isolated OAuth file paths', () => {
+  const paths = managedMagpiePaths('/srv/project', 'slot-agy')
+  assert.deepEqual(managedMagpieMountArgs(paths, (value) => value, 'agy-cli'), [
+    '-v', `${paths.dir}:/run/kin/adapter:ro`, '-v', `${paths.stateDir}:/run/kin/adapter-state`,
+    '--mount', `type=bind,source=${path.join(paths.dir, 'agy')},target=/usr/local/bin/agy,readonly`,
+    '--mount', `type=bind,source=${path.join(paths.dir, 'agy-oauth.json')},target=/config/home/.gemini/antigravity-cli/antigravity-oauth-token,readonly`,
+  ])
+  assert.throws(() => managedMagpieConfig({ id: 'slot-x', magpie_backend: 'agy-cli', magpie_model: 'claude/sonnet' }), /match the model prefix/)
 })
 
 test('managed Magpie runtime starts Magpie and retains adapter socket metadata', () => {

@@ -232,7 +232,11 @@ export function authorizePanelRoute(method, path, role) {
   if (/^\/api\/panel\/vms\/[^/]+\/migration(?:\/|$)/.test(p)) {
     return { ok: false, role: r, code: 'forbidden', message: '只有管理员可以迁移槽位' }
   }
-  if (p === '/api/panel/vms/magpie-slots') {
+  if (
+    p === '/api/panel/vms/magpie-slots' ||
+    p === '/api/panel/magpie/slots' ||
+    /^\/api\/panel\/magpie\/slots(?:\/[^/]+(?:\/(?:probe|reload|recalibrate|repair|login|schedulable|start|stop|reset|disable|enable|concurrency))?)?$/.test(p)
+  ) {
     return { ok: false, role: r, code: 'forbidden', message: '只有管理员可以管理 Magpie 槽位' }
   }
 

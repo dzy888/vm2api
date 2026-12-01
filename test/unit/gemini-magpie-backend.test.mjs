@@ -33,6 +33,8 @@ test('Gemini slot stores a Magpie backend/model route and resets to native', () 
   })
   assert.equal(prefs.resolved('env-a').inference_backend, 'claude')
   assert.equal(prefs.resolved('env-a').magpie_model, 'claude/claude-sonnet-5-5')
+  prefs.patch('env-a', { magpie_slot_id: 'slot-01' })
+  assert.equal(prefs.resolved('env-a').magpie_slot_id, 'slot-01')
 
   prefs.patch('env-a', { inference_backend: 'native', magpie_model: null })
   assert.equal(prefs.resolved('env-a').inference_backend, 'native')
@@ -72,6 +74,7 @@ test('Gemini scheduler forwards each slot Magpie backend/model to the host', asy
   slotPrefs.patch('env-magpie', {
     inference_backend: 'claude',
     magpie_model: 'claude/claude-sonnet-5-5',
+    magpie_slot_id: 'magpie-slot-7',
   })
   let inferenceRequest = null
   const scheduler = createGeminiScheduler({
@@ -118,9 +121,38 @@ test('Gemini scheduler forwards each slot Magpie backend/model to the host', asy
   assert.equal(inferenceRequest.id, 'env-magpie')
   assert.equal(inferenceRequest.magpie_backend, 'claude')
   assert.equal(inferenceRequest.magpie_model, 'claude/claude-sonnet-5-5')
+  assert.equal(inferenceRequest.magpie_slot_id, 'magpie-slot-7')
   // The kernel's slot config is the source of truth for account and key.
   assert.equal(inferenceRequest.magpie_account, undefined)
   assert.equal(inferenceRequest.magpie_key_id, undefined)
+})
+
+test('Magpie catalog rechecks bound slot eligibility without requiring a panel refresh', async () => {
+  const slotPrefs = createGeminiSlotPrefs()
+  slotPrefs.patch('env-magpie', { inference_backend: 'agy-cli', magpie_model: 'agy-cli/gemini-4-flash', magpie_slot_id: 'bound-slot', schedulable: true })
+  let slots = [{ id: 'bound-slot', backend: 'agy-cli', model: 'agy-cli/gemini-4-flash', status: 'running', schedulable: true }]
+  let unavailable = false
+  const scheduler = createGeminiScheduler({
+    schedulerRuntime: createMockSchedulerRuntime(),
+    slotPrefs,
+    getMagpieSlotsService: () => ({ list: async () => { if (unavailable) throw new Error('socket unavailable'); return { slots } } }),
+    callHost: async () => ({ payload_state: 'installed', environments: [{ id: 'env-magpie', auth_method: 'oauth', models_discovered: true, models: ['gemini-4-neon'] }] }),
+  })
+  assert.equal((await scheduler.catalog()).accounts.length, 1)
+  for (const status of ['missing', 'drift', 'unregistered']) {
+    slots[0].status = status
+    assert.equal((await scheduler.catalog()).accounts.length, 0, status)
+  }
+  slots[0].status = 'running'
+  slots[0].schedulable = false
+  assert.equal((await scheduler.catalog()).accounts.length, 0)
+  slots[0].schedulable = true
+  slots[0].backend = 'claude'
+  assert.equal((await scheduler.catalog()).accounts.length, 0)
+  slots = []
+  assert.equal((await scheduler.catalog()).accounts.length, 0)
+  unavailable = true
+  assert.equal((await scheduler.catalog()).accounts.length, 0)
 })
 
 test('Magpie slot key failure fails over to a compatible slot without account cooldown', async () => {

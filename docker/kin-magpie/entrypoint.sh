@@ -4,20 +4,44 @@ umask 077
 export DISABLE_AUTOUPDATER=1 DISABLE_TELEMETRY=1 DISABLE_ERROR_REPORTING=1 DO_NOT_TRACK=1
 unset CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC
 export PATH=/usr/local/bin:/usr/bin:/bin
-if ! test -x /usr/local/bin/claude; then
-  echo 'Claude Code CLI missing from Magpie slot image' >&2
-  exit 1
-fi
-version=$(/usr/local/bin/claude --version)
-if [ "${version%% *}" != "${VM2API_CLAUDE_CODE_VERSION:?}" ]; then
-  echo 'Claude Code CLI version differs from the image pin' >&2
-  exit 1
-fi
+backend=${MAGPIE_BACKEND:-claude}
+case "$backend" in
+  claude)
+    if ! test -x /usr/local/bin/claude; then
+      echo 'Claude Code CLI missing from Magpie slot image' >&2
+      exit 1
+    fi
+    version=$(/usr/local/bin/claude --version)
+    if [ "${version%% *}" != "${VM2API_CLAUDE_CODE_VERSION:?}" ]; then
+      echo 'Claude Code CLI version differs from the image pin' >&2
+      exit 1
+    fi
+    cli=/usr/local/bin/claude
+    cli_label=Claude
+    ;;
+  agy-cli)
+    if ! test -x /usr/local/bin/agy; then
+      echo 'Managed agy-cli requires a configured executable /usr/local/bin/agy' >&2
+      exit 1
+    fi
+    auth_file="$HOME/.gemini/antigravity-cli/antigravity-oauth-token"
+    if ! jq -e '.token | (.access_token | strings | length > 0) and (.refresh_token | strings | length > 0) and (.expiry | strings | length > 0)' "$auth_file" >/dev/null 2>&1; then
+      echo 'Managed agy-cli requires a valid Antigravity OAuth token file' >&2
+      exit 1
+    fi
+    cli=/usr/local/bin/agy
+    cli_label=agy
+    ;;
+  *)
+    echo "Unsupported managed Magpie backend: $backend" >&2
+    exit 1
+    ;;
+esac
 test -d "${TMPDIR:?}" && test -w "$TMPDIR"
 mkdir -p "${CLAUDE_CODE_TMPDIR:?}" "$HOME" "$XDG_CACHE_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME"
 test -w "$CLAUDE_CODE_TMPDIR"
 cd "$HOME"
-if ! magpie claude-code | awk '$2 == "Claude" && $3 == "Code" && $4 == "/usr/local/bin/claude" { found=1 } END { exit !found }'; then
+if [ "$backend" = claude ] && ! magpie claude-code | awk '$2 == "Claude" && $3 == "Code" && $4 == "/usr/local/bin/claude" { found=1 } END { exit !found }'; then
   echo 'Magpie did not select the pinned Claude Code binary' >&2
   exit 1
 fi

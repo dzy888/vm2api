@@ -14,23 +14,112 @@ import (
 	"testing"
 )
 
+func TestManagedSlotReloadPreservesLastValidRegistration(t *testing.T) {
+	t.Setenv("HTTP_PROXY", "")
+	t.Setenv("HTTPS_PROXY", "")
+	t.Setenv("ALL_PROXY", "")
+	t.Setenv("http_proxy", "")
+	t.Setenv("https_proxy", "")
+	t.Setenv("all_proxy", "")
+
+	token := []byte("only-slot-A-internal-token")
+	dir := t.TempDir()
+	stateDir := t.TempDir()
+	configPath := filepath.Join(dir, "test.json")
+	config := Config{
+		Socket:                  filepath.Join(stateDir, "adapter.sock"),
+		InternalTokenFile:       filepath.Join(dir, "internal.token"),
+		FirstByteTimeoutSecond:  2,
+		StreamIdleTimeoutSecond: 2,
+		QueueWaitSecond:         1,
+		DefaultMaxConcurrency:   2,
+		DefaultMaxRPM:           30,
+		DefaultQueueLimit:       2,
+		Slots: map[string]Slot{
+			"test": {BaseURL: "http://127.0.0.1:3425", APIKeyFile: filepath.Join(dir, "key"), Backend: "claude", Model: "claude/sonnet", Account: "one@example.test"},
+		},
+	}
+	writeConfig := func() {
+		t.Helper()
+		for path, value := range map[string]string{
+			config.InternalTokenFile:        string(token),
+			config.Slots["test"].APIKeyFile: "gateway-key",
+		} {
+			if err := os.WriteFile(path, []byte(value+"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		raw, err := json.Marshal(config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(configPath, raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeConfig()
+	adapter := &managedAdapter{dir: dir, stateDir: stateDir, id: "test", token: token}
+	first, err := adapter.slot("test")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.WriteFile(configPath, []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := adapter.slot("test"); err == nil {
+		t.Fatal("invalid replacement config was accepted")
+	}
+	if adapter.registration.kernel != first {
+		t.Fatal("invalid replacement discarded the last valid kernel")
+	}
+
+	config.Slots["test"] = Slot{BaseURL: "http://127.0.0.1:3425", APIKeyFile: config.Slots["test"].APIKeyFile, Backend: "claude", Model: "claude/sonnet-5", Account: "one@example.test"}
+	writeConfig()
+	second, err := adapter.slot("test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second == first || second.config.Slots["test"].Model != "claude/sonnet-5" {
+		t.Fatalf("replacement was not installed: kernel=%p model=%q", second, second.config.Slots["test"].Model)
+	}
+
+	var wg sync.WaitGroup
+	for range 32 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 20 {
+				kernel, err := adapter.slot("test")
+				if err != nil || kernel != second {
+					t.Errorf("concurrent reload returned kernel=%p err=%v, want %p", kernel, err, second)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+}
+
 func TestManagedAccountVerification(t *testing.T) {
 	for _, tc := range []struct {
-		name, account, model, masked, want, proxy string
-		second, bound, wrongBinding               bool
-		storedPin                                 string
+		name, backend, account, model, masked, want, proxy string
+		second, bound, wrongBinding                        bool
+		storedPin                                          string
 	}{
-		{name: "already bound", account: "one@example.test", model: "sonnet", masked: "…de-key", bound: true},
-		{name: "bind on login", account: "one@example.test", model: "sonnet", masked: "…de-key"},
-		{name: "repaired stale pin", account: "one@example.test", model: "sonnet", masked: "…de-key", bound: true, storedPin: "claude/previous-id"},
-		{name: "repaired damaged pin", account: "one@example.test", model: "sonnet", masked: "…de-key", bound: true, storedPin: "{truncated"},
-		{name: "signed out", want: "sign in"},
-		{name: "wrong account", account: "other@example.test", want: "exactly one enabled account"},
-		{name: "multiple enabled accounts", account: "one@example.test", second: true, want: "exactly one enabled account"},
-		{name: "missing model", account: "one@example.test", model: "other", want: "model is unavailable"},
-		{name: "non-direct proxy", account: "one@example.test", model: "sonnet", proxy: "socks5://127.0.0.1:4242", want: "direct account egress"},
-		{name: "drifted binding", account: "one@example.test", model: "sonnet", masked: "…de-key", wrongBinding: true, want: "binding has drifted"},
-		{name: "drifted key", account: "one@example.test", model: "sonnet", masked: "…wrong", want: "key is missing"},
+		{name: "already bound", backend: "claude", account: "one@example.test", model: "sonnet", masked: "…de-key", bound: true},
+		{name: "agy-cli backend pin", backend: "agy-cli", account: "one@example.test", model: "sonnet", masked: "…de-key", bound: true},
+		{name: "backend model mismatch", backend: "agy-cli", account: "one@example.test", model: "sonnet", masked: "…de-key", want: "model prefix does not match"},
+		{name: "bind on login", backend: "claude", account: "one@example.test", model: "sonnet", masked: "…de-key"},
+		{name: "repaired stale pin", backend: "claude", account: "one@example.test", model: "sonnet", masked: "…de-key", bound: true, storedPin: "claude/previous-id"},
+		{name: "repaired damaged pin", backend: "claude", account: "one@example.test", model: "sonnet", masked: "…de-key", bound: true, storedPin: "{truncated"},
+		{name: "signed out", backend: "claude", want: "sign in"},
+		{name: "wrong account", backend: "claude", account: "other@example.test", want: "exactly one enabled account"},
+		{name: "multiple enabled accounts", backend: "claude", account: "one@example.test", second: true, want: "exactly one enabled account"},
+		{name: "missing model", backend: "claude", account: "one@example.test", model: "other", want: "model is unavailable"},
+		{name: "non-direct proxy", backend: "claude", account: "one@example.test", model: "sonnet", proxy: "socks5://127.0.0.1:4242", want: "direct account egress"},
+		{name: "drifted binding", backend: "claude", account: "one@example.test", model: "sonnet", masked: "…de-key", wrongBinding: true, want: "binding has drifted"},
+		{name: "drifted key", backend: "claude", account: "one@example.test", model: "sonnet", masked: "…wrong", want: "key is missing"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			for _, key := range []string{"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"} {
@@ -43,10 +132,23 @@ func TestManagedAccountVerification(t *testing.T) {
 			if tc.bound {
 				proxy = "direct"
 			}
-			const pin = "claude/opaque-id"
+			backend := tc.backend
+			if backend == "" {
+				backend = "claude"
+			}
+			pin := backend + "/opaque-id"
+			const claudePin = "claude/opaque-id"
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if strings.HasPrefix(r.URL.Path, "/v1beta/models/") {
+					if backend != "agy-cli" || r.Header.Get("X-Goog-Api-Key") != "claude-key" || r.Header.Get("X-Magpie-Account") != pin {
+						http.Error(w, "inference used an unverified agy account", http.StatusBadRequest)
+						return
+					}
+					writeJSON(w, 200, map[string]any{"candidates": []any{map[string]any{"content": map[string]any{"parts": []any{map[string]string{"text": "ok"}}}, "finishReason": "STOP"}}})
+					return
+				}
 				if r.URL.Path == "/v1/messages" {
-					if r.Header.Get("Authorization") != "Bearer claude-key" || r.Header.Get("X-Magpie-Account") != pin {
+					if backend != "claude" || r.Header.Get("Authorization") != "Bearer claude-key" || r.Header.Get("X-Magpie-Account") != claudePin {
 						http.Error(w, "inference used an unverified account", http.StatusBadRequest)
 						return
 					}
@@ -70,7 +172,7 @@ func TestManagedAccountVerification(t *testing.T) {
 						logins = append(logins, map[string]any{"user": "second@example.test", "on": true})
 					}
 					writeJSON(w, 200, map[string]any{"providers": []any{map[string]any{
-						"id": "claude", "account": map[string]any{"user": tc.account, "logins": logins},
+						"id": backend, "account": map[string]any{"user": tc.account, "logins": logins},
 						"models": []any{map[string]any{"id": tc.model}},
 						"accountProxies": map[string]string{"one@example.test": func() string {
 							if proxyWrites.Load() > 0 {
@@ -88,18 +190,18 @@ func TestManagedAccountVerification(t *testing.T) {
 						accounts = []string{pin}
 					}
 					if tc.wrongBinding {
-						accounts = []string{"claude/wrong-pin"}
+						accounts = []string{backend + "/wrong-pin"}
 					}
 					writeJSON(w, 200, map[string]any{
-						"keys":         []any{map[string]any{"id": "key-id", "name": "vm2api-slot", "masked": tc.masked, "models": []string{"claude/sonnet"}, "accounts": accounts}},
-						"accountNames": map[string]string{pin: "claude/one@example.test"},
+						"keys":         []any{map[string]any{"id": "key-id", "name": "vm2api-slot", "masked": tc.masked, "models": []string{backend + "/sonnet"}, "accounts": accounts}},
+						"accountNames": map[string]string{pin: backend + "/one@example.test"},
 					})
 				case "/v1/magpie/admin/gateway-keys/accounts-key":
 					var payload struct {
 						Key      string
 						Accounts []string
 					}
-					if json.NewDecoder(r.Body).Decode(&payload) != nil || payload.Key != "key-id" || !slices.Equal(payload.Accounts, []string{"claude/one@example.test"}) {
+					if json.NewDecoder(r.Body).Decode(&payload) != nil || payload.Key != "key-id" || !slices.Equal(payload.Accounts, []string{backend + "/one@example.test"}) {
 						http.Error(w, "invalid account binding", 400)
 						return
 					}
@@ -112,7 +214,12 @@ func TestManagedAccountVerification(t *testing.T) {
 			t.Cleanup(srv.Close)
 			token := []byte("only-slot-A-internal-token")
 			kernel, err := newKernel(applyDefaults(Config{Slots: map[string]Slot{"test": {
-				BaseURL: srv.URL, baseURL: mustURL(t, srv.URL), Backend: "claude", Model: "claude/sonnet", Account: "one@example.test",
+				BaseURL: srv.URL, baseURL: mustURL(t, srv.URL), Backend: backend, Model: func() string {
+					if tc.name == "backend model mismatch" {
+						return "claude/sonnet"
+					}
+					return backend + "/sonnet"
+				}(), Account: "one@example.test",
 				apiKey: []byte("claude-key"), adminKey: []byte("admin-secret"),
 			}}}), token)
 			if err != nil {
@@ -140,7 +247,11 @@ func TestManagedAccountVerification(t *testing.T) {
 				if method == http.MethodPost {
 					url = "/internal/v1/messages"
 				}
-				req := httptest.NewRequest(method, url, strings.NewReader(`{"body":{"messages":[{"role":"user","content":"test"}]}}`))
+				body := `{"body":{"messages":[{"role":"user","content":"test"}]}}`
+				if backend == "agy-cli" {
+					body = `{"body":{"contents":[{"role":"user","parts":[{"text":"test"}]}]}}`
+				}
+				req := httptest.NewRequest(method, url, strings.NewReader(body))
 				req.Header.Set("X-Kin-Internal-Token", key)
 				req.Header.Set("X-Craggemini-Account", id)
 				req.Header.Set("X-Magpie-Account", account)

@@ -109,8 +109,6 @@ export function isMagpieRuntimeSlot(vm) {
   return (
     typeof vm?.magpie_slot === 'string' &&
     /^[A-Za-z0-9_-]{1,80}$/.test(vm.magpie_slot) &&
-    typeof vm?.magpie_account === 'string' &&
-    !!vm.magpie_account.trim() &&
     typeof vm?.runtime?.worker_socket === 'string' &&
     vm.runtime.worker_socket.startsWith('/') &&
     typeof vm?.runtime?.worker_token_file === 'string' &&
@@ -121,7 +119,29 @@ export function isMagpieRuntimeSlot(vm) {
 export function evaluateSlotGate(vm) {
   if (isCodexVm(vm)) return { ok: false, reason: 'codex_vm' }
   const magpieRuntime = isMagpieRuntimeSlot(vm)
-  if (magpieRuntime && !isManagedMagpieVm(vm)) return { ok: false, reason: 'magpie_legacy_runtime_disabled' }
+  const backend = String(vm?.magpie_backend || vm?.magpie_provider || '').trim().toLowerCase()
+  const mode = vm?.managed === true ? 'managed' : vm?.managed === false ? 'external' : ''
+  const magpieManaged = magpieRuntime && isManagedMagpieVm(vm)
+  const magpieExternal = magpieRuntime && mode === 'external' && ['claude', 'agy-cli'].includes(backend)
+  const registryStatus = String(vm?.magpie_registry_status || '')
+  if (magpieRuntime && ['missing', 'drift', 'unregistered'].includes(registryStatus)) {
+    return { ok: false, reason: `magpie_slot_${registryStatus}` }
+  }
+  const legacyExternalGemini = magpieExternal && backend === 'agy-cli' && vm.magpie_source === 'manifest' && vm.magpie_account_verified === true && vm.magpie_gemini_binding_verified === true
+  const legacyRuntime = magpieRuntime && !magpieManaged && !magpieExternal && !legacyExternalGemini
+  if (magpieRuntime && !magpieManaged && !magpieExternal && !legacyExternalGemini) return { ok: false, reason: 'magpie_legacy_runtime_disabled' }
+  if (magpieExternal && !legacyExternalGemini) {
+    if (typeof vm.magpie_account !== 'string' || !vm.magpie_account.trim()) return { ok: false, reason: 'magpie_legacy_runtime_disabled' }
+    if (registryStatus === 'missing') return { ok: false, reason: 'magpie_slot_missing' }
+    if (registryStatus === 'drift') return { ok: false, reason: 'magpie_slot_drift' }
+    if (registryStatus === 'unregistered') return { ok: false, reason: 'magpie_slot_unregistered' }
+    if (registryStatus !== 'registered') return { ok: false, reason: 'magpie_slot_unregistered' }
+    if (vm.magpie_account_verified !== true) return { ok: false, reason: 'magpie_account_unverified' }
+    if (vm.magpie_egress_verified !== true || !vm.magpie_egress_calibrated_at || !vm.magpie_egress_proxy_sha256 || vm.magpie_egress_proxy_sha256 !== vm.proxy_sha256) {
+      return { ok: false, reason: 'magpie_egress_unverified' }
+    }
+  }
+  if (legacyRuntime) return { ok: false, reason: 'magpie_legacy_runtime_disabled' }
   const blocked = proxyBlockedReason(vm?.proxy)
   if (blocked) return { ok: false, reason: blocked }
   const oauthProjection = /^oauth_/.test(String(vm?.schedule_disabled_reason || ''))
@@ -129,10 +149,10 @@ export function evaluateSlotGate(vm) {
     if (!oauthProjection) return { ok: false, reason: 'vm_unschedulable' }
   }
   if (!vmHasClaudeCredential(vm) && !oauthProjection && !magpieRuntime) return { ok: false, reason: 'no_credential' }
-  if ((!magpieRuntime || isManagedMagpieVm(vm)) && !slotHasBoundProxy(vm))
+  if ((!magpieRuntime || magpieManaged || (magpieExternal && !legacyExternalGemini)) && !slotHasBoundProxy(vm))
     return { ok: false, reason: 'proxy_required' }
-  if (isManagedMagpieVm(vm) && !magpieEgressReady(vm)) return { ok: false, reason: 'magpie_egress_unverified' }
-  if (isManagedMagpieVm(vm) && vm.magpie_account_verified !== true) return { ok: false, reason: 'no_credential' }
+  if (magpieManaged && !magpieEgressReady(vm)) return { ok: false, reason: 'magpie_egress_unverified' }
+  if (magpieManaged && vm.magpie_account_verified !== true) return { ok: false, reason: 'no_credential' }
   return { ok: true }
 }
 

@@ -183,6 +183,68 @@ test('Gemini panel API enriches list with usage/health/inflight and serves healt
   assert.equal(billing.window_7d.requests, 2)
 })
 
+test('Gemini environment creation binds compatible Magpie slots and reports missing or mismatched slots', async () => {
+  const slotPrefs = createGeminiSlotPrefs()
+  const calls = []
+  let nextEnvId = 0
+  let slots = [{ id: 'slot-01', provider: 'claude', model: 'claude/claude-sonnet-5-5' }]
+  const handler = createGeminiPanelHandler({
+    json: (_res, status, body) => {
+      _res.status = status
+      _res.body = body
+    },
+    readBody: async (req) => req.body,
+    proxyPool: () => ({
+      snapshot: () => ({ proxies: [{ id: 'px-01', enabled: true, status: 'ok', owner_user_id: null }] }),
+      getProxyByIdWithAuth: () => ({ url: 'socks5://192.0.2.10:1080' }),
+    }),
+    callHost: async (op, payload) => {
+      calls.push({ op, payload })
+      if (op === 'create') return { id: `gem-bound-${++nextEnvId}`, proxy_id: payload.proxy_id, auth_state: 'authorized' }
+      if (op === 'delete') return { deleted: true }
+      throw new Error(`unexpected host op ${op}`)
+    },
+    geminiSlotPrefs: slotPrefs,
+    getMagpieSlotsService: { list: async () => slots },
+  })
+  const call = async (body) => {
+    const res = makeRes()
+    const pathname = '/api/panel/gemini/environments'
+    await handler({ ...makeReq('POST', pathname), body }, res, pathname)
+    return res
+  }
+  const base = {
+    name: 'bound', proxy_id: 'px-01', inference_backend: 'claude',
+    magpie_model: 'claude/claude-sonnet-5-5', magpie_slot_id: 'slot-01',
+  }
+  const bound = await call(base)
+  assert.equal(bound.status, 200)
+  assert.equal(slotPrefs.resolved('gem-bound-1').magpie_slot_id, 'slot-01')
+  assert.equal(slotPrefs.resolved('gem-bound-1').schedulable, true)
+
+  slots = []
+  const missing = await call(base)
+  assert.equal(missing.status, 404)
+  assert.equal(missing.body.error.code, 'magpie_slot_missing')
+  assert.equal(calls.filter((item) => item.op === 'create').length, 1)
+
+  slots = [{ id: 'slot-01', provider: 'agy-cli', model: 'agy-cli/gemini-4-flash' }]
+  const mismatch = await call(base)
+  assert.equal(mismatch.status, 400)
+  assert.equal(mismatch.body.error.code, 'magpie_slot_mismatch')
+  assert.equal(calls.filter((item) => item.op === 'create').length, 1)
+
+  const { magpie_slot_id: _omittedSlotId, ...withoutSlotIdBody } = base
+  const withoutSlotId = await call(withoutSlotIdBody)
+  assert.equal(withoutSlotId.status, 200)
+  assert.equal(slotPrefs.resolved(`gem-bound-${nextEnvId}`).inference_backend, 'claude')
+  assert.equal(slotPrefs.resolved(`gem-bound-${nextEnvId}`).magpie_model, 'claude/claude-sonnet-5-5')
+  assert.equal(slotPrefs.resolved(`gem-bound-${nextEnvId}`).magpie_slot_id, null)
+  assert.equal(slotPrefs.resolved(`gem-bound-${nextEnvId}`).schedulable, false)
+  assert.equal(withoutSlotId.body.data.magpie_slot_status, 'missing')
+  assert.equal(withoutSlotId.body.data.magpie_slot_action, 'bind_magpie_slot')
+})
+
 test('Gemini panel supports schedulable, prefs, recover, and owner with scheduler integration', async () => {
   const settingsMap = new Map()
   const slotPrefs = createGeminiSlotPrefs({
@@ -280,6 +342,19 @@ test('Gemini panel supports schedulable, prefs, recover, and owner with schedule
   const onRes = await call('POST', '/api/panel/gemini/environments/gem-01/schedulable', { schedulable: true })
   assert.equal(onRes.status, 200)
   assert.equal((await geminiScheduler.catalog()).accounts.length, 1)
+  slotPrefs.patch('gem-01', {
+    inference_backend: 'claude',
+    magpie_model: 'claude/claude-sonnet-5-5',
+    magpie_slot_status: 'missing',
+    magpie_slot_action: 'bind_magpie_slot',
+    schedulable: false,
+  })
+  const missingBindingOn = await call('POST', '/api/panel/gemini/environments/gem-01/schedulable', { schedulable: true })
+  assert.equal(missingBindingOn.status, 409)
+  assert.equal(missingBindingOn.body.error?.error?.magpie_slot_status ?? missingBindingOn.body.error?.magpie_slot_status, 'missing')
+  assert.equal(slotPrefs.resolved('gem-01').schedulable, false)
+  slotPrefs.patch('gem-01', { inference_backend: 'native', magpie_model: null })
+  await call('POST', '/api/panel/gemini/environments/gem-01/schedulable', { schedulable: true })
 
   // 2. PATCH prefs updates display name, manual schedule level, and host max_concurrency.
   const prefsRes = await call('PATCH', '/api/panel/gemini/environments/gem-01/prefs', {
@@ -294,13 +369,14 @@ test('Gemini panel supports schedulable, prefs, recover, and owner with schedule
   assert.equal(prefsRes.body.data.schedule_level, 9)
   assert.equal(prefsRes.body.data.schedule_level_mode, 'manual')
   assert.equal(prefsRes.body.data.max_concurrency, 24)
-  assert.equal((await geminiScheduler.catalog()).accounts[0].schedule_level, 9)
+  assert.equal(slotPrefs.resolved('gem-01').schedule_level, 9)
   assert.equal(prefsRes.body.data.inference_backend, 'claude')
   assert.equal(prefsRes.body.data.magpie_model, 'claude/claude-sonnet-5-5')
   assert.equal(prefsRes.body.data.magpie_account, undefined)
   assert.equal(prefsRes.body.data.magpie_key_id, undefined)
-  assert.equal((await geminiScheduler.catalog()).accounts[0].inference_backend, 'claude')
-  assert.equal((await geminiScheduler.catalog()).accounts[0].magpie_model, 'claude/claude-sonnet-5-5')
+  assert.equal((await geminiScheduler.catalog()).accounts.length, 0)
+  assert.equal(slotPrefs.resolved('gem-01').inference_backend, 'claude')
+  assert.equal(slotPrefs.resolved('gem-01').magpie_model, 'claude/claude-sonnet-5-5')
   assert.ok(hostOps.some((x) => x.op === 'concurrency-set' && x.payload.max_concurrency === 24))
 
   const panelOwnedMagpieAccount = await call('PATCH', '/api/panel/gemini/environments/gem-01/prefs', {
@@ -349,4 +425,65 @@ test('Gemini panel supports schedulable, prefs, recover, and owner with schedule
   const delRes = await call('DELETE', '/api/panel/gemini/environments/gem-01')
   assert.equal(delRes.status, 200)
   assert.equal(slotPrefs.get('gem-01').schedule_level, null)
+})
+
+test('Gemini internal Magpie callbacks bind prefs, roll back failures, remove prefs, and park environments', async () => {
+  const slotPrefs = createGeminiSlotPrefs()
+  const environments = [{ id: 'env-internal', account: { email: 'internal@example.test' } }]
+  const calls = []
+  const handler = createGeminiPanelHandler({
+    json: jsonResponder,
+    readBody: async () => ({}),
+    proxyPool: () => ({
+      snapshot: () => ({ proxies: [{ id: 'proxy-internal', enabled: true, status: 'ok', owner_user_id: null }] }),
+      getProxyByIdWithAuth: () => ({ url: 'socks5://192.0.2.10:1080' }),
+    }),
+    geminiSlotPrefs: slotPrefs,
+    getMagpieSlotsService: { list: async () => [{ id: 'slot-internal', provider: 'claude', model: 'claude/sonnet' }] },
+    callHost: async (op, payload) => {
+      calls.push({ op, payload })
+      if (op === 'create') return { id: payload.id || 'env-internal' }
+      if (op === 'get') return environments.find((env) => env.id === payload.id)
+      if (op === 'list') return { environments }
+      if (op === 'delete') return { deleted: true }
+      throw new Error(`unexpected host op: ${op}`)
+    },
+  })
+
+  const created = await handler.createEnvironment({
+    id: 'env-internal', name: 'internal', proxy_id: 'proxy-internal',
+    inference_backend: 'claude', magpie_model: 'claude/sonnet', magpie_slot_id: 'slot-internal',
+  }, { internalOnly: true })
+  assert.equal(created.id, 'env-internal')
+  assert.equal(slotPrefs.resolved('env-internal').inference_backend, 'claude')
+  assert.equal(slotPrefs.resolved('env-internal').magpie_model, 'claude/sonnet')
+  assert.equal(slotPrefs.resolved('env-internal').magpie_slot_id, 'slot-internal')
+  assert.equal(slotPrefs.resolved('env-internal').schedulable, true)
+  assert.deepEqual(await handler.listAccounts(), ['internal@example.test'])
+
+  const failing = createGeminiPanelHandler({
+    json: jsonResponder,
+    readBody: async () => ({}),
+    proxyPool: () => null,
+    geminiSlotPrefs: slotPrefs,
+    getMagpieSlotsService: { list: async () => { throw new Error('slot lookup failed') } },
+    callHost: async (op, payload) => {
+      if (op === 'create') return { id: payload.id }
+      if (op === 'delete') return { deleted: true }
+      throw new Error(`unexpected host op: ${op}`)
+    },
+  })
+  await assert.rejects(failing.createEnvironment({
+    id: 'env-rollback', inference_backend: 'claude', magpie_model: 'claude/sonnet', magpie_slot_id: 'slot-internal',
+  }, { internalOnly: true }), /slot lookup failed/)
+  assert.equal(slotPrefs.get('env-rollback').inference_backend, 'native')
+
+  await handler.parkMagpieEnvironments({ id: 'slot-internal' })
+  assert.equal(slotPrefs.resolved('env-internal').schedulable, false)
+  assert.equal(slotPrefs.resolved('env-internal').magpie_slot_status, 'missing')
+  assert.ok(environments.some((env) => env.id === 'env-internal'))
+  assert.ok(!calls.some((call) => call.op === 'delete'))
+
+  await handler.removeEnvironment('env-internal')
+  assert.equal(slotPrefs.get('env-internal').magpie_slot_id, null)
 })

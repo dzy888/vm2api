@@ -75,6 +75,25 @@ func (a *managedAdapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, "unauthorized", "invalid internal token")
 		return
 	}
+	if r.URL.Path == "/internal/v1/slots" || r.URL.Path == "/internal/v1/reload" {
+		expected := http.MethodGet
+		if r.URL.Path == "/internal/v1/reload" {
+			expected = http.MethodPost
+		}
+		if r.Method != expected {
+			w.Header().Set("Allow", expected)
+			writeError(w, 405, "method_not_allowed", "invalid management method")
+			return
+		}
+		kernel, err := a.slot(a.id)
+		if err != nil {
+			writeError(w, 409, "magpie_reload_rejected", "managed slot configuration is unavailable")
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSON(w, http.StatusOK, slotInventory(kernel))
+		return
+	}
 	id := r.Header.Get("X-Craggemini-Account")
 	if r.Method == http.MethodGet && r.URL.Path == "/internal/health" {
 		if slot := r.URL.Query().Get("slot"); slot != "" {
@@ -140,12 +159,8 @@ func (a *managedAdapter) slot(id string) (*Kernel, error) {
 	configPath := filepath.Join(a.dir, id+".json")
 	file, err := os.Stat(configPath)
 	old := a.registration
-	if err == nil && old.file != nil && os.SameFile(old.file, file) {
+	if err == nil && old.file != nil && os.SameFile(old.file, file) && old.file.ModTime() == file.ModTime() && old.file.Size() == file.Size() {
 		return old.kernel, nil
-	}
-	if old.kernel != nil {
-		old.kernel.transport.CloseIdleConnections()
-		a.registration = managedSlot{}
 	}
 	if err != nil {
 		return nil, err
@@ -166,6 +181,9 @@ func (a *managedAdapter) slot(id string) (*Kernel, error) {
 	}
 	kernel.managed = &managedAccount{pinPath: filepath.Join(a.stateDir, "account.pin")}
 	a.registration = managedSlot{file: file, kernel: kernel}
+	if old.kernel != nil {
+		old.kernel.transport.CloseIdleConnections()
+	}
 	return kernel, nil
 }
 
@@ -265,6 +283,12 @@ func writeManagedPin(name, pin string) error {
 func (k *Kernel) checkManagedAccount(ctx context.Context, id string, allowEnrollment bool) (string, error) {
 	a := k.managed
 	slot := k.config.Slots[id]
+	if slot.Backend != "claude" && slot.Backend != "agy-cli" {
+		return "", errors.New("managed Magpie backend must be claude or agy-cli")
+	}
+	if !strings.HasPrefix(slot.Model, slot.Backend+"/") {
+		return "", errors.New("managed Magpie model prefix does not match its backend")
+	}
 	for _, key := range []string{"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"} {
 		if os.Getenv(key) != "" {
 			return "", errors.New("managed Magpie requires direct account egress")

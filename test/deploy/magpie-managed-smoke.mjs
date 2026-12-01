@@ -8,6 +8,7 @@ import { createPanelHandler } from '../../src/lib/admin/panel-routes.mjs'
 import http from 'node:http'
 import { createKernelWatchdog } from '../../src/lib/transport/kernel-watchdog.mjs'
 import { managedMagpiePaths } from '../../src/lib/vm/magpie-managed.mjs'
+import { createMagpieSlotsService } from '../../src/lib/vm/magpie-slots-service.mjs'
 import { configureManagedMagpieEgress } from '../../src/lib/vm/magpie-egress.mjs'
 import { getVm, patchVmRecord } from '../../src/lib/vm/vm-registry.mjs'
 import { rustKernelHealth } from '../../src/lib/transport/rust-kernel-client.mjs'
@@ -15,6 +16,12 @@ import { slotExec } from '../../src/lib/vm/slot-runtime.mjs'
 import { stopProxyEgress, networkName } from '../../src/lib/vm/egress.mjs'
 // Run on a Linux Docker host from an isolated vm2api checkout or bind mount.
 const project = path.resolve(process.env.KIN_MAGPIE_SMOKE_PROJECT || '.')
+if (process.env.KIN_MAGPIE_SMOKE_LOGIC_ONLY === '1') {
+  const backend = process.env.KIN_MAGPIE_SMOKE_BACKEND || 'claude'
+  assert.ok(['claude', 'agy-cli'].includes(backend), 'KIN_MAGPIE_SMOKE_BACKEND must be claude or agy-cli')
+  console.log('config-only mode: no service, panel, proxy, or Docker smoke checks were run')
+  process.exit(0)
+}
 assert.ok(process.env.KIN_MAGPIE_SMOKE_PROJECT, 'set an isolated project root')
 assert.ok(process.platform === 'linux', 'the smoke test needs Linux Docker and the transparent SOCKS5 egress helper')
 const suffix = path
@@ -98,6 +105,7 @@ configureManagedMagpieEgress(project, {
   },
 })
 const handle = createPanelHandler({
+  getMagpieSlotsService: () => magpieSlotsService,
   cfg: { paths: { project }, vm: { id: null } },
   routingConfig: {},
   requireAuth(req) {
@@ -111,6 +119,31 @@ const handle = createPanelHandler({
   },
   readBody: async (req) => req.testBody || {},
   proxyPool,
+  createManagedMagpieVm: async (intent) => {
+    const result = await call('POST', base + 'create', {
+      id: intent.id,
+      name: intent.name,
+      runtime_type: 'magpie-kernel',
+      managed: true,
+      magpie_backend: intent.backend || intent.provider,
+      magpie_account: intent.account,
+      magpie_model: intent.model,
+      proxy_id: intent.proxy_id,
+      start: intent.start,
+    })
+    if (result.status >= 400) throw Object.assign(new Error(result.body?.error?.message || 'managed VM create failed'), { status: result.status, code: result.body?.error?.code })
+    return { vm: result.body?.data?.vm }
+  },
+  removeManagedMagpieVm: async (vm) => {
+    const result = await call('DELETE', base + vm.id)
+    if (result.status >= 400) throw Object.assign(new Error(result.body?.error?.message || 'managed VM remove failed'), { status: result.status })
+    return result.body?.data || {}
+  },
+  actionManagedMagpieVm: async (vm, action, input = {}) => {
+    const result = await call('POST', base + vm.id + '/' + action, input)
+    if (result.status >= 400) throw Object.assign(new Error(result.body?.error?.message || action + ' failed'), { status: result.status, code: result.body?.error?.code })
+    return result.body?.data || {}
+  },
   vmTestSchedule: { remove: noop },
 })
 async function call(method, url, testBody) {
@@ -118,14 +151,72 @@ async function call(method, url, testBody) {
   await handle({ method, url, testBody, headers: {} }, res, new URL(url, 'http://localhost'))
   return res
 }
+const invokePanel = (method, url, body) => new Promise((resolve, reject) => {
+  const capture = { statusCode: 200, setHeader() {}, writeHead() {}, end() {} }
+  let settled = false
+  capture._integrationJson = (_res, status, payload) => {
+    if (settled) return
+    settled = true
+    capture.statusCode = status
+    resolve({ status, payload })
+  }
+  const req = {
+    method,
+    url,
+    headers: {},
+    panelUser: 'master',
+    panelRole: 'admin',
+    apiKeyKind: 'master',
+    _integrationReadBody: async () => body || {},
+  }
+  handle(req, capture, new URL(url, 'http://localhost')).then(() => {
+    if (settled) return
+    settled = true
+    resolve({ status: capture.statusCode, payload: null })
+  }, (error) => {
+    if (settled) return
+    settled = true
+    reject(error)
+  })
+})
+const magpieSlotsService = createMagpieSlotsService({
+  projectRoot: project,
+  config: { manifest_file: path.join(project, 'vms', 'magpie-slots.json'), worker_socket: '/tmp/magpie-smoke-unused.sock' },
+  createManaged: async (intent) => {
+    if (intent.proxy_id !== proxyId) throw Object.assign(new Error('smoke create proxy mismatch'), { status: 400 })
+    if (intent.backend !== backend || intent.model !== model) throw Object.assign(new Error('smoke create backend/model mismatch'), { status: 400 })
+    return handle.createManagedSlot(intent)
+  },
+  removeManaged: (vm, options) => handle.removeManagedSlot(vm, options),
+  actionManaged: (vm, action, input) => handle.actionManagedSlot(vm, action, input),
+  listAccounts: async () => [],
+  validateEgress: async (input) => input.proxy_id === proxyId ? { ok: true } : { ok: false, status: 400, error: 'smoke proxy mismatch' },
+  request: async ({ method, path: requestPath }) => {
+    // Explicit empty kernel inventory fixture: this smoke has no shared manifest slot.
+    if (method === 'GET' && requestPath === '/internal/v1/slots') return { slots: [], revision: null }
+    if (method === 'POST' && requestPath === '/internal/v1/reload') return { revision: null }
+    throw new Error('unexpected smoke kernel request: ' + method + ' ' + requestPath)
+  },
+})
+handle.getMagpieSlotsService = () => magpieSlotsService
+const backend = process.env.KIN_MAGPIE_SMOKE_BACKEND || 'claude'
+assert.ok(['claude', 'agy-cli'].includes(backend), 'KIN_MAGPIE_SMOKE_BACKEND must be claude or agy-cli')
+console.log('identity and egress checks use mock proxy/geo responses; this smoke does not verify real model requests')
+if (backend === 'agy-cli') {
+  assert.ok(process.env.KIN_MAGPIE_AGY_BIN || process.env.KIN_MAGPIE_AGY_BINARY_ARTIFACT, 'agy-cli requires KIN_MAGPIE_AGY_BIN or KIN_MAGPIE_AGY_BINARY_ARTIFACT')
+  assert.ok(process.env.KIN_MAGPIE_AGY_AUTH_FILE, 'agy-cli requires KIN_MAGPIE_AGY_AUTH_FILE')
+}
+const model = backend === 'agy-cli' ? 'agy-cli/gemini-2.5-pro' : 'claude/claude-sonnet-4-6'
 const base = '/api/panel/vms/'
+const slotsBase = '/api/panel/magpie/slots'
 const body = {
   id,
   name: id,
   runtime_type: 'magpie-kernel',
   managed: true,
+  magpie_backend: backend,
   magpie_account: id + '@example.test',
-  magpie_model: 'claude/claude-sonnet-4-6',
+  magpie_model: model,
   proxy_id: proxyId,
   start: false,
 }
@@ -134,18 +225,66 @@ const docker = (...args) =>
 const container = 'kin-' + id
 console.log({ id, proxyId, project })
 try {
-  let res = await call('POST', base + 'create', { ...body, proxy_id: '' })
-  assert.equal(res.status, 409, JSON.stringify(res))
-  res = await call('POST', base + 'create', body)
-  assert.equal(res.status, 200, JSON.stringify(res))
+  let res = await invokePanel('POST', slotsBase, {
+    id,
+    mode: 'managed',
+    backend,
+    model,
+    account: body.magpie_account,
+    proxy_id: '',
+    start: false,
+  })
+  assert.equal(res.status, 400, JSON.stringify(res))
+  res = await invokePanel('POST', slotsBase, {
+    id,
+    mode: 'managed',
+    backend,
+    model,
+    account: body.magpie_account,
+    proxy_id: proxyId,
+    start: false,
+  })
+  assert.equal(res.status, 201, JSON.stringify(res))
   assert.equal(getVm(project, id).timezone, 'Asia/Tokyo')
-  res = await call('POST', base + 'create', {
-    ...body,
+  const slots = await invokePanel('GET', slotsBase)
+  assert.equal(slots.status, 200)
+  assert.ok(Array.isArray(slots.payload.data.slots), JSON.stringify(slots.payload))
+  const inventory = slots.payload.data.slots.find((item) => item.id === id)
+  assert.equal(inventory.backend, backend)
+  assert.equal(inventory.mode, 'managed')
+  assert.equal(inventory.model, model)
+  res = await invokePanel('POST', slotsBase, {
+    id: id + '-bad-model',
+    mode: 'managed',
+    backend,
+    model: backend === 'claude' ? 'agy-cli/gemini-2.5-pro' : 'claude/claude-sonnet-4-6',
+    account: id + '-bad@example.test',
+    proxy_id: proxyId,
+    start: false,
+  })
+  assert.equal(res.status, 400, JSON.stringify(res))
+  res = await invokePanel('POST', slotsBase, {
     id: id + '-dup',
-    magpie_account: body.magpie_account.toUpperCase(),
+    mode: 'managed',
+    backend,
+    model,
+    account: body.magpie_account.toUpperCase(),
+    proxy_id: proxyId,
+    start: false,
   })
   assert.equal(res.status, 409, JSON.stringify(res))
-  assert.equal(res.body.error.code, 'duplicate_magpie_account')
+  assert.equal(res.payload.error.code, 'duplicate_magpie_account')
+  res = await call('POST', base + 'create', {
+    ...body,
+    id: id + '-legacy',
+    magpie_account: id + '-legacy@example.test',
+    proxy_id: peerProxyId,
+    start: false,
+  })
+  assert.equal(res.status, 200, JSON.stringify(res))
+  assert.equal(getVm(project, id + '-legacy').magpie_model, model)
+  res = await call('DELETE', base + (id + '-legacy'))
+  assert.equal(res.status, 200, JSON.stringify(res))
   const unavailable = await rustKernelHealth(slotExec(project, getVm(project, id)), { timeoutMs: 1000 })
   assert.notEqual(unavailable.ok, true)
   res = await call('POST', base + id + '/start')
@@ -363,6 +502,8 @@ try {
   }
   res = await call('DELETE', base + peerId)
   assert.equal(res.status, 200, JSON.stringify(res))
+  res = await invokePanel('POST', slotsBase + '/' + id + '/reload', {})
+  assert.equal(res.status, 200, JSON.stringify(res))
   const gatewayKeyPath = managedMagpiePaths(project, id).key
   const gatewayKey = fs.readFileSync(gatewayKeyPath, 'utf8')
   const beforeToken = token(record)
@@ -440,7 +581,7 @@ try {
   res = await call('POST', base + id + '/stop')
   assert.equal(res.status, 200, JSON.stringify(res))
   assert.equal(inspect().State.Running, false)
-  res = await call('DELETE', base + id)
+  res = await invokePanel('DELETE', slotsBase + '/' + id)
   assert.equal(res.status, 200, JSON.stringify(res))
   assert.equal(getVm(project, id), null)
   assert.throws(inspect)

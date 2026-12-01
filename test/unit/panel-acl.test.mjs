@@ -165,11 +165,21 @@ test('admin is unrestricted', () => {
   assert.equal(authorizePanelRoute('POST', '/api/panel/update', 'admin').ok, true)
 })
 
-test('Magpie Claude slot manifest management is administrator-only', () => {
-  for (const method of ['GET', 'POST']) {
-    assert.equal(authorizePanelRoute(method, '/api/panel/vms/magpie-slots', 'admin').ok, true)
-    assert.equal(authorizePanelRoute(method, '/api/panel/vms/magpie-slots', 'super').ok, false)
-    assert.equal(authorizePanelRoute(method, '/api/panel/vms/magpie-slots', 'user').ok, false)
+test('Magpie slot management routes are administrator-only', () => {
+  const paths = [
+    '/api/panel/vms/magpie-slots',
+    '/api/panel/magpie/slots',
+    '/api/panel/magpie/slots/slot-1',
+    '/api/panel/magpie/slots/slot-1/probe',
+    '/api/panel/magpie/slots/slot-1/repair',
+    '/api/panel/magpie/slots/slot-1/schedulable',
+  ]
+  for (const method of ['GET', 'POST', 'DELETE']) {
+    for (const route of paths) {
+      assert.equal(authorizePanelRoute(method, route, 'admin').ok, true, `admin ${method} ${route}`)
+      assert.equal(authorizePanelRoute(method, route, 'super').ok, false, `super ${method} ${route}`)
+      assert.equal(authorizePanelRoute(method, route, 'user').ok, false, `user ${method} ${route}`)
+    }
   }
 })
 

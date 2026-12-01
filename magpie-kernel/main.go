@@ -57,7 +57,8 @@ func main() {
 	kernel.probeSlots(startupCtx, true, true, true)
 	cancelStartup()
 	kernel.logSharedEgress()
-	go probeLoop(ctx, kernel)
+	handler := newReloadableKernel(*configPath, kernel)
+	go probeSnapshotLoop(ctx, handler)
 	listener, err := listen(config)
 	if err != nil {
 		log.Printf("magpie-kernel listen error: %v", err)
@@ -71,7 +72,7 @@ func main() {
 			log.Printf("magpie-kernel metrics listen error: %v", listenErr)
 			os.Exit(1)
 		}
-		metricsServer = &http.Server{Handler: metricsHandler(kernel), ReadHeaderTimeout: 5 * time.Second}
+		metricsServer = &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { metricsHandler(handler.current.Load()).ServeHTTP(w, r) }), ReadHeaderTimeout: 5 * time.Second}
 		go func() {
 			if serveErr := metricsServer.Serve(metricsListener); serveErr != nil && serveErr != http.ErrServerClosed {
 				log.Printf("magpie-kernel metrics serve error: %v", serveErr)
@@ -79,7 +80,7 @@ func main() {
 		}()
 	}
 	server := &http.Server{
-		Handler:           kernel,
+		Handler:           handler,
 		ReadHeaderTimeout: 5 * time.Second,
 		IdleTimeout:       120 * time.Second,
 	}

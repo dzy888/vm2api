@@ -85,7 +85,7 @@
 - `account` 非空且合法；**跨槽位重复的 `account` 报错**。
 - **跨槽位重复的 `base_url` 报错**（两台槽位指向同一 Magpie 说明没隔离）。
 - **跨槽位重复的 `api_key_file` 报错**（key 必须一槽一把）。
-- 不配置 `slots`、槽位 backend/model 不匹配、账号/URL/key 路径重复、key 不可读时启动失败。
+- 缺失或为 `null` 的 `slots`、槽位 backend/model 不匹配、账号/URL/key 路径重复、key 不可读时启动失败。显式 `slots: {}` 允许启动空内核，并用于删除最后一个外部槽；管理接口仍保留。
 - 运行期收到未配置槽位 → `404 magpie_slot_not_configured`。
 - 每槽 key 文件必须绝对路径、存在、非空；由独立容器秘密卷提供。
 

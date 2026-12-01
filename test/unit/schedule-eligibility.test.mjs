@@ -44,6 +44,17 @@ test('Magpie Claude runtime slot is schedulable without a local OAuth credential
     schedulable: true,
     magpie_slot: 'slot-claude',
     magpie_account: 'claude@example.test',
+    magpie_provider: 'claude',
+    proxy_cli_enabled: true,
+    proxy: { id: 'proxy-claude', url: 'socks5h://127.0.0.1:1080' },
+    managed: true,
+    runtime_type: 'magpie-kernel',
+    egress_verified: true,
+    proxy_sha256: 'da7b8f51d27264f9fb424ed8c89484b35a901fdf64982aca4901a08d2b5326dc',
+    egress_proxy_sha256: 'da7b8f51d27264f9fb424ed8c89484b35a901fdf64982aca4901a08d2b5326dc',
+    timezone: 'UTC',
+    egress_timezone: 'UTC',
+    magpie_account_verified: true,
     runtime: {
       worker_socket: '/run/magpie/kernel.sock',
       worker_token_file: '/run/secrets/internal-token',
@@ -56,6 +67,85 @@ test('Magpie Claude runtime slot is schedulable without a local OAuth credential
     evaluateCredentialEligibility({ vm: managed, workerStatus: { ok: false, ready: false } }).reason,
     'worker_unhealthy',
   )
+})
+
+test('registry failures block managed and legacy Gemini Magpie slots', () => {
+  for (const managed of [true, false]) {
+    for (const status of ['missing', 'drift', 'unregistered']) {
+      const slot = {
+        managed,
+        magpie_slot: 'registry-slot',
+        magpie_backend: 'agy-cli',
+        magpie_source: 'manifest',
+        magpie_account: 'account@example.test',
+        magpie_account_verified: true,
+        magpie_gemini_binding_verified: true,
+        magpie_registry_status: status,
+        runtime: { worker_socket: '/run/magpie/kernel.sock', worker_token_file: '/run/secrets/internal-token' },
+      }
+      assert.deepEqual(evaluateSlotGate(slot), { ok: false, reason: `magpie_slot_${status}` })
+    }
+  }
+})
+
+test('registered external Magpie slots schedule for both backends and modes', () => {
+  for (const backend of ['claude', 'agy-cli']) {
+    for (const managed of [true, false]) {
+      const slot = {
+        id: `magpie-${backend}-${managed}`,
+        status: 'running',
+        schedulable: true,
+        proxy_cli_enabled: true,
+        proxy: { id: 'px-1', url: 'socks5h://127.0.0.1:1080' },
+        proxy_sha256: 'proxy-digest',
+        magpie_slot: `slot-${backend}-${managed}`,
+        magpie_account: 'account@example.test',
+        magpie_provider: backend,
+        magpie_backend: backend,
+        managed,
+        runtime_type: 'magpie-kernel',
+        runtime: { worker_socket: '/run/magpie/kernel.sock', worker_token_file: '/run/secrets/internal-token' },
+      }
+      if (managed) {
+        slot.runtime_type = 'magpie-kernel'
+        slot.magpie_account_verified = true
+        slot.egress_verified = true
+        slot.proxy_sha256 = 'da7b8f51d27264f9fb424ed8c89484b35a901fdf64982aca4901a08d2b5326dc'
+        slot.egress_proxy_sha256 = slot.proxy_sha256
+        slot.timezone = 'UTC'
+        slot.egress_timezone = 'UTC'
+      } else {
+        Object.assign(slot, {
+          magpie_source: 'manifest',
+          magpie_registry_status: 'registered',
+          magpie_account_verified: true,
+          magpie_egress_verified: true,
+          magpie_egress_calibrated_at: '2026-12-01T00:00:00.000Z',
+          magpie_egress_proxy_sha256: 'proxy-digest',
+        })
+      }
+      assert.equal(evaluateSlotGate(slot).ok, true, `${backend} managed=${managed}`)
+    }
+  }
+})
+
+test('external Magpie fails closed for missing account, calibration, registration and drift', () => {
+  const valid = {
+    id: 'magpie-external', status: 'running', schedulable: true, proxy_cli_enabled: true,
+    proxy: { id: 'px-1', url: 'socks5h://127.0.0.1:1080' }, proxy_sha256: 'proxy-digest',
+    magpie_slot: 'slot-external', magpie_account: 'account@example.test', magpie_provider: 'claude',
+    magpie_backend: 'claude', managed: false, runtime_type: 'magpie-kernel',
+    runtime: { worker_socket: '/run/magpie/kernel.sock', worker_token_file: '/run/secrets/internal-token' },
+    magpie_source: 'manifest', magpie_registry_status: 'registered', magpie_account_verified: true,
+    magpie_egress_verified: true, magpie_egress_calibrated_at: '2026-12-01T00:00:00.000Z',
+    magpie_egress_proxy_sha256: 'proxy-digest',
+  }
+  assert.equal(evaluateSlotGate({ ...valid, magpie_account_verified: false }).reason, 'magpie_account_unverified')
+  assert.equal(evaluateSlotGate({ ...valid, magpie_account: '' }).reason, 'magpie_legacy_runtime_disabled')
+  assert.equal(evaluateSlotGate({ ...valid, magpie_egress_calibrated_at: null }).reason, 'magpie_egress_unverified')
+  assert.equal(evaluateSlotGate({ ...valid, magpie_registry_status: 'missing' }).reason, 'magpie_slot_missing')
+  assert.equal(evaluateSlotGate({ ...valid, magpie_registry_status: 'drift' }).reason, 'magpie_slot_drift')
+  assert.equal(evaluateSlotGate({ ...valid, magpie_registry_status: undefined }).reason, 'magpie_slot_unregistered')
 })
 
 test('retryable refresh error does not become permanent credential failure', () => {

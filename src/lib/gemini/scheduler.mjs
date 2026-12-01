@@ -170,6 +170,8 @@ const FAILURES = {
   magpie_unavailable: [503, 'The Magpie gateway is unavailable.'],
   magpie_slot_unavailable: [503, 'This isolated Magpie slot is unavailable.'],
   magpie_slot_not_configured: [503, 'This Gemini slot has no Magpie backend route configured.'],
+  magpie_slot_missing: [503, 'The bound Magpie slot is missing. Rebind this Gemini environment to an existing slot.'],
+  magpie_slot_mismatch: [503, 'The bound Magpie slot provider or model has changed. Rebind this Gemini environment.'],
   magpie_slot_config_invalid: [500, 'This isolated Magpie slot has invalid configuration.'],
   magpie_slot_key_unavailable: [503, 'This isolated Magpie slot key is unavailable.'],
   magpie_slot_isolation_failed: [503, 'This isolated Magpie slot failed strict isolation checks.'],
@@ -2414,6 +2416,7 @@ export function createGeminiScheduler({
   geminiOwnersRepo = null,
   getEnvOwner = null,
   slotPrefs = null,
+  getMagpieSlotsService = null,
   cragSubscription = null,
   getRoutingConfig = null,
   attemptsRepo = null,
@@ -2984,12 +2987,27 @@ export function createGeminiScheduler({
       const accounts = []
       const unlicensedAccounts = []
       const coolingAccounts = []
+      let magpieSlots = null
+      if (getMagpieSlotsService) {
+        try {
+          const service = typeof getMagpieSlotsService === 'function' ? await getMagpieSlotsService() : getMagpieSlotsService
+          const inventory = await service.list()
+          magpieSlots = new Map((inventory.slots || []).map((slot) => [slot.id, slot]))
+        } catch {
+          // Inventory failure must not reuse an earlier eligibility decision.
+          magpieSlots = new Map()
+        }
+      }
       for (const environment of view.environments) {
         let pref = slotPrefs?.resolved?.(environment?.id) ?? null
         if (recoverExpiredMagpieConfigDrift(environment?.id, pref)) {
           pref = slotPrefs?.resolved?.(environment?.id) ?? null
         }
         const magpieBackend = pref?.inference_backend && pref.inference_backend !== 'native'
+        if (magpieBackend && magpieSlots) {
+          const slot = magpieSlots.get(pref.magpie_slot_id || environment.id)
+          if (!slot || ['missing', 'drift', 'unregistered'].includes(slot.status) || slot.schedulable !== true || (slot.backend || slot.provider) !== pref.inference_backend || slot.model !== pref.magpie_model) continue
+        }
         if (
           (!magpieBackend &&
             (environment?.auth_state !== 'authorized' ||
@@ -3045,6 +3063,7 @@ export function createGeminiScheduler({
             schedule_level: pref?.schedule_level ?? 5,
             inference_backend: pref?.inference_backend || 'native',
             ...(pref?.magpie_model ? { magpie_model: pref.magpie_model } : {}),
+            ...(pref?.magpie_slot_id ? { magpie_slot_id: pref.magpie_slot_id } : {}),
             max_concurrency: normalizeConcurrency(
               environment.max_concurrency,
               currentPolicy().pool.max_concurrency_per_account,
@@ -3848,6 +3867,7 @@ export function createGeminiScheduler({
                       ? {
                           magpie_backend: account.inference_backend,
                           magpie_model: account.magpie_model,
+                          magpie_slot_id: account.magpie_slot_id,
                         }
                       : {}),
                     ...(gatewayPolicy ? { gateway_policy: gatewayPolicy } : {}),

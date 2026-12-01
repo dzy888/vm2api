@@ -1,3 +1,51 @@
+export type MagpieBackend = 'claude' | 'agy-cli'
+export type UnifiedMagpieSlot = {
+  id: string
+  backend?: MagpieBackend
+  provider?: MagpieBackend
+  model: string
+  account: string
+  mode: 'managed' | 'external'
+  source: string
+  status: 'running' | 'stopped' | 'missing' | 'drift' | 'unregistered' | string
+  login?: { available?: boolean }
+  schedulable?: boolean
+  enable_status?: 'eligible' | 'pending_enable' | string | null
+  enable_probe?: { ok?: boolean; ready?: boolean; identity_ok?: boolean; egress_ok?: boolean; isolation_ok?: boolean } | null
+  concurrency?: number
+  max_concurrency?: number
+  max_rpm?: number
+  queue_wait_seconds?: number
+  min_interval_ms?: number
+  usage?: unknown
+  egress?: unknown
+  last_error?: unknown
+}
+
+export type MagpieSlotStatusGroup = 'running' | 'stopped' | 'drift' | 'missing'
+
+export function magpieSlotBackend(slot: Pick<UnifiedMagpieSlot, 'backend' | 'provider'>): MagpieBackend | null {
+  const backend = slot.backend || slot.provider
+  return backend === 'claude' || backend === 'agy-cli' ? backend : null
+}
+
+export function magpieSlotStatusGroup(status: string): MagpieSlotStatusGroup {
+  if (status === 'running') return 'running'
+  if (status === 'stopped') return 'stopped'
+  if (status === 'drift' || status === 'unregistered') return 'drift'
+  return 'missing'
+}
+
+export function groupUnifiedMagpieSlots(slots: UnifiedMagpieSlot[], backend: MagpieBackend | 'all' = 'all') {
+  const filtered = slots.filter((slot) => backend === 'all' || magpieSlotBackend(slot) === backend)
+  return {
+    running: filtered.filter((slot) => magpieSlotStatusGroup(slot.status) === 'running'),
+    stopped: filtered.filter((slot) => magpieSlotStatusGroup(slot.status) === 'stopped'),
+    drift: filtered.filter((slot) => magpieSlotStatusGroup(slot.status) === 'drift'),
+    missing: filtered.filter((slot) => magpieSlotStatusGroup(slot.status) === 'missing'),
+  }
+}
+
 export type MagpieSlotRecord = {
   id: string
   name?: string | null

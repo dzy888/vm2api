@@ -73,6 +73,9 @@ function sanitizeEntry(raw) {
   if (lvl.ok && lvl.value != null) out.schedule_level = lvl.value
   const name = parseGeminiDisplayName(raw.display_name)
   if (name.ok && name.value != null) out.display_name = name.value
+  if (typeof raw.magpie_slot_id === 'string' && /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(raw.magpie_slot_id)) {
+    out.magpie_slot_id = raw.magpie_slot_id
+  }
   const backend = INFERENCE_BACKENDS.has(raw.inference_backend) ? raw.inference_backend : 'native'
   if (backend !== 'native' && typeof raw.magpie_model === 'string') {
     const model = raw.magpie_model.trim()
@@ -81,6 +84,8 @@ function sanitizeEntry(raw) {
       out.magpie_model = model
     }
   }
+  if (['missing', 'drift', 'unregistered'].includes(raw.magpie_slot_status)) out.magpie_slot_status = raw.magpie_slot_status
+  if (typeof raw.magpie_slot_action === 'string') out.magpie_slot_action = raw.magpie_slot_action.slice(0, 80)
   const unsched = sanitizeUnschedulable(raw.unschedulable)
   if (unsched) out.unschedulable = unsched
   return out
@@ -127,6 +132,7 @@ export function createGeminiSlotPrefs({ settingsRepo = null, now = () => Date.no
         display_name: null,
         inference_backend: 'native',
         magpie_model: null,
+        magpie_slot_id: null,
         unschedulable: null,
       }
     }
@@ -137,6 +143,9 @@ export function createGeminiSlotPrefs({ settingsRepo = null, now = () => Date.no
       display_name: raw.display_name ?? null,
       inference_backend: raw.inference_backend ?? 'native',
       magpie_model: raw.magpie_model ?? null,
+      magpie_slot_id: raw.magpie_slot_id ?? null,
+      magpie_slot_status: raw.magpie_slot_status ?? null,
+      magpie_slot_action: raw.magpie_slot_action ?? null,
       unschedulable: raw.unschedulable ?? null,
     }
   }
@@ -150,6 +159,9 @@ export function createGeminiSlotPrefs({ settingsRepo = null, now = () => Date.no
       display_name: raw.display_name,
       inference_backend: raw.inference_backend,
       magpie_model: raw.magpie_model,
+      magpie_slot_id: raw.magpie_slot_id,
+      magpie_slot_status: raw.magpie_slot_status,
+      magpie_slot_action: raw.magpie_slot_action,
       unschedulable: raw.unschedulable,
       unschedulable_reason: raw.unschedulable?.reason ?? null,
       unschedulable_detail: raw.unschedulable?.detail ?? null,
@@ -204,6 +216,25 @@ export function createGeminiSlotPrefs({ settingsRepo = null, now = () => Date.no
       if (parsed.value != null) current.display_name = parsed.value
       else delete current.display_name
     }
+    if (Object.hasOwn(update, 'magpie_slot_status')) {
+      if (['missing', 'drift', 'unregistered'].includes(update.magpie_slot_status)) current.magpie_slot_status = update.magpie_slot_status
+      else delete current.magpie_slot_status
+    }
+    if (Object.hasOwn(update, 'magpie_slot_action')) {
+      if (typeof update.magpie_slot_action === 'string' && update.magpie_slot_action.length <= 80) current.magpie_slot_action = update.magpie_slot_action
+      else delete current.magpie_slot_action
+    }
+    if (Object.hasOwn(update, 'magpie_slot_id')) {
+      if (update.magpie_slot_id == null || update.magpie_slot_id === '') delete current.magpie_slot_id
+      else if (typeof update.magpie_slot_id === 'string' && /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(update.magpie_slot_id)) {
+        current.magpie_slot_id = update.magpie_slot_id
+      } else {
+        const err = new Error('Magpie 槽位 ID 格式无效')
+        err.code = 'gemini_invalid_magpie_slot_id'
+        err.status = 400
+        throw err
+      }
+    }
     if (Object.hasOwn(update, 'inference_backend') || Object.hasOwn(update, 'magpie_model')) {
       const backend = Object.hasOwn(update, 'inference_backend')
         ? update.inference_backend
@@ -217,6 +248,7 @@ export function createGeminiSlotPrefs({ settingsRepo = null, now = () => Date.no
       if (backend === 'native') {
         delete current.inference_backend
         delete current.magpie_model
+        delete current.magpie_slot_id
       } else {
         const model = Object.hasOwn(update, 'magpie_model') ? update.magpie_model : current.magpie_model
         const normalized = typeof model === 'string' ? model.trim() : ''

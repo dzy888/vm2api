@@ -19,9 +19,11 @@ import {
   waitManagedMagpie,
   retireLegacyMagpieSlot,
   ensureManagedMagpieImage,
+  managedMagpieBackend,
   managedMagpieImage,
   managedMagpieMountArgs,
   prepareManagedMagpie,
+  validateManagedMagpieDependencies,
   unregisterManagedMagpie,
 } from './magpie-managed.mjs'
 import { beginMagpieEgressCheck, finishMagpieEgressCheck, invalidateMagpieEgress } from './magpie-egress.mjs'
@@ -1828,6 +1830,10 @@ async function startVmRuntimeAdmitted(
   if (magpie && (!boundProxyUrl(vm.proxy) || isLocalEgressProxy(vm.proxy))) {
     return { ok: false, code: 'proxy_required', error: 'Managed Magpie requires a dedicated SOCKS5 proxy' }
   }
+  if (magpie) {
+    const dependencies = validateManagedMagpieDependencies(vm)
+    if (!dependencies.ok) return dependencies
+  }
   const dataplane = resolveKernelDataplane(vm, resolvedRouting)
   const preserveCrag = dataplane === 'crag' && (useInstalledCrag === true || vm.kernel_installation?.kernel === 'crag')
   if (preserveCrag) {
@@ -2298,7 +2304,7 @@ async function startVmRuntimeAdmitted(
         ? [
             '-v',
             `${hostOf(home)}:/config`,
-            ...managedMagpieMountArgs(magpieFiles, hostOf),
+            ...managedMagpieMountArgs(magpieFiles, hostOf, managedMagpieBackend(vm)),
             '--mount',
             `type=bind,source=${hostOf(path.join(computer.dir, 'system', 'hardware', 'cpuinfo'))},target=/proc/cpuinfo,readonly`,
           ]
@@ -2357,6 +2363,8 @@ async function startVmRuntimeAdmitted(
               name + '=',
             ]),
             '-e',
+            `MAGPIE_BACKEND=${String(vm.magpie_backend || vm.magpie_provider || String(vm.magpie_model || '').split('/', 1)[0] || 'claude')}`,
+            '-e',
             `VM2API_MAGPIE_MODEL=${vm.magpie_model}`,
           ]
         : []),
@@ -2390,7 +2398,7 @@ async function startVmRuntimeAdmitted(
     if (
       !r.ok &&
       r.stderr.includes(bootTarget) &&
-      /proc-safety|cannot be mounted because it is inside \/proc/i.test(r.stderr)
+      /proc-safety|cannot be mounted because it is inside \/proc|permission denied|operation not permitted|read-only file system/i.test(r.stderr)
     ) {
       const removed = confirmVmTeardown(vm, sh)
       if (!removed.ok) return removed
@@ -2406,7 +2414,14 @@ async function startVmRuntimeAdmitted(
         finalizeKvmCidAfterStart(vm.id, { ok: false, projectRoot })
       } catch {}
     }
-    return { ok: false, error: r.stderr || r.stdout || 'docker run failed' }
+    const error = r.stderr || r.stdout || 'docker run failed'
+    const code = !magpie ? undefined
+      : /image|pull access|manifest unknown/i.test(error) ? 'magpie_image_unavailable'
+      : /mount|bind|\/proc/i.test(error) ? 'magpie_mount_failed'
+      : /permission denied|operation not permitted/i.test(error) ? 'magpie_permission_denied'
+      : /port is already allocated|address already in use/i.test(error) ? 'magpie_port_conflict'
+      : 'magpie_container_start_failed'
+    return { ok: false, ...(code ? { code } : {}), error }
   }
   // The container is on the bridge now, so the network can speak for this
   // address and the claim has done its job. Dropping it is tidiness rather
