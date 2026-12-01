@@ -86,3 +86,8 @@ patches/*
 .omp
 /dist/
 share/wrap-cli/dist/
+# WorkBuddy smoke artifacts (binaries, tarballs, machine-local symlinks)
+.workbuddy/smoke-linux/bin/
+.workbuddy/smoke-linux/source.tar.gz
+.workbuddy/smoke-linux/known_hosts
+.workbuddy/smoke-linux/project/
