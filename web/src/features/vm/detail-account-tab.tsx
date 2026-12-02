@@ -211,7 +211,13 @@ export function VmAccountTab(props: VmAccountTabProps) {
                   ) : null}
                 </div>
               </Field>
-              {credType === 'apikey' ? (
+              {credType === 'magpie' ? (
+                <Field label='Magpie 模型' compact>
+                  <span className='font-mono text-xs break-all'>
+                    {vm.magpie_model || '—'}
+                  </span>
+                </Field>
+              ) : credType === 'apikey' ? (
                 <Field label='Key' compact>
                   {vm.has_token ? '已写入' : '—'}
                 </Field>
@@ -241,15 +247,19 @@ export function VmAccountTab(props: VmAccountTabProps) {
                   </div>
                 </Field>
               )}
-              {gpt ? null : (
+              {gpt || credType === 'magpie' ? null : (
                 <Field label='邮箱' compact>
                   <span className='text-sm break-all'>
                     {slotRawEmail(vm) || '—'}
                   </span>
                 </Field>
               )}
-              <Field label={gpt ? 'ChatGPT 账号' : 'UUID'} compact>
-                {gpt ? (
+              <Field label={credType === 'magpie' ? '上游账号' : gpt ? 'ChatGPT 账号' : 'UUID'} compact>
+                {credType === 'magpie' ? (
+                  <span className='font-mono text-xs break-all'>
+                    {vm.magpie_account || '—'}
+                  </span>
+                ) : gpt ? (
                   // 详情面管理员审阅用：完整邮箱，不做脱敏
                   <span className='text-sm break-all'>
                     {slotRawEmail(vm) ||
@@ -392,7 +402,7 @@ export function VmAccountTab(props: VmAccountTabProps) {
         compact
       />
 
-      {gpt || !perms.admin ? null : officialCc ? (
+      {gpt || credType === 'magpie' || !perms.admin ? null : officialCc ? (
         <OfficialCcCard
           vmId={id}
           blockedReason={remote ? REMOTE_UNSUPPORTED_TEXT : ''}

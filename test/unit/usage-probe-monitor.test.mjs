@@ -1,6 +1,13 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import http from 'node:http'
+import os from 'node:os'
+import path from 'node:path'
+import { evaluateAccount } from '../../src/lib/pool/availability.mjs'
+import { magpieProxyFingerprint } from '../../src/lib/vm/magpie-egress.mjs'
+import { getVm, patchVmRecord } from '../../src/lib/vm/vm-registry.mjs'
 import {
   isUsageProbeDue,
   isUsageProbeTarget,
@@ -25,7 +32,7 @@ function managedVm(id, overrides = {}) {
   const proxy = { id: 'proxy-a', host: '127.0.0.1', port: 1080, url: 'socks5h://127.0.0.1:1080' }
   const proxySha = magpieProxyFingerprint(proxy)
   return {
-    id, status: 'running', managed: true, runtime_type: 'magpie-kernel',
+    id, status: 'running', managed: true, kernel: 'magpie', runtime_type: 'docker',
     magpie_slot: id, magpie_account: 'claude@example.test', magpie_account_verified: true,
     proxy, proxy_sha256: proxySha, egress_verified: true,
     egress_proxy_sha256: proxySha, timezone: 'UTC', egress_timezone: 'UTC',

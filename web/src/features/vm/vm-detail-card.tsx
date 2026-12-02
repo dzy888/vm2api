@@ -222,12 +222,26 @@ function CardBody({ vm, accounts }: { vm: Vm; accounts?: UsageAccountRow[] }) {
                 {slotRawEmail(vm) || '-'}
               </span>
             </Field>
-            <Field label='过期' compact>
-              <StatusMark tone={credExpiry(vm)} variant='pill' />{' '}
-              <span className='text-xs text-muted-foreground'>
-                {fmtExpiresAt(vm.expires_at)}
-              </span>
-            </Field>
+            {credType === 'magpie' ? (
+              <Field label='Magpie 模型' compact>
+                <span className='text-xs break-all'>{vm.magpie_model || '—'}</span>
+              </Field>
+            ) : (
+              <>
+                <Field label='过期' compact>
+                  <StatusMark tone={credExpiry(vm)} variant='pill' />{' '}
+                  <span className='text-xs text-muted-foreground'>
+                    {fmtExpiresAt(vm.expires_at)}
+                  </span>
+                </Field>
+                <Field label='令牌' compact>
+                  <span className='text-xs'>
+                    Access {vm.has_token ? '已写入' : '-'} · Refresh{' '}
+                    {vm.has_refresh ? '已绑定' : '-'}
+                  </span>
+                </Field>
+              </>
+            )}
             <Field label='订阅到期' compact>
               <span className='flex flex-wrap items-center gap-1.5 text-xs'>
                 <span
@@ -260,12 +274,6 @@ function CardBody({ vm, accounts }: { vm: Vm; accounts?: UsageAccountRow[] }) {
                     {subExpiry ? '修改' : '设置'}
                   </Button>
                 ) : null}
-              </span>
-            </Field>
-            <Field label='令牌' compact>
-              <span className='text-xs'>
-                Access {vm.has_token ? '已写入' : '-'} · Refresh{' '}
-                {vm.has_refresh ? '已绑定' : '-'}
               </span>
             </Field>
           </div>

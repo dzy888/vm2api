@@ -169,10 +169,10 @@ function sourceOf(probe, account = {}, quota = {}, extras = {}) {
   )
 }
 
-function quotaWindows(quota = {}, account = {}) {
+function quotaWindows(quota = {}, account = {}, now = Date.now()) {
   const u = account.unified || {}
-  const w5 = headerWindowOrEmpty(u, '5h')
-  const w7 = headerWindowOrEmpty(u, '7d')
+  const w5 = headerWindowOrEmpty(u, '5h', { now })
+  const w7 = headerWindowOrEmpty(u, '7d', { now })
   if (
     quota &&
     (quota.utilization_5h != null || quota.status_5h || quota.status_7d || quota.reset_5h || quota.reset_7d)
@@ -202,7 +202,7 @@ function quotaWindows(quota = {}, account = {}) {
 
 /** Effective 5h/7d windows and utilization ratios, the one reading admission and the seat budget share. */
 function usageWindows(quota = {}, account = {}, now = Date.now()) {
-  const q = quotaWindows(quota, account)
+  const q = quotaWindows(quota, account, now)
   const lastUsedAt = account.last_used_at || quota.last_used_at || q.last_used_at || null
   const w5 = effectiveRateWindow(
     {

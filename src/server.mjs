@@ -2158,6 +2158,7 @@ async function runManagedVmRecordAction(vm, action, body = {}) {
   return result
 }
 const handlePanel = createPanelHandler({
+  dailySessionGate,
   removeManagedMagpieVm: async (vm) => {
     if (!vm?.id || !(vm.managed === true || vm.magpie_managed === true)) {
       throw Object.assign(new Error('托管 Magpie VM 不存在'), { code: 'managed_magpie_vm_not_found', status: 404 })
@@ -2239,7 +2240,6 @@ const handlePanel = createPanelHandler({
   },
   stickyRouter,
   accountQuota,
-  dailySessionGate,
   getDailySessionGate: () => dailySessionGate,
   get poolScheduler() {
     return poolScheduler
