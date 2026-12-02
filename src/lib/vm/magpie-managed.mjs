@@ -158,10 +158,14 @@ export function managedMagpieBackend(vm) {
 
 export function managedMagpieConfig(vm) {
   const supplied = vm.magpie || {}
+  const backend = managedMagpieBackend(vm)
+  const model = supplied.model ?? vm.magpie_model ?? (backend === 'agy-cli' ? 'agy-cli/gemini-4-flash' : 'claude/claude-sonnet-5-5')
+  const models = supplied.models ?? vm.magpie_models ?? [model]
   return {
     ...supplied,
-    backend: managedMagpieBackend(vm),
-    model: supplied.model ?? vm.magpie_model,
+    backend,
+    model,
+    models,
     account: supplied.account ?? vm.magpie_account,
     store_root: GUEST_STORE,
     adapter_bin: `${GUEST_STORE}/magpie/current/bin/magpie-kernel`,
@@ -178,7 +182,8 @@ export function managedMagpieConfig(vm) {
     web_key_file: '/run/kin/adapter/web.key',
     limits: {
       max_concurrency: vm.magpie_max_concurrency ?? vm.policy?.maxConcurrency ?? 2,
-      max_rpm: vm.magpie_max_rpm ?? vm.policy?.maxRpm ?? 15,
+      max_rpm: vm.magpie_max_rpm ?? vm.policy?.maxRpm ?? 0,
+      queue_limit: 16,
       queue_wait_seconds: 30,
       min_interval_ms: 250,
       ...supplied.limits,

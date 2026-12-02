@@ -19,11 +19,13 @@ import (
 )
 
 type slotFixture struct {
-	kernel *Kernel
-	mu     sync.Mutex
-	seen   map[string][]seenRequest
-	fail   map[string]bool
-	close  func()
+	kernel  *Kernel
+	mu      sync.Mutex
+	seen    map[string][]seenRequest
+	fail    map[string]bool
+	hold    <-chan struct{}
+	entered chan struct{}
+	close   func()
 }
 
 type seenRequest struct {
@@ -45,6 +47,12 @@ func newSlotFixture(t *testing.T) *slotFixture {
 			fixture.seen[name] = append(fixture.seen[name], seenRequest{key: r.Header.Get("X-Goog-Api-Key"), auth: r.Header.Get("Authorization"), path: r.URL.Path, account: r.Header.Get("X-Magpie-Account"), model: model, session: r.Header.Get("X-Magpie-Session"), beta: r.Header.Get("anthropic-beta"), body: body})
 			failed := fixture.fail[name]
 			fixture.mu.Unlock()
+			if block := fixture.hold; block != nil {
+				if fixture.entered != nil {
+					fixture.entered <- struct{}{}
+				}
+				<-block
+			}
 			if failed {
 				w.WriteHeader(http.StatusServiceUnavailable)
 				_, _ = io.WriteString(w, `{"error":{"message":"slot unavailable"}}`)
@@ -684,7 +692,7 @@ func TestSlotOverrideBoundsAreValidated(t *testing.T) {
 
 func TestStaleAccountPreferenceFailsClosed(t *testing.T) {
 	f := newSlotFixture(t)
-	req := httptest.NewRequest(http.MethodPost, "/internal/v1/accounts/slot-agy/messages", strings.NewReader(`{"request_id":"r","stream":false,"body":{"contents":[]}}`))
+	req := httptest.NewRequest(http.MethodPost, "/internal/v1/accounts/slot-agy/messages", strings.NewReader(`{"request_id":"r","stream":false,"body":{"model":"agy-cli/gemini-4-pro","contents":[]}}`))
 	req.Header.Set("X-Kin-Internal-Token", string(f.kernel.token))
 	req.Header.Set("X-Craggemini-Account", "slot-agy")
 	req.Header.Set("X-Magpie-Account", "stale@example.test")
@@ -708,6 +716,70 @@ func TestStaleModelPreferenceFailsClosed(t *testing.T) {
 	}
 	if got := len(f.seen["agy"]); got != 0 {
 		t.Fatalf("stale model reached upstream: requests=%d", got)
+	}
+}
+
+func TestBackendModelScopeRoutesMultipleModelsAndRejectsOtherBackend(t *testing.T) {
+	f := newSlotFixture(t)
+	slot := f.kernel.config.Slots["slot-agy"]
+	slot.Models = []string{"agy-cli/*"}
+	f.kernel.config.Slots["slot-agy"] = slot
+	for _, model := range []string{"gemini-4-flash", "gemini-3-pro"} {
+		body, _ := json.Marshal(map[string]any{"request_id": model, "stream": false, "body": map[string]any{"model": model, "contents": []any{}}})
+		res := slotRequest(f.kernel, "slot-agy", model, string(body))
+		if res.Code != http.StatusOK {
+			t.Fatalf("model %s: status=%d body=%s", model, res.Code, res.Body.String())
+		}
+	}
+	if len(f.seen["agy"]) != 2 || f.seen["agy"][0].model != "agy-cli/gemini-4-flash" || f.seen["agy"][1].model != "agy-cli/gemini-3-pro" {
+		t.Fatalf("backend-scoped model requests = %+v", f.seen["agy"])
+	}
+	crossBackend := slotRequest(f.kernel, "slot-agy", "wrong-backend", `{"request_id":"wrong-backend","stream":false,"body":{"model":"claude/claude-sonnet-5-5","contents":[]}}`)
+	if crossBackend.Code != http.StatusForbidden || !strings.Contains(crossBackend.Body.String(), "magpie_model_not_allowed") {
+		t.Fatalf("cross-backend model status=%d body=%s", crossBackend.Code, crossBackend.Body.String())
+	}
+	if len(f.seen["agy"]) != 2 {
+		t.Fatalf("cross-backend model reached Magpie: %+v", f.seen["agy"])
+	}
+}
+
+func TestDifferentModelsShareTheSlotConcurrencyLimit(t *testing.T) {
+	f := newSlotFixture(t)
+	slot := f.kernel.config.Slots["slot-agy"]
+	slot.Models = []string{"agy-cli/*"}
+	one := 1
+	zero := 0
+	slot.MaxConcurrency = &one
+	slot.QueueLimit = &zero
+	f.kernel.config.Slots["slot-agy"] = slot
+	release := make(chan struct{})
+	f.hold = release
+	f.entered = make(chan struct{}, 1)
+	first := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		first <- slotRequest(f.kernel, "slot-agy", "first", `{"request_id":"first","stream":false,"body":{"model":"gemini-4-flash","contents":[]}}`)
+	}()
+	select {
+	case <-f.entered:
+	case <-time.After(time.Second):
+		t.Fatal("first model request did not reach upstream")
+	}
+	queued := slotRequest(f.kernel, "slot-agy", "second", `{"request_id":"second","stream":false,"body":{"model":"gemini-3-pro","contents":[]}}`)
+	if queued.Code != http.StatusTooManyRequests || !strings.Contains(queued.Body.String(), "magpie_queue_full") {
+		close(release)
+		t.Fatalf("second model escaped the slot concurrency limit: status=%d body=%s", queued.Code, queued.Body.String())
+	}
+	close(release)
+	if response := <-first; response.Code != http.StatusOK {
+		t.Fatalf("first request status=%d body=%s", response.Code, response.Body.String())
+	}
+	f.hold = nil
+	second := slotRequest(f.kernel, "slot-agy", "second-after-release", `{"request_id":"second-after-release","stream":false,"body":{"model":"gemini-3-pro","contents":[]}}`)
+	if second.Code != http.StatusOK {
+		t.Fatalf("second model request status=%d body=%s", second.Code, second.Body.String())
+	}
+	if len(f.seen["agy"]) != 2 || f.seen["agy"][0].model != "agy-cli/gemini-4-flash" || f.seen["agy"][1].model != "agy-cli/gemini-3-pro" {
+		t.Fatalf("model requests did not share the slot: %+v", f.seen["agy"])
 	}
 }
 

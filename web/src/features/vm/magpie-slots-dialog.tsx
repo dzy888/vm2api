@@ -16,8 +16,7 @@ import {
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { dashboardQueryOptions } from '@/features/overview/queries'
-import { proxiesQueryOptions } from '@/features/proxies/queries'
-import { buildMagpieCreateRequest, magpieLoginRequest } from '@/features/vm/magpie-slots-contract'
+import { magpieLoginRequest } from '@/features/vm/magpie-slots-contract'
 import {
   buildMagpieSyncPayload,
   draftsForMagpieGroup,
@@ -43,9 +42,11 @@ const statusLabels: Record<string, string> = {
 export function MagpieSlotsDialog({
   open,
   onOpenChange,
+  onCreateSlot,
 }: {
   open: boolean
   onOpenChange: (open: boolean) => void
+  onCreateSlot?: () => void
 }) {
   const queryClient = useQueryClient()
   const slotsQuery = useQuery({
@@ -62,15 +63,6 @@ export function MagpieSlotsDialog({
     queryFn: () => api<{ ok: true; slots: UnifiedMagpieSlot[]; revision: string | number }>('/api/panel/magpie/slots?refresh=1'),
     staleTime: 0,
   })
-  const proxies = useQuery({ ...proxiesQueryOptions(), enabled: open })
-  const [backend, setBackend] = useState<'claude' | 'agy-cli'>('claude')
-  const [model, setModel] = useState('claude/claude-sonnet-5-5')
-  const [concurrency, setConcurrency] = useState(1)
-  const [account, setAccount] = useState('')
-  const [proxyId, setProxyId] = useState('')
-  const [mode, setMode] = useState<'managed' | 'external'>('managed')
-  const [hypervisor, setHypervisor] = useState<'docker' | 'kvm'>('docker')
-  const [createGeminiEnv, setCreateGeminiEnv] = useState(false)
   const [legacyOpen, setLegacyOpen] = useState(false)
   const [kernelSocket, setKernelSocket] = useState('')
   const [tokenFile, setTokenFile] = useState('')
@@ -98,14 +90,6 @@ export function MagpieSlotsDialog({
     onSuccess: async () => { await invalidate(); toast.success('槽位操作已完成') },
     onError: (error: Error) => toast.error(error.message),
   })
-  const create = useMutation({
-    mutationFn: () => api<{ ok: true; slot: UnifiedMagpieSlot }>('/api/panel/magpie/slots', {
-      method: 'POST',
-      body: JSON.stringify(buildMagpieCreateRequest({ backend, model, account, proxyId, mode, hypervisor, concurrency, createGeminiEnv })),
-    }),
-    onSuccess: async () => { await invalidate(); setAccount(''); toast.success('Magpie 槽已创建') },
-    onError: (error: Error) => toast.error(error.message),
-  })
   const sync = useMutation({
     mutationFn: () => api<{ synced?: number; warnings?: Array<{ account?: string; other_slot_id?: string }> }>('/api/panel/vms/magpie-slots', {
       method: 'POST',
@@ -118,8 +102,6 @@ export function MagpieSlotsDialog({
     onError: (error: Error) => toast.error(error.message),
   })
 
-  const usableProxies = (proxies.data?.proxies || []).filter((proxy) => proxy.id && proxy.enabled && proxy.kind !== 'local' && (!proxy.scheme || ['socks5', 'socks5h'].includes(proxy.scheme)) && !['dead', 'fail'].includes(proxy.status || '') && !proxy.blocked_reason && !proxy.bound_vm_ids?.length && !proxy.bound_vm_id && !proxy.bound_count)
-  const createValid = model.trim().length > 0 && /^[!-~]{1,256}$/.test(account.trim()) && Number.isInteger(concurrency) && concurrency > 0 && (mode === 'external' || usableProxies.some((proxy) => proxy.id === proxyId))
   const updateLegacySlot = (key: string, patch: Partial<(typeof legacySlots)[number]>) => setLegacySlots((current) => current.map((slot) => slot.key === key ? { ...slot, ...patch } : slot))
   const selectKernel = (value: string) => {
     setKernelSocket(value)
@@ -133,8 +115,8 @@ export function MagpieSlotsDialog({
       <h3 className='text-sm font-semibold'>{title} <span className='text-muted-foreground'>({items.length})</span></h3>
       {items.length ? <div className='divide-y rounded-md border'>{items.map((slot) => <div key={slot.id} className='flex flex-wrap items-center justify-between gap-3 p-3'>
         <div className='min-w-52 flex-1'>
-          <div className='flex flex-wrap items-center gap-2 text-sm font-medium'><span>{slot.account}</span><span className='rounded bg-muted px-1.5 py-0.5 text-xs'>{magpieSlotBackend(slot) === 'agy-cli' ? 'Antigravity' : magpieSlotBackend(slot) === 'claude' ? 'Claude Code' : 'Backend 未知'}</span><span className='rounded bg-muted px-1.5 py-0.5 text-xs'>{slot.mode === 'managed' ? '托管' : '外部'}</span><span className='text-xs text-muted-foreground'>{slot.enable_status === 'pending_enable' ? '待启用 · 探测/身份/出口校验未通过' : statusLabels[slot.status]}</span></div>
-          <p className='text-xs text-muted-foreground'>{slot.model} · {slot.source}{slot.last_error ? ` · ${typeof slot.last_error === 'string' ? slot.last_error : JSON.stringify(slot.last_error)}` : ''}</p>
+          <div className='flex flex-wrap items-center gap-2 text-sm font-medium'><span>{slot.account}</span><span className='rounded bg-muted px-1.5 py-0.5 text-xs'>{magpieSlotBackend(slot) === 'agy-cli' ? 'Gemini' : magpieSlotBackend(slot) === 'claude' ? 'Claude Code' : 'Backend 未知'}</span><span className='rounded bg-muted px-1.5 py-0.5 text-xs'>{slot.mode === 'managed' ? '托管' : '外部'}</span><span className='text-xs text-muted-foreground'>{slot.enable_status === 'pending_enable' ? '待启用 · 探测/身份/出口校验未通过' : statusLabels[slot.status]}</span></div>
+          <p className='text-xs text-muted-foreground'>{slot.model}{slot.models?.length ? ` · 范围 ${slot.models.join('、')}` : ''} · {slot.source}{slot.last_error ? ` · ${typeof slot.last_error === 'string' ? slot.last_error : JSON.stringify(slot.last_error)}` : ''}</p>
           <p className='text-xs text-muted-foreground'>{slot.concurrency ? `并发：${slot.concurrency}` : ''}{slot.egress ? ` · 出口 ${JSON.stringify(slot.egress)}` : ''}</p>
         </div>
         <div className='flex flex-wrap gap-1'>
@@ -159,11 +141,12 @@ export function MagpieSlotsDialog({
   )
 
   return (
-    <Dialog open={open} onOpenChange={(next) => !create.isPending && !sync.isPending && onOpenChange(next)}>
+    <Dialog open={open} onOpenChange={(next) => !sync.isPending && onOpenChange(next)}>
       <DialogContent className='flex max-h-[92dvh] flex-col overflow-hidden sm:max-w-5xl'>
         <DialogHeader>
           <DialogTitle>Magpie 槽位</DialogTitle>
-          <DialogDescription>创建并管理托管或外部 Claude、agy-cli 槽位，无需手工填写内核连接信息。</DialogDescription>
+          <DialogDescription>查看并维护托管或外部 Magpie 槽位，兼容同步旧版外部 manifest。</DialogDescription>
+          {onCreateSlot ? <Button type='button' size='sm' onClick={onCreateSlot}><Plus />创建槽位</Button> : null}
         </DialogHeader>
         <div className='min-h-0 space-y-5 overflow-y-auto pe-1'>
           <div className='flex items-center justify-between gap-2'>
@@ -172,18 +155,7 @@ export function MagpieSlotsDialog({
             <Button type='button' size='sm' variant='outline' disabled={slotsQuery.isFetching} onClick={() => void refreshSlots()}><RefreshCw />刷新</Button>
           </div>
           {slotsQuery.isError ? <p role='alert' className='text-sm text-destructive'>读取 Magpie 槽位失败。</p> : null}
-          <div className='grid gap-3 rounded-md border p-4 sm:grid-cols-2'>
-            <div className='space-y-1.5'><Label htmlFor='magpie-backend'>Backend</Label><select id='magpie-backend' className='h-10 w-full rounded-md border border-input bg-background px-3 text-sm' value={backend} onChange={(event) => { const next = event.target.value as 'claude' | 'agy-cli'; setBackend(next); setModel(next === 'claude' ? 'claude/claude-sonnet-5-5' : 'agy-cli/flash') }}><option value='claude'>Claude Code</option><option value='agy-cli'>Antigravity</option></select></div>
-            <div className='space-y-1.5'><Label htmlFor='magpie-mode'>模式</Label><select id='magpie-mode' className='h-10 w-full rounded-md border border-input bg-background px-3 text-sm' value={mode} onChange={(event) => setMode(event.target.value as 'managed' | 'external')}><option value='managed'>托管</option><option value='external'>外部</option></select></div>
-            {mode === 'managed' && <div className='space-y-1.5 sm:col-span-2'><Label htmlFor='magpie-hypervisor'>隔离方式</Label><select id='magpie-hypervisor' className='h-10 w-full rounded-md border border-input bg-background px-3 text-sm' value={hypervisor} onChange={(event) => setHypervisor(event.target.value as 'docker' | 'kvm')}><option value='docker'>Docker 容器（默认，共享宿主机内核）</option><option value='kvm'>KVM 虚拟机（独立 guest 内核）</option></select><p className='text-xs text-muted-foreground'>仅用于新建托管槽位，已有槽位不会自动迁移。</p></div>}
-            <div className='space-y-1.5'><Label htmlFor='magpie-account'>账号</Label><Input id='magpie-account' value={account} onChange={(event) => setAccount(event.target.value)} autoComplete='off' required /></div>
-            <div className='space-y-1.5'><Label htmlFor='magpie-model'>模型</Label><Input id='magpie-model' value={model} onChange={(event) => setModel(event.target.value)} placeholder={backend === 'claude' ? 'claude/claude-sonnet-5-5' : 'agy-cli/flash'} required /></div>
-            <div className='space-y-1.5'><Label htmlFor='magpie-concurrency'>并发数</Label><Input id='magpie-concurrency' type='number' min={1} step={1} value={concurrency} onChange={(event) => setConcurrency(Number(event.target.value))} required /></div>
-            <div className='space-y-1.5 sm:col-span-2'><Label htmlFor='magpie-proxy'>代理出口</Label><select id='magpie-proxy' className='h-10 w-full rounded-md border border-input bg-background px-3 text-sm' value={proxyId} onChange={(event) => setProxyId(event.target.value)} disabled={mode === 'external'}><option value=''>选择未绑定的 SOCKS5 出口</option>{usableProxies.map((proxy) => proxy.id && <option key={proxy.id} value={proxy.id}>{proxy.label || proxy.host || proxy.id}</option>)}</select></div>
-            <label className='flex items-center gap-2 text-sm sm:col-span-2'><Checkbox checked={createGeminiEnv} onCheckedChange={(checked) => setCreateGeminiEnv(checked === true)} />创建 Gemini 环境</label>
-            <div className='sm:col-span-2'><Button type='button' disabled={!createValid || create.isPending} loading={create.isPending} onClick={() => create.mutate()}><Plus />创建槽位</Button></div>
-          </div>
-          <div className='flex items-center gap-2'><Label htmlFor='magpie-backend-filter'>Backend 筛选</Label><select id='magpie-backend-filter' className='h-9 rounded-md border border-input bg-background px-3 text-sm' value={backendFilter} onChange={(event) => setBackendFilter(event.target.value as 'all' | 'claude' | 'agy-cli')}><option value='all'>全部</option><option value='claude'>Claude Code</option><option value='agy-cli'>Antigravity</option></select></div>
+          <div className='flex items-center gap-2'><Label htmlFor='magpie-backend-filter'>Backend 筛选</Label><select id='magpie-backend-filter' className='h-9 rounded-md border border-input bg-background px-3 text-sm' value={backendFilter} onChange={(event) => setBackendFilter(event.target.value as 'all' | 'claude' | 'agy-cli')}><option value='all'>全部</option><option value='claude'>Claude Code</option><option value='agy-cli'>Gemini</option></select></div>
           {renderGroup('运行中', groups.running)}
           {renderGroup('已停止', groups.stopped)}
           {renderGroup('待修复 · drift', groups.drift)}

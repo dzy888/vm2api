@@ -439,8 +439,12 @@ func (k *Kernel) checkManagedAccount(ctx context.Context, id string, allowEnroll
 			}
 			secret, err := k.slotAPIKey(slot)
 			suffix, masked := maskedSecretSuffix(key.Masked)
+			models := slot.Models
+			if len(models) == 0 {
+				models = []string{slot.Model}
+			}
 			if err != nil || !masked || !strings.HasSuffix(string(secret), suffix) ||
-				key.ID == "" || key.Off || key.ReadOnly || key.Admin != "" || !slices.Equal(key.Models, []string{slot.Model}) {
+				key.ID == "" || key.Off || key.ReadOnly || key.Admin != "" || !slices.Equal(key.Models, models) {
 				return keyRow{}, ""
 			}
 			if len(key.Accounts) == 1 && validManagedPin(key.Accounts[0], slot.Backend) &&

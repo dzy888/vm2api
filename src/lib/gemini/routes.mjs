@@ -71,6 +71,7 @@ import { createGeminiUsageProbeMonitor } from './usage-probe-monitor.mjs'
 import { GEMINI_HOST_RESOURCE_MESSAGES, GEMINI_LICENSE_MESSAGES } from './subscription.mjs'
 import {
   createGeminiSlotPrefs,
+  magpieModelMatchesSlot,
   mergeGeminiSlotPrefsIntoEnvs,
   parseGeminiDisplayName,
   parseGeminiScheduleLevel,
@@ -2813,7 +2814,7 @@ export function createGeminiPanelHandler({
     const slots = Array.isArray(listed) ? listed : listed?.slots || []
     const slot = slots.find((item) => item?.id === slotId)
     if (!slot) return { status: 'missing', action: 'repair_magpie_slot' }
-    if (slot.source === 'drift' || slot.provider !== pref.inference_backend || slot.model !== pref.magpie_model) {
+    if (slot.source === 'drift' || (slot.backend || slot.provider) !== pref.inference_backend || !magpieModelMatchesSlot(pref.magpie_model, slot)) {
       return { status: 'drift', action: 'repair_magpie_slot' }
     }
     if (slot.status === 'missing') return { status: 'unregistered', action: 'register_magpie_slot' }
@@ -3416,7 +3417,7 @@ export function createGeminiPanelHandler({
         if (
           inferenceBackend !== 'native' &&
           (magpieModel.length > 140 ||
-            !/^(agy-cli|claude)\/[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$/.test(magpieModel) ||
+            !/^(agy-cli|claude)\/(?:\*|[A-Za-z0-9][A-Za-z0-9._/-]{0,127})$/.test(magpieModel) ||
             !magpieModel.startsWith(`${inferenceBackend}/`))
         ) {
           return fail(400, 'gemini_invalid_magpie_model', `Magpie 模型必须使用 ${inferenceBackend}/<model> 格式`)
@@ -3501,7 +3502,7 @@ export function createGeminiPanelHandler({
         const listedSlots = magpieSlots ? await magpieSlots.list() : []
         const slots = Array.isArray(listedSlots) ? listedSlots : listedSlots?.slots || []
         let magpieSlot = requestedMagpieSlotId ? slots.find((slot) => slot?.id === requestedMagpieSlotId) : null
-        if (magpieSlot && ((magpieSlot.backend || magpieSlot.provider) !== inferenceBackend || magpieSlot.model !== magpieModel)) {
+        if (magpieSlot && ((magpieSlot.backend || magpieSlot.provider) !== inferenceBackend || !magpieModelMatchesSlot(magpieModel, magpieSlot))) {
           return fail(400, 'magpie_slot_mismatch', '所选 Magpie 槽位的 provider 或 model 与请求不匹配')
         }
         if (requestedMagpieSlotId && !magpieSlot && !magpieSlots?.create) {

@@ -83,6 +83,20 @@ const MAX_BODY = 64 * 1024 * 1024
 const MAX_GATEWAY_CLOCK_MS = 86_400_000
 const CRAG_HEADER_ALLOWANCE_MS = 5_000
 
+function requestedMagpieModel(value, depth = 0) {
+  if (depth > 3 || value == null) return ''
+  if (Buffer.isBuffer(value) || typeof value === 'string') {
+    try {
+      return requestedMagpieModel(JSON.parse(Buffer.isBuffer(value) ? value.toString('utf8') : value), depth + 1)
+    } catch {
+      return ''
+    }
+  }
+  if (typeof value !== 'object') return ''
+  if (typeof value.model === 'string' && value.model.trim()) return value.model.trim()
+  return requestedMagpieModel(value.body, depth + 1)
+}
+
 export function workerPaths(exec = {}) {
   const slotRoot = exec.homeDir ? path.dirname(exec.homeDir) : null
   const runDir =
@@ -198,9 +212,14 @@ async function workerRequest(
     if (magpieSlot) {
       requestHeaders['x-craggemini-account'] = magpieSlot
       if (magpieTurn) {
-        if (typeof exec.vm.magpie_model === 'string' && exec.vm.magpie_model.trim()) {
-          requestHeaders['x-magpie-model'] = exec.vm.magpie_model.trim()
-        }
+        const backend = String(exec.vm.magpie_backend || exec.vm.magpie_provider || exec.vm.magpie?.backend || '').trim()
+        const modelScope = exec.vm.magpie_models || exec.vm.magpie?.models
+        const requestedModel = Array.isArray(modelScope) && modelScope.length
+          ? requestedMagpieModel(body) || requestedMagpieModel(payload) || requestedMagpieModel(reqHeaders)
+          : ''
+        const fallbackModel = String(exec.vm.magpie_model || exec.vm.magpie?.model || '').trim()
+        const model = requestedModel || fallbackModel
+        if (model) requestHeaders['x-magpie-model'] = backend && !model.includes('/') ? `${backend}/${model}` : model
         const account = exec.vm.managed === true ? exec.vm.magpie_account_pin : exec.vm.magpie_account
         if (typeof account === 'string' && account.trim()) requestHeaders['x-magpie-account'] = account.trim()
       }

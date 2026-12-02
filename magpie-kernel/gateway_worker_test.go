@@ -3,9 +3,11 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -67,6 +69,114 @@ func TestGatewayWorkerStandardConfig(t *testing.T) {
 	}
 	if strings.Contains(string(inventory), reloadTestToken) || strings.Contains(string(inventory), "secret-material") {
 		t.Fatal("inventory leaked secrets")
+	}
+}
+
+func TestGatewayWorkerDefaultsBackendModelScopeAndPreservesExplicitLimits(t *testing.T) {
+	raw, _ := gatewayFixture(t)
+	raw.Magpie.Model = ""
+	config, _, err := raw.adapterConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	slot := config.Slots[raw.VMID]
+	if slot.Model != "claude/claude-sonnet-5-5" || !slices.Equal(slot.Models, []string{"claude/*"}) {
+		t.Fatalf("default Claude model scope = model %q patterns %v", slot.Model, slot.Models)
+	}
+	raw.Magpie.Backend = "agy-cli"
+	raw.Magpie.Model = "agy-cli/gemini-4-flash"
+	raw.Magpie.Models = []string{"agy-cli/*"}
+	zero, four, eleven := 0, 4, 11
+	raw.Magpie.Limits = gatewayLimits{MaxConcurrency: &four, MaxRPM: &zero, QueueLimit: &eleven}
+	config, _, err = raw.adapterConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	slot = config.Slots[raw.VMID]
+	settings, _ := newKernel(config, []byte(reloadTestToken))
+	effective := settings.slotLimiterSettings(slot)
+	if !slices.Equal(slot.Models, []string{"agy-cli/*"}) || effective.maxConcurrency != four || effective.maxRPM != 0 || effective.queueLimit != eleven {
+		t.Fatalf("explicit AgY scope/limits = models %v limits %+v", slot.Models, effective)
+	}
+}
+
+func TestGatewayBootstrapSetsBackendModelScopeAndProviderLimitsIdempotently(t *testing.T) {
+	raw, _ := gatewayFixture(t)
+	dir := t.TempDir()
+	raw.Magpie.Backend = "agy-cli"
+	raw.Magpie.Models = []string{"agy-cli/*"}
+	four, seven, eleven := 4, 7, 11
+	raw.Magpie.Limits = gatewayLimits{MaxConcurrency: &four, MaxRPM: &seven, QueueLimit: &eleven}
+	raw.Magpie.MagpieBin = filepath.Join(dir, "magpie")
+	logFile := filepath.Join(dir, "commands.log")
+	script := "#!/bin/sh\n" +
+		"if [ \"$1 $2\" = 'gateway-key list' ]; then\n" +
+		"  printf 'ID NAME ADMIN KEY\\nadmin vm2api-admin local masked-012345\\nslot vm2api-slot none masked-012345\\n'\n" +
+		"fi\n" +
+		"printf '%s\\n' \"$*\" >> \"$MAGPIE_COMMAND_LOG\"\n"
+	if err := os.WriteFile(raw.Magpie.MagpieBin, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	env := append(os.Environ(), "MAGPIE_COMMAND_LOG="+logFile)
+	for range 2 {
+		if err := bootstrapGateway(context.Background(), raw.Magpie, env); err != nil {
+			t.Fatal(err)
+		}
+	}
+	commands, err := os.ReadFile(logFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(commands)
+	for _, want := range []string{
+		"gateway-key models slot agy-cli/*",
+		"provider queue agy-cli 11 1",
+		"provider rpm agy-cli 7",
+		"provider account-concurrency agy-cli one@example.test 4",
+	} {
+		if count := strings.Count(text, want); count != 2 {
+			t.Fatalf("command %q count=%d log=%s", want, count, text)
+		}
+	}
+}
+
+func TestGatewayProviderLimitConfigurationChangesOnlyWhenValuesDiffer(t *testing.T) {
+	m := gatewayMagpieConfig{Backend: "agy-cli", Account: "one@example.test"}
+	four, seven, eleven := 4, 7, 11
+	m.Limits = gatewayLimits{MaxConcurrency: &four, MaxRPM: &seven, QueueLimit: &eleven}
+	state := map[string]string{
+		"queue":       "2 waiting, each for 30s",
+		"rpm":         "at most 15 requests a minute",
+		"concurrency": "at most 2 at once (its own)",
+	}
+	sets := map[string]int{}
+	run := func(_ []byte, args ...string) ([]byte, error) {
+		if len(args) < 3 || args[0] != "provider" {
+			return nil, nil
+		}
+		kind := args[1]
+		if (kind == "queue" && len(args) == 5) || (kind == "rpm" && len(args) == 4) || (kind == "account-concurrency" && len(args) == 5) {
+			sets[kind]++
+			switch kind {
+			case "queue":
+				state[kind] = fmt.Sprintf("%s waiting, each for %ss", args[3], args[4])
+			case "rpm":
+				state[kind] = fmt.Sprintf("at most %s requests a minute", args[3])
+			case "account-concurrency":
+				state["concurrency"] = fmt.Sprintf("at most %s at once (its own)", args[4])
+			}
+			return nil, nil
+		}
+		key := kind
+		if kind == "account-concurrency" {
+			key = "concurrency"
+		}
+		return []byte(state[key]), nil
+	}
+	configureGatewayProviderLimits(context.Background(), m, run)
+	configureGatewayProviderLimits(context.Background(), m, run)
+	if sets["queue"] != 1 || sets["rpm"] != 1 || sets["account-concurrency"] != 1 {
+		t.Fatalf("repeated boot repeated settings: %+v", sets)
 	}
 }
 

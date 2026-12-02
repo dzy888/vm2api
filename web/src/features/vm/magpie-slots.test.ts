@@ -4,6 +4,7 @@ import {
   draftsForMagpieGroup,
   groupMagpieSlots,
   groupUnifiedMagpieSlots,
+  isManagedMagpieProxyCandidate,
   magpieSlotBackend,
   magpieSlotStatusGroup,
   managedMagpieCreatePayload,
@@ -154,6 +155,19 @@ describe('unified Magpie slots', () => {
 })
 
 describe('managed Magpie setup', () => {
+  it('offers only unbound independent SOCKS5 egress exits', () => {
+    expect(isManagedMagpieProxyCandidate({ id: 'socks', enabled: true, kind: 'socks5', scheme: 'socks5', status: 'ok' })).toBe(true)
+    for (const proxy of [
+      { id: 'http', enabled: true, kind: 'http', scheme: 'http', status: 'ok' },
+      { id: 'local', enabled: true, kind: 'local', scheme: 'local', status: 'ok' },
+      { id: 'full', enabled: true, kind: 'socks5', scheme: 'socks5', status: 'ok', bound_vm_ids: ['vm-1'] },
+      { id: 'failed', enabled: true, kind: 'socks5', scheme: 'socks5', status: 'dead' },
+      { id: 'unowned', enabled: false, kind: 'socks5', scheme: 'socks5', status: 'ok' },
+    ]) {
+      expect(isManagedMagpieProxyCandidate(proxy)).toBe(false)
+    }
+  })
+
   it('reports login egress comparison as matching, different, or unknown', () => {
     expect(magpieLoginEgressStatus('2026-01-01', '203.0.113.1', '203.0.113.1')).toBe('一致')
     expect(magpieLoginEgressStatus('2026-01-01', '203.0.113.1', '203.0.113.2')).toBe('不一致')

@@ -11,7 +11,9 @@ import {
   isLiveDiskGrant,
   isLeftoverGrantRevokeRuntime,
 } from '../../src/lib/pool/schedule-eligibility.mjs'
+import { slotAllowsModel } from '../../src/lib/pool/slot-model-gate.mjs'
 import { accountIdOf } from '../../src/lib/pool/pool-scheduler.mjs'
+import { magpieProxyFingerprint } from '../../src/lib/vm/magpie-egress.mjs'
 
 function vm(claude = {}) {
   return {
@@ -47,10 +49,12 @@ test('Magpie Claude runtime slot is schedulable without a local OAuth credential
     proxy_cli_enabled: true,
     proxy: { id: 'proxy-claude', url: 'socks5h://127.0.0.1:1080' },
     managed: true,
-    runtime_type: 'magpie-kernel',
+    kernel: 'magpie',
+    runtime_type: 'docker',
     egress_verified: true,
-    proxy_sha256: 'da7b8f51d27264f9fb424ed8c89484b35a901fdf64982aca4901a08d2b5326dc',
-    egress_proxy_sha256: 'da7b8f51d27264f9fb424ed8c89484b35a901fdf64982aca4901a08d2b5326dc',
+    proxy_sha256: magpieProxyFingerprint({ id: 'proxy-claude', url: 'socks5h://127.0.0.1:1080' }),
+    egress_proxy_sha256: magpieProxyFingerprint({ id: 'proxy-claude', url: 'socks5h://127.0.0.1:1080' }),
+    egress_timezone: 'UTC',
     timezone: 'UTC',
     egress_timezone: 'UTC',
     magpie_account_verified: true,
@@ -102,14 +106,14 @@ test('registered external Magpie slots schedule for both backends and modes', ()
         magpie_provider: backend,
         magpie_backend: backend,
         managed,
-        runtime_type: 'magpie-kernel',
+        kernel: 'magpie',
+        runtime_type: 'docker',
         runtime: { worker_socket: '/run/magpie/kernel.sock', worker_token_file: '/run/secrets/internal-token' },
       }
       if (managed) {
-        slot.runtime_type = 'magpie-kernel'
         slot.magpie_account_verified = true
         slot.egress_verified = true
-        slot.proxy_sha256 = 'da7b8f51d27264f9fb424ed8c89484b35a901fdf64982aca4901a08d2b5326dc'
+        slot.proxy_sha256 = magpieProxyFingerprint(slot.proxy)
         slot.egress_proxy_sha256 = slot.proxy_sha256
         slot.timezone = 'UTC'
         slot.egress_timezone = 'UTC'
@@ -126,6 +130,47 @@ test('registered external Magpie slots schedule for both backends and modes', ()
       assert.equal(evaluateSlotGate(slot).ok, true, `${backend} managed=${managed}`)
     }
   }
+})
+
+test('托管 Magpie 账号或出口未验证时保持不可调度', () => {
+  const proxy = { id: 'managed-proxy', url: 'socks5h://127.0.0.1:1080' }
+  const valid = {
+    id: 'managed-magpie', status: 'running', schedulable: true, proxy_cli_enabled: true,
+    proxy, proxy_sha256: magpieProxyFingerprint(proxy), egress_proxy_sha256: magpieProxyFingerprint(proxy),
+    egress_verified: true, timezone: 'UTC', egress_timezone: 'UTC',
+    magpie_slot: 'managed-slot', magpie_account: 'account@example.test', magpie_backend: 'claude',
+    managed: true, kernel: 'magpie', runtime_type: 'docker', magpie_account_verified: true,
+    runtime: { worker_socket: '/run/magpie/kernel.sock', worker_token_file: '/run/secrets/internal-token' },
+  }
+  assert.equal(evaluateSlotGate({ ...valid, magpie_account_verified: false }).ok, false)
+  assert.equal(evaluateSlotGate({ ...valid, egress_verified: false }).ok, false)
+})
+
+test('托管 Magpie backend 范围允许同 backend 请求模型并拒绝跨 backend', () => {
+  const managed = {
+    ...vm(),
+    status: 'running',
+    schedulable: true,
+    magpie_slot: 'agy-slot',
+    magpie_account: 'gemini@example.test',
+    magpie_backend: 'agy-cli',
+    managed: true,
+    kernel: 'magpie',
+    runtime_type: 'docker',
+    magpie_account_verified: true,
+    proxy: { id: 'px-1', url: 'socks5h://127.0.0.1:1080' },
+    proxy_sha256: 'proxy-hash',
+    egress_proxy_sha256: 'proxy-hash',
+    egress_verified: true,
+    timezone: 'UTC',
+    egress_timezone: 'UTC',
+    policy: { allowed_models: ['agy-cli/*'] },
+    runtime: { worker_socket: '/run/magpie.sock', worker_token_file: '/run/magpie.token' },
+  }
+  assert.equal(slotAllowsModel({ vm: managed, model: 'gemini-3-pro' }).ok, true)
+  assert.equal(slotAllowsModel({ vm: managed, model: 'agy-cli/gemini-4-flash' }).ok, true)
+  assert.equal(slotAllowsModel({ vm: managed, model: 'claude/claude-sonnet-5-5' }).reason, 'model_not_allowed')
+  assert.equal(slotAllowsModel({ vm: { ...managed, magpie_backend: 'claude', magpie_provider: 'claude', policy: { allowed_models: ['claude/*'] } }, model: 'claude-sonnet-5-5' }).ok, true)
 })
 
 test('external Magpie fails closed for missing account, calibration, registration and drift', () => {

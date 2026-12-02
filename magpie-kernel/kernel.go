@@ -57,18 +57,20 @@ type Config struct {
 }
 
 type Slot struct {
-	BaseURL                 string `json:"base_url"`
-	APIKeyFile              string `json:"api_key_file"`
-	Backend                 string `json:"backend"`
-	Model                   string `json:"model"`
-	Account                 string `json:"account"`
-	Proxy                   string `json:"proxy,omitempty"`
-	AdminKeyFile            string `json:"admin_key_file,omitempty"`
-	GatewayKeyID            string `json:"gateway_key_id,omitempty"`
-	EgressReporterTokenFile string `json:"egress_report_token_file,omitempty"`
+	BaseURL                 string   `json:"base_url"`
+	APIKeyFile              string   `json:"api_key_file"`
+	Backend                 string   `json:"backend"`
+	Model                   string   `json:"model"`
+	Models                  []string `json:"models,omitempty"`
+	Account                 string   `json:"account"`
+	Proxy                   string   `json:"proxy,omitempty"`
+	AdminKeyFile            string   `json:"admin_key_file,omitempty"`
+	GatewayKeyID            string   `json:"gateway_key_id,omitempty"`
+	EgressReporterTokenFile string   `json:"egress_report_token_file,omitempty"`
 	// Per-slot risk-control overrides. Nil follows the adapter defaults.
 	MaxConcurrency      *int `json:"max_concurrency,omitempty"`
 	MaxRPM              *int `json:"max_rpm,omitempty"`
+	QueueLimit          *int `json:"queue_limit,omitempty"`
 	QueueWaitSecond     *int `json:"queue_wait_seconds,omitempty"`
 	MinIntervalMS       *int `json:"min_interval_ms,omitempty"`
 	baseURL             *url.URL
@@ -439,8 +441,11 @@ func validateConfig(config Config, token []byte) error {
 		if slot.MaxConcurrency != nil && !inRange(*slot.MaxConcurrency, 1, 1000) {
 			return fmt.Errorf("slot %s max_concurrency must be between 1 and 1000", id)
 		}
-		if slot.MaxRPM != nil && !inRange(*slot.MaxRPM, 1, 10000) {
-			return fmt.Errorf("slot %s max_rpm must be between 1 and 10000", id)
+		if slot.MaxRPM != nil && !inRange(*slot.MaxRPM, 0, 10000) {
+			return fmt.Errorf("slot %s max_rpm must be between 0 and 10000", id)
+		}
+		if slot.QueueLimit != nil && !inRange(*slot.QueueLimit, 0, 10000) {
+			return fmt.Errorf("slot %s queue_limit must be between 0 and 10000", id)
 		}
 		if slot.QueueWaitSecond != nil && !inRange(*slot.QueueWaitSecond, 1, 3600) {
 			return fmt.Errorf("slot %s queue_wait_seconds must be between 1 and 3600", id)
@@ -484,6 +489,11 @@ func validateConfig(config Config, token []byte) error {
 		}
 		if !validSlotRoute(slot.Backend, slot.Model) {
 			return fmt.Errorf("slot %s must use a %s/<model> Magpie model", id, slot.Backend)
+		}
+		for _, pattern := range slot.Models {
+			if !validSlotModelPattern(slot.Backend, pattern) {
+				return fmt.Errorf("slot %s models must be all, %s/*, or a %s/<model>", id, slot.Backend, slot.Backend)
+			}
 		}
 		if !accountPinPattern.MatchString(slot.Account) {
 			return fmt.Errorf("slot %s account must be a printable ASCII identifier", id)
@@ -554,6 +564,53 @@ func validSlotRoute(backend, model string) bool {
 	return true
 }
 
+func validSlotModelPattern(backend, pattern string) bool {
+	if pattern == backend+"/*" {
+		return backend == "agy-cli" || backend == "claude"
+	}
+	return validSlotRoute(backend, pattern)
+}
+
+func (slot Slot) allowsModel(model string) bool {
+	if strings.Contains(model, "/") {
+		if !strings.HasPrefix(model, slot.Backend+"/") {
+			return false
+		}
+		model = strings.TrimPrefix(model, slot.Backend+"/")
+	}
+	if !validSlotRoute(slot.Backend, slot.Backend+"/"+model) {
+		return false
+	}
+	patterns := slot.Models
+	if len(patterns) == 0 {
+		if strings.TrimSpace(slot.Model) == "" {
+			return true
+		}
+		patterns = []string{slot.Model}
+	}
+	for _, pattern := range patterns {
+		if pattern == slot.Backend+"/*" || pattern == slot.Backend+"/"+model {
+			return true
+		}
+	}
+	return false
+}
+
+func modelFromBody(body map[string]json.RawMessage, backend, fallback string) string {
+	var requested string
+	if raw := body["model"]; len(raw) > 0 {
+		_ = json.Unmarshal(raw, &requested)
+	}
+	requested = strings.TrimSpace(requested)
+	if requested == "" {
+		return fallback
+	}
+	if !strings.Contains(requested, "/") {
+		return backend + "/" + requested
+	}
+	return requested
+}
+
 func newKernel(config Config, token []byte) (*Kernel, error) {
 	transport := &http.Transport{ResponseHeaderTimeout: time.Duration(config.FirstByteTimeoutSecond) * time.Second}
 	return &Kernel{
@@ -572,7 +629,8 @@ type magpieAdminProviders struct {
 
 type magpieAdminProvider struct {
 	Keys []struct {
-		On bool `json:"on"`
+		ID string `json:"id"`
+		On bool   `json:"on"`
 	} `json:"keyList"`
 	ID     string `json:"id"`
 	Off    bool   `json:"off"`
@@ -587,9 +645,14 @@ type magpieAdminProvider struct {
 			On   bool   `json:"on"`
 		} `json:"logins"`
 	} `json:"account"`
-	Proxy          string              `json:"proxy"`
-	AccountProxies map[string]string   `json:"accountProxies"`
-	AccountModels  map[string][]string `json:"accountModels"`
+	Proxy              string              `json:"proxy"`
+	AccountProxies     map[string]string   `json:"accountProxies"`
+	AccountModels      map[string][]string `json:"accountModels"`
+	MaxConcurrency     *int                `json:"maxConcurrency"`
+	AccountConcurrency map[string]int      `json:"accountConcurrency"`
+	MaxRPM             int                 `json:"maxRPM"`
+	QueueLimit         int                 `json:"queueLimit"`
+	QueueWait          int                 `json:"queueWait"`
 }
 
 type magpieAdminKeys struct {
@@ -915,7 +978,7 @@ func (k *Kernel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		configInvalid("configured slot backend does not match the vm2api slot preference")
 		return
 	}
-	if model := r.Header.Get("x-magpie-model"); model != "" && model != slot.Model {
+	if model := r.Header.Get("x-magpie-model"); len(slot.Models) == 0 && model != "" && model != slot.Model {
 		configInvalid("configured slot model does not match the vm2api slot preference")
 		return
 	}
@@ -1018,6 +1081,22 @@ func (k *Kernel) proxyTurn(w http.ResponseWriter, r *http.Request, slotID string
 	// (/v1beta/models/...). The body the caller sent is forwarded unchanged
 	// apart from the routed model.
 	protocol := requestProtocol(body)
+	model := slot.Model
+	if len(slot.Models) > 0 {
+		model = strings.TrimSpace(headerFromEnvelope(envelope.Headers, "x-magpie-model"))
+		if model == "" {
+			model = strings.TrimSpace(r.Header.Get("x-magpie-model"))
+		}
+		if model == "" {
+			model = modelFromBody(body, slot.Backend, slot.Model)
+		} else if !strings.Contains(model, "/") {
+			model = slot.Backend + "/" + model
+		}
+		if !slot.allowsModel(model) {
+			writeError(w, http.StatusForbidden, "magpie_model_not_allowed", "the requested model is outside this slot's backend model scope")
+			return
+		}
+	}
 	if protocol == "anthropic" {
 		if slot.Backend != "claude" {
 			k.metricsForSlot(slotID).configInvalid.Add(1)
@@ -1027,7 +1106,8 @@ func (k *Kernel) proxyTurn(w http.ResponseWriter, r *http.Request, slotID string
 		streamJSON, _ := json.Marshal(envelope.Stream && !countTokens)
 		body["stream"] = streamJSON
 	}
-	modelJSON, _ := json.Marshal(slot.Model)
+	upstreamModel := model
+	modelJSON, _ := json.Marshal(upstreamModel)
 	body["model"] = modelJSON
 	encoded, err := json.Marshal(body)
 	if err != nil {
@@ -1047,7 +1127,7 @@ func (k *Kernel) proxyTurn(w http.ResponseWriter, r *http.Request, slotID string
 		if envelope.Stream {
 			operation = "streamGenerateContent"
 		}
-		upstreamURL.Path = strings.TrimRight(upstreamURL.Path, "/") + "/v1beta/models/" + slot.Model + ":" + operation
+		upstreamURL.Path = strings.TrimRight(upstreamURL.Path, "/") + "/v1beta/models/" + upstreamModel + ":" + operation
 		query := upstreamURL.Query()
 		if envelope.Stream {
 			query.Set("alt", "sse")
@@ -1344,6 +1424,12 @@ func (k *Kernel) slotLimiterSettings(slot Slot) limiterSettings {
 	}
 	if slot.MaxRPM != nil {
 		settings.maxRPM = *slot.MaxRPM
+	}
+	if slot.QueueLimit != nil {
+		settings.queueLimit = *slot.QueueLimit
+	}
+	if slot.QueueLimit != nil {
+		settings.queueLimit = *slot.QueueLimit
 	}
 	if slot.QueueWaitSecond != nil {
 		settings.queueWait = time.Duration(*slot.QueueWaitSecond) * time.Second

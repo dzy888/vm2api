@@ -211,6 +211,7 @@ export function summarizeVm(rawVm, projectRoot = null, routing = null) {
         }
       : {}),
     magpie_model: vm.magpie_model || null,
+    magpie_models: Array.isArray(vm.magpie_models) ? vm.magpie_models : null,
     magpie_usage: vm.magpie_usage || null,
     last_usage_error: vm.last_usage_error || null,
     magpie_usage_attempted_at: vm.magpie_usage_attempted_at || null,

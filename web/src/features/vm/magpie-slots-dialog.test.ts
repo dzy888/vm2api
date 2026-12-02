@@ -1,27 +1,113 @@
 import { describe, expect, it } from 'vitest'
-import { buildMagpieCreateRequest, magpieLoginRequest } from './magpie-slots-contract'
+import {
+  buildMagpieCreateRequest,
+  MAGPIE_DEFAULT_MODELS,
+  magpieLoginRequest,
+} from './magpie-slots-contract'
 
-describe('Magpie 槽位请求行为', () => {
-  it('构建 managed Antigravity 请求并要求有效账号与并发', () => {
-    expect(buildMagpieCreateRequest({ backend: 'agy-cli', model: 'agy-cli/flash', account: ' person@example.test ', proxyId: 'px-1', mode: 'managed', concurrency: 4, createGeminiEnv: true })).toEqual({
-      backend: 'agy-cli', model: 'agy-cli/flash', account: 'person@example.test', proxy_id: 'px-1', mode: 'managed', hypervisor: 'docker', kernel: 'magpie', runtime_type: 'docker', concurrency: 4, create_gemini_env: true,
+describe('统一 Magpie 创建请求', () => {
+  it('最小托管请求只需要 backend 和账号，并默认自动分配出口', () => {
+    expect(
+      buildMagpieCreateRequest({ backend: 'claude', account: ' person@example.test ' })
+    ).toEqual({
+      backend: 'claude',
+      account: 'person@example.test',
+      mode: 'managed',
+      auto_allocate_proxy: true,
+      magpie_models: ['claude/*'],
+      managed: true,
+      kernel: 'magpie',
+      hypervisor: 'docker',
+      runtime_type: 'docker',
     })
-    expect(() => buildMagpieCreateRequest({ backend: 'claude', model: 'claude/sonnet', account: ' ', proxyId: '', mode: 'external', concurrency: 1, createGeminiEnv: false })).toThrow(/account/)
-    expect(() => buildMagpieCreateRequest({ backend: 'claude', model: 'claude/sonnet', account: 'a@test', proxyId: '', mode: 'external', concurrency: 0, createGeminiEnv: false })).toThrow(/concurrency/)
   })
 
-  it.each(['claude', 'agy-cli'] as const)('为托管 %s 请求传递独立内核 KVM 选项', (backend) => {
-    const request = buildMagpieCreateRequest({ backend, model: `${backend}/model`, account: 'guest@example.test', proxyId: 'px-1', mode: 'managed', hypervisor: 'kvm', concurrency: 1, createGeminiEnv: false })
-    expect(request.hypervisor).toBe('kvm')
-    expect(request.runtime_type).toBe('kvm')
-    expect(request).not.toHaveProperty('os_kernel')
-    expect(request.kernel).toBe('magpie')
-    expect(request.mode).toBe('managed')
+  it('两种 backend 使用约定的默认模型', () => {
+    expect(MAGPIE_DEFAULT_MODELS).toEqual({
+      claude: 'claude/claude-sonnet-5-5',
+      'agy-cli': 'agy-cli/gemini-4-flash',
+    })
   })
 
-  it.each(['docker', 'kvm'] as const)('external 请求不携带已选择的 %s hypervisor', (hypervisor) => {
-    const request = buildMagpieCreateRequest({ backend: 'claude', model: 'claude/sonnet', account: 'external@example.test', proxyId: '', mode: 'external', hypervisor, concurrency: 1, createGeminiEnv: false })
-    expect(request).not.toHaveProperty('hypervisor')
+  it('显式模型、并发、KVM、OS 和 Gemini 环境选项覆盖默认值', () => {
+    expect(
+      buildMagpieCreateRequest({
+        backend: 'agy-cli',
+        account: 'gemini@example.test',
+        proxyId: 'px-1',
+        model: 'agy-cli/gemini-4-pro',
+        mode: 'managed',
+        hypervisor: 'kvm',
+        osKernel: 'debian-13',
+        models: ['agy-cli/*'],
+        maxConcurrency: 4,
+        maxRpm: 24,
+        queueLimit: 8,
+        queueWaitSeconds: 12,
+        minIntervalMs: 250,
+        createGeminiEnv: true,
+      })
+    ).toEqual({
+      backend: 'agy-cli',
+      account: 'gemini@example.test',
+      mode: 'managed',
+      model: 'agy-cli/gemini-4-pro',
+      proxy_id: 'px-1',
+      magpie_models: ['agy-cli/*'],
+      managed: true,
+      kernel: 'magpie',
+      hypervisor: 'kvm',
+      runtime_type: 'kvm',
+      os_kernel: 'debian-13',
+      max_concurrency: 4,
+      max_rpm: 24,
+      queue_limit: 8,
+      queue_wait_seconds: 12,
+      min_interval_ms: 250,
+      create_gemini_env: true,
+    })
+  })
+
+  it('外部模式使用内核配置，不触发托管出口自动分配', () => {
+    expect(
+      buildMagpieCreateRequest({
+        backend: 'claude',
+        account: 'external@example.test',
+        mode: 'external',
+      })
+    ).toEqual({
+      backend: 'claude',
+      account: 'external@example.test',
+      mode: 'external',
+      managed: false,
+      kernel: 'magpie',
+      runtime_type: 'docker',
+    })
+  })
+
+  it('拒绝空账号、错误 backend 模型和无效并发', () => {
+    expect(() =>
+      buildMagpieCreateRequest({ backend: 'claude', account: ' ' })
+    ).toThrow(/account/)
+    expect(() =>
+      buildMagpieCreateRequest({
+        backend: 'claude',
+        account: 'a@test',
+        model: 'agy-cli/gemini-4-flash',
+      })
+    ).toThrow(/claude/)
+    expect(() =>
+      buildMagpieCreateRequest({ backend: 'claude', account: 'a@test', maxConcurrency: 0 })
+    ).toThrow(/max concurrency/)
+  })
+
+  it('没有手选出口时仍将自动分配交给服务器处理', () => {
+    const request = buildMagpieCreateRequest({
+      backend: 'agy-cli',
+      account: 'gemini@example.test',
+    })
+    expect('auto_allocate_proxy' in request && request.auto_allocate_proxy).toBe(true)
+    expect(request).not.toHaveProperty('proxy_id')
   })
 
   it('登录请求返回 Web URL 或无 URL 的部署凭据状态', async () => {
@@ -32,6 +118,8 @@ describe('Magpie 槽位请求行为', () => {
     }
     const result = await magpieLoginRequest('slot / 1', request)
     expect(result).toEqual({ method: 'deployment-credential', message: 'AgY 使用部署 OAuth' })
-    expect(calls).toEqual([{ path: '/api/panel/magpie/slots/slot%20%2F%201/login', method: 'POST' }])
+    expect(calls).toEqual([
+      { path: '/api/panel/magpie/slots/slot%20%2F%201/login', method: 'POST' },
+    ])
   })
 })

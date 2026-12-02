@@ -219,6 +219,7 @@ export function VmListPage() {
   const nodeGone = useNodeGone(deleteTarget)
   const [createOpen, setCreateOpen] = useState(false)
   const [magpieOpen, setMagpieOpen] = useState(false)
+  const [createMagpieOpen, setCreateMagpieOpen] = useState(false)
   const [batchMode, setBatchMode] = useState(false)
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set())
   const [selectAnchor, setSelectAnchor] = useState<string | null>(null)
@@ -439,7 +440,13 @@ export function VmListPage() {
               </Button>
             ) : null}
             {isAdmin ? (
-              <Button variant='outline' onClick={() => setMagpieOpen(true)}>
+              <Button
+                variant='outline'
+                onClick={() => {
+                  setCreateMagpieOpen(true)
+                  setCreateOpen(true)
+                }}
+              >
                 <Network /> 创建 Magpie 槽
               </Button>
             ) : null}
@@ -896,13 +903,25 @@ export function VmListPage() {
       />
       <CreateVmDialog
         open={createOpen}
-        onOpenChange={setCreateOpen}
+        startWithMagpie={createMagpieOpen}
+        onOpenChange={(open) => {
+          setCreateOpen(open)
+          if (!open) setCreateMagpieOpen(false)
+        }}
         onUseMagpie={() => {
           setCreateOpen(false)
           setMagpieOpen(true)
         }}
       />
-      <MagpieSlotsDialog open={magpieOpen} onOpenChange={setMagpieOpen} />
+      <MagpieSlotsDialog
+        open={magpieOpen}
+        onOpenChange={setMagpieOpen}
+        onCreateSlot={() => {
+          setMagpieOpen(false)
+          setCreateMagpieOpen(true)
+          setCreateOpen(true)
+        }}
+      />
     </PageHeader>
   )
 }

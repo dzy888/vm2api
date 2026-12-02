@@ -17,7 +17,6 @@ import { isBindWildcardHost, readRoutingConfigFile } from '../core/config.mjs'
 import { getVm, vmHasClaudeCredential } from '../vm/vm-registry.mjs'
 import { isCodexVm } from '../vm/vm-kind.mjs'
 import { isMagpieRuntimeSlot } from '../pool/schedule-eligibility.mjs'
-import { modelMatchesAllowlist } from '../pool/slot-model-gate.mjs'
 import { summarizeCodexSlot, readCodexAccounts, writeCodexAccounts } from '../vm/codex-slot.mjs'
 import { isLocalEgressProxy } from '../vm/egress.mjs'
 import { hostProxyUrlForVm } from '../vm/slot-host.mjs'
@@ -36,6 +35,7 @@ import {
 } from '../protocol/gpt-model-policy.mjs'
 import { modelsDevMeta } from './price-catalog.mjs'
 import { listOfficialModels, validateOfficialModel } from '../protocol/models.mjs'
+import { listGeminiPolicyModels } from '../protocol/gemini-model-policy.mjs'
 import {
   fetchChatgptModelCatalog,
   refreshCodexAccessToken,
@@ -334,12 +334,16 @@ export async function resolveTestModels({
   const vm = vmId && projectRoot ? getVm(projectRoot, vmId) : null
   const kind = vm ? (isCodexVm(vm) ? 'openai' : 'anthropic') : normalizeTestPlatform(platform)
   if (vm?.magpie_slot && vm.magpie_model) {
-    const id = String(vm.magpie_model)
-      .replace(/^claude\//, '')
-      .trim()
+    const backend = String(vm.magpie_backend || vm.magpie_provider || vm.magpie?.backend || '').trim()
+    const configured = Array.isArray(vm.magpie_models) && vm.magpie_models.length ? vm.magpie_models : [vm.magpie_model]
+    const modelScope = configured.includes(`${backend}/*`)
+      ? backend === 'agy-cli'
+        ? listGeminiPolicyModels().map((item) => ({ id: item.id, label: item.display_name || item.id, family: 'gemini', source: 'magpie-backend' }))
+        : listOfficialModels().map((item) => ({ id: String(item.id).replace(/^claude\//, ''), label: item.display_name || item.id, family: 'claude', source: 'magpie-backend' }))
+      : configured.map((item) => ({ id: String(item).replace(new RegExp(`^${backend}/`), ''), label: String(item), family: backend === 'agy-cli' ? 'gemini' : 'claude', source: 'magpie-scope' }))
     return {
-      items: [{ id, label: id, family: 'claude', source: 'magpie-manifest' }],
-      platform: 'anthropic',
+      items: modelScope,
+      platform: backend === 'agy-cli' ? 'all' : 'anthropic',
       protocol: 'anthropic.messages',
       inbound_path: '/v1/messages',
       source: 'magpie-manifest',
@@ -1112,15 +1116,18 @@ export async function runVmTestChat(opts = {}) {
 
   let model = String(opts.model || '').trim()
   let serviceTier = null
+  const magpieBackend = magpieRuntime ? String(vm.magpie_backend || vm.magpie_provider || vm.magpie?.backend || '').trim() : ''
   if (!model) {
-    const models = listTestableModels(codex ? 'openai' : 'anthropic')
+    const models = magpieRuntime ? (magpieBackend === 'agy-cli' ? listGeminiPolicyModels() : listOfficialModels()) : listTestableModels(codex ? 'openai' : 'anthropic')
     model = magpieRuntime
-      ? String(vm.magpie_model || '').replace(/^claude\//, '')
+      ? String(vm.magpie_model || '').replace(new RegExp(`^${magpieBackend}/`), '')
       : models[0]?.id || (codex ? 'gpt-5.4' : 'claude-haiku-4-5-20251001')
   }
   if (magpieRuntime) {
-    const configuredModel = String(vm.magpie_model || '').replace(/^claude\//, '')
-    if (!configuredModel || !modelMatchesAllowlist(model, [vm.magpie_model])) {
+    const configuredModels = Array.isArray(vm.magpie_models) && vm.magpie_models.length ? vm.magpie_models : [vm.magpie_model]
+    const requested = model.includes('/') ? model : `${magpieBackend}/${model}`
+    const inScope = configuredModels.some((pattern) => pattern === `${magpieBackend}/*` || pattern === requested)
+    if (!magpieBackend || !inScope) {
       return done({
         ok: false,
         vm_id: vmId,
@@ -1161,7 +1168,7 @@ export async function runVmTestChat(opts = {}) {
         duration_ms: Date.now() - started,
       })
     }
-  } else {
+  } else if (!magpieRuntime) {
     const validated = validateOfficialModel(model)
     if (validated?.error) {
       push('error', `模型不可用: ${validated.error.message || validated.error}`)
@@ -1186,7 +1193,7 @@ export async function runVmTestChat(opts = {}) {
       })
     }
   }
-  if (codex !== isGptTestModel(model)) {
+  if (!magpieRuntime && codex !== isGptTestModel(model)) {
     const message = codex ? 'Codex slot only accepts GPT models' : 'Claude slot only accepts Claude models'
     push('error', message)
     return done({
@@ -1200,8 +1207,8 @@ export async function runVmTestChat(opts = {}) {
   }
 
   const prompt = String(opts.prompt || DEFAULT_PROMPT).trim() || DEFAULT_PROMPT
-  const params = getModelParams(model) || {}
-  const caps = getCapabilities(model) || {}
+  const params = magpieRuntime && magpieBackend === 'agy-cli' ? {} : getModelParams(model) || {}
+  const caps = magpieRuntime ? {} : getCapabilities(model) || {}
   const rawEffort = opts.reasoning_effort ?? opts.effort
   const effort = normalizeCodexReasoningEffort(
     rawEffort == null || rawEffort === '' ? (codex ? DEFAULT_CODEX_REASONING_EFFORT : '') : rawEffort,
@@ -1238,6 +1245,15 @@ export async function runVmTestChat(opts = {}) {
       accept: 'text/event-stream',
     }
     identitySource = 'codex'
+  } else if (magpieBackend === 'agy-cli') {
+    inbound = {
+      model,
+      contents: [{ role: 'user', parts: [{ text: prompt }] }],
+    }
+    headers = {
+      'user-agent': String(opts.userAgent || 'kin-console-test/1.0'),
+      accept: 'application/json',
+    }
   } else {
     const slot = slotTestIdentity(projectRoot, vm)
     identitySource = slot.identity_source || 'slot'

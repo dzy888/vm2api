@@ -24,6 +24,7 @@ import {
   validateAntigravityTargetAdmission,
 } from '../protocol/gemini-convert.mjs'
 import { resolveEffectiveAgyAcpPolicy } from './agy-acp-spec.mjs'
+import { magpieModelMatchesSlot } from './slot-prefs.mjs'
 import { canonicalizeInboundForAntigravity } from './prompt-normalizer.mjs'
 import {
   createToolIdOwnerTracker,
@@ -4305,7 +4306,7 @@ export function createGeminiScheduler({
         const magpieBackend = pref?.inference_backend && pref.inference_backend !== 'native'
         if (magpieBackend && magpieSlots) {
           const slot = magpieSlots.get(pref.magpie_slot_id || environment.id)
-          if (!slot || ['missing', 'drift', 'unregistered'].includes(slot.status) || slot.schedulable !== true || (slot.backend || slot.provider) !== pref.inference_backend || slot.model !== pref.magpie_model) continue
+          if (!slot || ['missing', 'drift', 'unregistered'].includes(slot.status) || slot.schedulable !== true || (slot.backend || slot.provider) !== pref.inference_backend || !magpieModelMatchesSlot(pref.magpie_model, slot)) continue
         }
         if (
           (!magpieBackend &&

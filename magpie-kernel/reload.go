@@ -78,7 +78,8 @@ func slotInventory(kernel *Kernel) map[string]any {
 		kernel.egressMu.Lock()
 		egress, egressChecked := kernel.egressChecks[id]
 		kernel.egressMu.Unlock()
-		slots = append(slots, map[string]any{"id": id, "provider": slot.Backend, "provider_alias": slot.Backend, "backend": slot.Backend, "model": slot.Model, "account": slot.Account, "max_concurrency": kernel.slotLimiterSettings(slot).maxConcurrency, "keys_present": len(slot.apiKey) > 0, "egress_check_enabled": kernel.config.VerifyEgress || slot.EgressReporterTokenFile != "", "egress_checked": egressChecked && !egress.checked.IsZero(), "egress_ok": egressChecked && egress.ok && time.Since(egress.checked) < probeFresh, "isolation_checked": checked, "isolation_ok": checked && isolation.ok})
+		limits := kernel.slotLimiterSettings(slot)
+		slots = append(slots, map[string]any{"id": id, "provider": slot.Backend, "provider_alias": slot.Backend, "backend": slot.Backend, "model": slot.Model, "models": slot.Models, "account": slot.Account, "max_concurrency": limits.maxConcurrency, "max_rpm": limits.maxRPM, "queue_limit": limits.queueLimit, "queue_wait_seconds": int(limits.queueWait.Seconds()), "min_interval_ms": int(limits.minInterval.Milliseconds()), "keys_present": len(slot.apiKey) > 0, "egress_check_enabled": kernel.config.VerifyEgress || slot.EgressReporterTokenFile != "", "egress_checked": egressChecked && !egress.checked.IsZero(), "egress_ok": egressChecked && egress.ok && time.Since(egress.checked) < probeFresh, "isolation_checked": checked, "isolation_ok": checked && isolation.ok})
 	}
 	return map[string]any{"ok": true, "slots": slots, "revision": configRevision(kernel.config)}
 }

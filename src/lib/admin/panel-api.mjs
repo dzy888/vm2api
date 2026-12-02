@@ -2677,6 +2677,7 @@ function enrichVm(v, accountQuota, active, extras = {}) {
     magpie_slot: v.magpie_slot || null,
     magpie_account: v.magpie_account || null,
     magpie_model: v.magpie_model || null,
+    magpie_models: Array.isArray(v.magpie_models) ? v.magpie_models : null,
     machine: v.machine || null,
     inference_engine: v.inference_engine || null,
     persona_preset: v.persona_preset || null,

@@ -533,19 +533,27 @@ unixTest('Magpie worker health probe sends the managed slot selector', async (t)
 
 unixTest('Magpie Claude queue errors preserve status and code for caller failover', async (t) => {
   let seenSlot = null
+  let seenModel = null
+  let seenEnvelope = null
   const fx = await fixture((req, res) => {
     seenSlot = req.headers['x-craggemini-account']
+    seenModel = req.headers['x-magpie-model']
     res.writeHead(429, { 'content-type': 'application/json', 'retry-after': '1' })
     res.end(JSON.stringify({ type: 'error', error: { type: 'api_error', code: 'magpie_queue_full', message: 'busy' } }))
   })
   t.after(() => fx.close())
   fx.exec.vm.magpie_slot = 'slot-claude'
+  fx.exec.vm.magpie_backend = 'claude'
+  fx.exec.vm.magpie_model = 'claude/claude-sonnet-5-5'
+  fx.exec.vm.magpie_models = ['claude/*']
   const result = await streamGoWorker({
     exec: fx.exec,
-    body: { model: 'claude-sonnet-5-5', stream: true, messages: [{ role: 'user', content: 'hi' }] },
+    body: { model: 'claude-opus-5-5', stream: true, messages: [{ role: 'user', content: 'hi' }] },
     onEvent() {},
+    onEnvelope(envelope) { seenEnvelope = envelope },
   })
   assert.equal(seenSlot, 'slot-claude')
+  assert.equal(seenModel, 'claude/claude-opus-5-5', JSON.stringify(seenEnvelope))
   assert.equal(result.ok, false)
   assert.equal(result.status, 429)
   assert.equal(result.body.error.code, 'magpie_queue_full')

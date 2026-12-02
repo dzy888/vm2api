@@ -25,8 +25,20 @@ export const DEFAULT_GEMINI_CONFIG = Object.freeze({
 
 const UNSCHEDULABLE_REASON_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/
 const INFERENCE_BACKENDS = new Set(['native', 'agy-cli', 'claude'])
-const MAGPIE_MODEL_RE = /^(agy-cli|claude)\/[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$/
+const MAGPIE_MODEL_RE = /^(agy-cli|claude)\/(?:\*|[A-Za-z0-9][A-Za-z0-9._/-]{0,127})$/
 const SLOT_CODE_RE = /^g-\d{2,}$/i
+
+export function magpieModelMatchesSlot(preferredModel, slot) {
+  const preferred = typeof preferredModel === 'string' ? preferredModel.trim() : ''
+  if (!preferred) return true
+  const backend = slot?.backend || slot?.provider
+  if (!backend || !['claude', 'agy-cli'].includes(backend)) return false
+  if (preferred.includes('/') && !preferred.startsWith(`${backend}/`)) return false
+  if (preferred === `${backend}/*`) {
+    return Array.isArray(slot.models) ? slot.models.includes(preferred) : slot.model === preferred
+  }
+  return slot.model === preferred || slot.models?.includes(preferred) || slot.models?.includes(`${backend}/*`)
+}
 
 export function parseGeminiSlotCode(value) {
   if (value === null || value === undefined || value === '') return { ok: true, value: null }

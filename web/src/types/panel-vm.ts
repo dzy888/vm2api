@@ -195,6 +195,10 @@ export type KvmProbe = {
 export type VmCreateOptions = {
   vm: unknown
   kvm: KvmProbe
+  concurrency?: {
+    default_max_per_account?: number
+    default_max_rpm?: number
+  }
   /** CRAG support for this machine only; cluster nodes use their placement preflight. */
   crag_supported: boolean
 }
@@ -571,6 +575,7 @@ export type Vm = {
   magpie_slot?: string | null
   magpie_account?: string | null
   magpie_model?: string | null
+  magpie_models?: string[] | null
   egress_verified?: boolean
   egress_ip?: string | null
   egress_asn?: string | null

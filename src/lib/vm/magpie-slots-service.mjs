@@ -27,8 +27,21 @@ function modelMatches(provider, model) {
   return model.slice(provider.length + 1).split('/').every((part) => /^[A-Za-z0-9._~+@-]{1,128}$/.test(part) && part !== '.' && part !== '..')
 }
 
+function modelPatterns(provider, patterns) {
+  if (!Array.isArray(patterns) || patterns.length === 0) return [`${provider}/*`]
+  const normalized = patterns.map((item) => String(item || '').trim())
+  if (normalized.some((item) => item !== `${provider}/*` && !modelMatches(provider, item))) {
+    throw new Error(`models must contain ${provider} model patterns`)
+  }
+  return [...new Set(normalized)]
+}
+
 function normalizeAccount(account) {
   return String(account || '').trim().toLowerCase()
+}
+
+function hasExplicitEgress(body) {
+  return [body?.proxy_id, body?.egress_proxy_id, body?.proxy].some((value) => typeof value === 'string' && value.trim())
 }
 
 function runtimeOf(vm) {
@@ -56,7 +69,10 @@ function validateSlot(slot) {
   for (const field of ['max_concurrency', 'max_rpm', 'queue_wait_seconds', 'min_interval_ms']) {
     if (slot[field] != null && (!Number.isInteger(slot[field]) || slot[field] < 0)) throw new Error(`${field} must be a non-negative integer`)
   }
-  return { ...slot, backend: provider }
+  if (slot.models != null && (!Array.isArray(slot.models) || slot.models.some((item) =>
+    item !== `${provider}/*` && !modelMatches(provider, item),
+  ))) throw new Error(`models must contain ${provider} model patterns`)
+  return { ...slot, backend: provider, models: Array.isArray(slot.models) ? modelPatterns(provider, slot.models) : [slot.model] }
 }
 
 function kernelRequest(config, method, requestPath, body = null, transport = null) {
@@ -166,6 +182,7 @@ export function createMagpieSlotsService({ projectRoot, config, createManaged, c
       id: vm.magpie_slot,
       provider,
       model: vm.magpie_model || null,
+      models: vm.magpie_models || vm.magpie?.models || null,
       account: vm.magpie_account || null,
       mode: vm.managed || vm.magpie_managed ? 'managed' : 'external',
       source: 'vm',
@@ -193,10 +210,13 @@ export function createMagpieSlotsService({ projectRoot, config, createManaged, c
       const vmConfig = vm?._vm || {}
       const effective = { ...(spec || {}), ...(live || {}) }
       if (!effective.model && vmConfig.magpie_model) effective.model = vmConfig.magpie_model
+      if (!effective.models && Array.isArray(vmConfig.magpie_models)) effective.models = vmConfig.magpie_models
       if (!effective.account && vmConfig.magpie_account) effective.account = vmConfig.magpie_account
       if (!providerOf(effective) && vm?.provider) effective.backend = vm.provider
       const provider = providerOf(effective) || vm?.provider || null
-      const differs = (left, right) => left.model !== right.model || normalizeAccount(left.account) !== normalizeAccount(right.account) || providerOf(left) !== providerOf(right)
+      const modelsOf = (entry) => Array.isArray(entry?.models) && entry.models.length ? entry.models : entry?.model ? [entry.model] : []
+      const differs = (left, right) => left.model !== right.model || normalizeAccount(left.account) !== normalizeAccount(right.account) || providerOf(left) !== providerOf(right) ||
+        JSON.stringify(modelsOf(left)) !== JSON.stringify(modelsOf(right))
       const inconsistent = Boolean((spec && live && differs(spec, live)) || (vm && [spec, live].filter(Boolean).some((item) => differs(item, { ...vm, backend: vm.provider }))))
       const managed = vm?.mode === 'managed'
       const source = managed ? 'managed' : vm?._vm?.magpie_source === 'manifest' ? 'manifest' : vm ? 'manual' : 'manifest'
@@ -208,6 +228,7 @@ export function createMagpieSlotsService({ projectRoot, config, createManaged, c
       const isolation = live?.isolation || live?.account_isolation || null
       return {
         id, backend: provider || null, provider: provider || null, model: effective.model || vm?.model || null,
+        models: effective.models || vm?.models || (effective.model ? [effective.model] : []),
         account: effective.account || vm?.account || null,
         mode: effective.mode === 'managed' || vm?.mode === 'managed' ? 'managed' : 'external',
         source, status, magpie_registry_status: registryStatus, enable_status: enableStatus, enable_probe: pendingEnableProbe,
@@ -236,7 +257,7 @@ export function createMagpieSlotsService({ projectRoot, config, createManaged, c
         const existing = existingSummary ? getVm(projectRoot, existingSummary.id) || existingSummary : getVm(projectRoot, id)
         if (existing?.magpie_deleted || existing?.managed === true || existing?.magpie_managed === true || (existing && existing.magpie_slot !== id)) continue
         const vmId = existing?.id || id
-        const fields = { id: vmId, name: existing?.name || id, magpie_slot: id, magpie_provider: provider, magpie_backend: provider, magpie_account: record.account, magpie_model: record.model, runtime_type: runtimeOf(existing), kernel: 'magpie', ...osKernelField(existing), managed: false, magpie_source: 'manifest', magpie_manifest_rev: kernel.revision, runtime: { ...existing?.runtime, type: runtimeOf(existing), worker_socket: magpie.worker_socket, kernel_socket: magpie.worker_socket, worker_token_file: magpie.worker_token_file } }
+        const fields = { id: vmId, name: existing?.name || id, magpie_slot: id, magpie_provider: provider, magpie_backend: provider, magpie_account: record.account, magpie_model: record.model, magpie_models: record.models || [record.model], runtime_type: runtimeOf(existing), kernel: 'magpie', ...osKernelField(existing), managed: false, magpie_source: 'manifest', magpie_manifest_rev: kernel.revision, runtime: { ...existing?.runtime, type: runtimeOf(existing), worker_socket: magpie.worker_socket, kernel_socket: magpie.worker_socket, worker_token_file: magpie.worker_token_file } }
         const next = existing ? { ...existing, ...fields, runtime: { ...existing.runtime, ...fields.runtime } } : { ...fields, status: 'stopped', schedulable: false }
         if (existing && existing.status === 'stopped' && existing.magpie_account !== record.account) next.magpie_account_verified = false
         if (!existing || JSON.stringify(existing) !== JSON.stringify(next)) {
@@ -251,21 +272,30 @@ export function createMagpieSlotsService({ projectRoot, config, createManaged, c
 
   async function create(body) {
     const requested = { ...(body || {}) }
-    const mode = requested.mode || 'external'
+    const mode = requested.mode || 'managed'
     if (mode === 'managed') {
+      requested.mode = mode
       if (requested.hypervisor != null && !['docker', 'kvm'].includes(requested.hypervisor)) throw Object.assign(new Error('Magpie hypervisor 必须是 docker 或 kvm'), { status: 400, code: 'invalid_magpie_hypervisor' })
       requested.hypervisor ??= 'docker'
-      if (typeof createManaged !== 'function') throw unavailable('createManaged')
       const provider = String(requested.provider || requested.backend || '').toLowerCase()
       if (!PROVIDERS.has(provider)) throw new Error('provider must be claude or agy-cli')
-      const model = requested.model
+      const model = requested.model || (provider === 'claude' ? 'claude/claude-sonnet-5-5' : 'agy-cli/gemini-4-flash')
+      requested.model = model
+      requested.models = modelPatterns(provider, requested.models || requested.magpie_models)
+      if (!requested.models.length) throw new Error(`models must contain ${provider} model patterns`)
       if (!modelMatches(provider, model)) throw new Error(`model must use ${provider}/ and valid path segments`)
       if (typeof requested.account !== 'string' || !requested.account.trim()) throw new Error('account is required')
+      requested.runtime_type = requested.hypervisor
+      requested.kernel = 'magpie'
+      requested.managed = true
+      const explicitEgress = hasExplicitEgress(requested)
+      if (!explicitEgress) requested.auto_allocate_proxy = true
       if (requested.create_gemini_env && typeof createGeminiEnvironment !== 'function') throw unavailable('createGeminiEnvironment')
       return locked(async () => {
         await assertAccountAvailable(requested.account)
-        await assertEgress(requested)
-        const result = await createManaged({ ...requested, provider, backend: provider, kernel: 'magpie', runtime_type: requested.hypervisor, managed: true, magpie_backend: provider, magpie_provider: provider, magpie_model: model, magpie_account: requested.account, start: requested.start !== false })
+        if (explicitEgress) await assertEgress(requested)
+        if (typeof createManaged !== 'function') throw unavailable('createManaged')
+        const result = await createManaged({ ...requested, provider, backend: provider, kernel: 'magpie', runtime_type: requested.hypervisor, managed: true, magpie_backend: provider, magpie_provider: provider, magpie_model: model, magpie_models: requested.models, magpie_account: requested.account, start: requested.start !== false })
         try {
           if (requested.create_gemini_env) await createGeminiEnvironment(result, {
             ...body,
@@ -296,6 +326,9 @@ export function createMagpieSlotsService({ projectRoot, config, createManaged, c
     requested.kernel = 'magpie'
     const provider = String(requested.provider || requested.backend || '').toLowerCase()
     if (!PROVIDERS.has(provider)) throw new Error('provider must be claude or agy-cli')
+    requested.model ||= provider === 'claude' ? 'claude/claude-sonnet-5-5' : 'agy-cli/gemini-4-flash'
+    requested.models ||= requested.magpie_models
+    if (requested.concurrency != null && requested.max_concurrency == null) requested.max_concurrency = requested.concurrency
     const defaults = magpie.slot_defaults?.[provider]
     if (!defaults || typeof defaults !== 'object') throw new Error(`magpie.slot_defaults.${provider} is required`)
       const id = requested.id || `magpie-${randomUUID()}`
@@ -315,10 +348,10 @@ export function createMagpieSlotsService({ projectRoot, config, createManaged, c
       if (old.slots[slot.id]) throw new Error(`slot ${slot.id} already exists`)
       const account = normalizeAccount(slot.account)
       await assertAccountAvailable(slot.account, slot.id)
-      await assertEgress(requested)
+      if (hasExplicitEgress(requested)) await assertEgress(requested)
       const vmId = requested.vm_id || slot.id
       if (getVm(projectRoot, vmId)) throw new Error(`VM ${vmId} already exists`)
-      const kernelFields = ['id', 'backend', 'model', 'account', 'base_url', 'api_key_file', 'gateway_key', 'admin_key_file', 'proxy', 'egress_report_token_file', 'max_concurrency', 'max_rpm', 'queue_wait_seconds', 'min_interval_ms']
+      const kernelFields = ['id', 'backend', 'model', 'models', 'account', 'base_url', 'api_key_file', 'gateway_key', 'admin_key_file', 'proxy', 'egress_report_token_file', 'max_concurrency', 'max_rpm', 'queue_limit', 'queue_wait_seconds', 'min_interval_ms']
       const kernelSlot = Object.fromEntries(Object.entries(slot).filter(([key]) => kernelFields.includes(key)))
       const next = { ...old, slots: { ...old.slots, [slot.id]: kernelSlot } }
       fs.mkdirSync(path.dirname(file), { recursive: true })
@@ -355,6 +388,7 @@ export function createMagpieSlotsService({ projectRoot, config, createManaged, c
           magpie_provider: provider,
           magpie_backend: provider,
           magpie_model: slot.model,
+          magpie_models: slot.models,
           magpie_account: slot.account,
           magpie_source: 'manual',
           magpie_manifest_rev: (await kernelSlots()).revision,
@@ -466,7 +500,7 @@ export function createMagpieSlotsService({ projectRoot, config, createManaged, c
         for (const slot of slots) {
           const existing = getVm(projectRoot, slot.id)
           if (existing?.magpie_slot && existing.magpie_slot !== slot.id) throw new Error(`VM ${slot.id} belongs to another Magpie slot`)
-          const next = { ...(existing || {}), id: slot.id, name: existing?.name || slot.name || slot.id, runtime_type: runtimeOf(existing), kernel: 'magpie', ...osKernelField(existing), managed: false, magpie_slot: slot.id, magpie_provider: slot.backend, magpie_model: slot.model, magpie_account: slot.account, magpie_source: 'manifest', magpie_manifest_rev: (await kernelSlots()).revision, runtime: { ...existing?.runtime, type: runtimeOf(existing), worker_socket: workerSocket, kernel_socket: workerSocket, worker_token_file: workerTokenFile }, status: existing?.status || 'stopped', schedulable: existing?.schedulable === true }
+          const next = { ...(existing || {}), id: slot.id, name: existing?.name || slot.name || slot.id, runtime_type: runtimeOf(existing), kernel: 'magpie', ...osKernelField(existing), managed: false, magpie_slot: slot.id, magpie_provider: slot.backend, magpie_model: slot.model, magpie_models: slot.models || [slot.model], magpie_account: slot.account, magpie_source: 'manifest', magpie_manifest_rev: (await kernelSlots()).revision, runtime: { ...existing?.runtime, type: runtimeOf(existing), worker_socket: workerSocket, kernel_socket: workerSocket, worker_token_file: workerTokenFile }, status: existing?.status || 'stopped', schedulable: existing?.schedulable === true }
           if (!existing || JSON.stringify(existing) !== JSON.stringify(next)) { atomicWriteJson(path.join(projectRoot, 'vms', `${slot.id}.json`), next, { mode: 0o600 }); imported.push(slot.id) }
         }
         for (const id of removedIds) {
@@ -565,7 +599,7 @@ export function createMagpieSlotsService({ projectRoot, config, createManaged, c
       return locked(async () => {
         const vmSummary = findVmForSlot(id)
         const vm = vmSummary ? getVm(projectRoot, vmSummary.id) || vmSummary : null
-        const patched = vm ? patchVmRecord(projectRoot, vm.id, { magpie_backend: provider, magpie_provider: provider, magpie_model: live.model, magpie_account: live.account, magpie_source: vm.magpie_source || 'manifest', magpie_registry_status: 'registered' }) : null
+        const patched = vm ? patchVmRecord(projectRoot, vm.id, { magpie_backend: provider, magpie_provider: provider, magpie_model: live.model, magpie_models: live.models || [live.model], magpie_account: live.account, magpie_source: vm.magpie_source || 'manifest', magpie_registry_status: 'registered' }) : null
         audit('slot.repair', { id, authority: 'kernel' })
         return { id, vm: patched, slot: { id, backend: provider, provider, model: live.model, account: live.account } }
       })
@@ -582,7 +616,7 @@ export function createMagpieSlotsService({ projectRoot, config, createManaged, c
       atomicWriteJson(manifestPath(), next, { mode: 0o600 })
       try {
         await reloadKernel()
-        const patched = patchVmRecord(projectRoot, vm.id, { magpie_backend: slot.backend, magpie_provider: slot.backend, magpie_model: slot.model, magpie_account: slot.account, magpie_source: 'manifest', magpie_registry_status: 'registered' })
+        const patched = patchVmRecord(projectRoot, vm.id, { magpie_backend: slot.backend, magpie_provider: slot.backend, magpie_model: slot.model, magpie_models: slot.models || [slot.model], magpie_account: slot.account, magpie_source: 'manifest', magpie_registry_status: 'registered' })
         audit('slot.repair', { id, authority: 'panel' })
         return { id, vm: patched }
       } catch (error) {

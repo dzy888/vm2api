@@ -4,6 +4,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
+import { createHash } from 'node:crypto'
 import '../fixtures/kin-computer-test-env.mjs'
 import { createPanelHandler } from '../../src/lib/admin/panel-routes.mjs'
 import { rustKernelHealth, streamRustKernel } from '../../src/lib/transport/rust-kernel-client.mjs'
@@ -15,10 +16,11 @@ import {
 import { slotAllowsModel } from '../../src/lib/pool/slot-model-gate.mjs'
 import { getVm, listVms } from '../../src/lib/vm/vm-registry.mjs'
 
-function setup(project, manifest, getMagpieSlotsService = undefined) {
+function setup(project, manifest, getMagpieSlotsService = undefined, options = {}) {
   const response = {}
   const handle = createPanelHandler({
     cfg: { paths: { project }, vm: { id: null } },
+    ...(options.routingConfig ? { routingConfig: options.routingConfig } : {}),
     getMagpieSlotsService,
     probeLocalKvm: async () => ({ ok: true }),
     requireAuth(req) {
@@ -32,7 +34,7 @@ function setup(project, manifest, getMagpieSlotsService = undefined) {
       return true
     },
     readBody: async () => manifest,
-    proxyPool: {
+    proxyPool: options.proxyPool || {
       snapshot: () => ({ proxies: [{ id: 'proxy-smoke', scheme: 'socks5', enabled: true, status: 'ok', bind_limit: 5, bound_vm_ids: [] }] }),
       bind: () => ({ ok: true, proxy: { id: 'proxy-smoke', scheme: 'socks5', url: 'socks5://proxy.test:1080' } }),
       getProxyForVm: () => ({ id: 'proxy-smoke', scheme: 'socks5', url: 'socks5://proxy.test:1080' }),
@@ -43,6 +45,70 @@ function setup(project, manifest, getMagpieSlotsService = undefined) {
     },
   })
   return { handle, response }
+}
+
+function seedManagedMagpieStore(project, t) {
+  const previous = process.env.KIN_SHARED_STORE_DIR
+  const store = path.join(project, 'store')
+  const magpie = path.join(store, 'magpie', 'v1')
+  const claude = path.join(store, 'claude', 'v1')
+  const agy = path.join(store, 'agy', 'current')
+  fs.mkdirSync(path.join(magpie, 'bin'), { recursive: true })
+  fs.mkdirSync(path.join(magpie, 'assets'))
+  fs.mkdirSync(claude, { recursive: true })
+  fs.mkdirSync(agy, { recursive: true })
+  const manifest = { version: '1.0.0', claude_version: '2.1.332', sha256: {} }
+  for (const name of ['bin/magpie-kernel', 'magpie']) {
+    fs.writeFileSync(path.join(magpie, name), name, { mode: 0o755 })
+    manifest.sha256[name] = createHash('sha256').update(name).digest('hex')
+  }
+  fs.writeFileSync(path.join(claude, 'claude'), 'claude/current/claude', { mode: 0o755 })
+  manifest.sha256['claude/current/claude'] = createHash('sha256').update('claude/current/claude').digest('hex')
+  manifest.agy_sha256 = createHash('sha256').update('agy').digest('hex')
+  fs.writeFileSync(path.join(magpie, 'manifest.json'), JSON.stringify(manifest))
+  fs.writeFileSync(path.join(agy, 'agy'), 'agy', { mode: 0o755 })
+  fs.writeFileSync(path.join(agy, 'manifest.json'), JSON.stringify({ version: '1.0.0', agy_sha256: manifest.agy_sha256 }))
+  fs.symlinkSync('v1', path.join(store, 'magpie', 'current'))
+  fs.symlinkSync('v1', path.join(store, 'claude', 'current'))
+  process.env.KIN_SHARED_STORE_DIR = store
+  t.after(() => {
+    if (previous === undefined) delete process.env.KIN_SHARED_STORE_DIR
+    else process.env.KIN_SHARED_STORE_DIR = previous
+  })
+}
+
+function trackedProxyPool(proxies, { failTimezone = false } = {}) {
+  const rows = proxies.map((proxy) => ({ bound_vm_ids: [], ...proxy }))
+  const bindings = new Map()
+  return {
+    snapshot: () => ({ proxies: rows.map((row) => ({ ...row, bound_vm_ids: [...row.bound_vm_ids] })) }),
+    bind(proxyId, vmId) {
+      const row = rows.find((candidate) => candidate.id === proxyId)
+      if (!row) return { ok: false, error: 'proxy_not_found' }
+      if (row.bound_vm_ids.length) return { ok: false, error: 'proxy_exclusive_binding' }
+      row.bound_vm_ids.push(vmId)
+      bindings.set(vmId, proxyId)
+      return { ok: true, proxy: this.getProxyForVm(vmId) }
+    },
+    getProxyForVm(vmId) {
+      const row = rows.find((candidate) => candidate.id === bindings.get(vmId))
+      return row ? { ...row, url: `${row.scheme}://${row.host}:${row.port}` } : null
+    },
+    unbindVm(vmId) {
+      const proxyId = bindings.get(vmId)
+      const row = rows.find((candidate) => candidate.id === proxyId)
+      if (row) row.bound_vm_ids = row.bound_vm_ids.filter((id) => id !== vmId)
+      bindings.delete(vmId)
+    },
+    proxyTimezone: () => {
+      if (failTimezone) throw new Error('timezone probe interrupted')
+      return 'UTC'
+    },
+    timezoneForVm: () => 'UTC',
+    followProxyTimezoneEnabled: () => false,
+    bindings,
+    rows,
+  }
 }
 
 test('managed internal creation validates both backends without invoking HTTP', async (t) => {
@@ -67,6 +133,7 @@ test('legacy Magpie runtime_type is explicitly rejected', async (t) => {
 test('managed HTTP VM creation accepts the agy-cli model namespace', async (t) => {
   const project = fs.mkdtempSync(path.join(os.tmpdir(), 'magpie-agy-route-'))
   t.after(() => fs.rmSync(project, { recursive: true, force: true }))
+  seedManagedMagpieStore(project, t)
   const { handle, response } = setup(project, {
     id: 'managed-agy-route',
     runtime_type: 'docker',
@@ -93,9 +160,179 @@ test('managed HTTP VM creation accepts the agy-cli model namespace', async (t) =
   assert.ok(fs.statSync(hardwareDir).isDirectory())
 })
 
+test('托管 Magpie 最小请求使用默认模型、Docker、OS 和全局并发，并自动绑定独立 SOCKS5', async (t) => {
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), 'magpie-managed-defaults-'))
+  t.after(() => fs.rmSync(project, { recursive: true, force: true }))
+  seedManagedMagpieStore(project, t)
+  const pool = trackedProxyPool([
+    { id: 'proxy-http', scheme: 'http', kind: 'http', enabled: true, status: 'ok', host: 'http.test', port: 8080 },
+    { id: 'proxy-bound', scheme: 'socks5', kind: 'socks5', enabled: true, status: 'ok', host: 'bound.test', port: 1080, bound_vm_ids: ['existing'] },
+    { id: 'proxy-socks', scheme: 'socks5', kind: 'socks5', enabled: true, status: 'ok', host: 'socks.test', port: 1080 },
+  ])
+  const { handle, response } = setup(project, {
+    id: 'managed-defaults',
+    kernel: 'magpie',
+    managed: true,
+    backend: 'agy-cli',
+    account: 'gemini@example.test',
+    start: false,
+  }, undefined, {
+    proxyPool: pool,
+    routingConfig: { vm: { default_kernel: 'debian-12' }, concurrency: { default_max_per_account: 9 } },
+  })
+  await handle({ method: 'POST', url: '/api/panel/vms/create' }, {}, new URL('http://localhost/api/panel/vms/create'))
+  assert.equal(response.status, 200, JSON.stringify(response.body))
+  const record = getVm(project, 'managed-defaults')
+  assert.equal(record.magpie_model, 'agy-cli/gemini-4-flash')
+  assert.deepEqual(record.magpie_models, ['agy-cli/*'])
+  assert.deepEqual(record.policy.allowed_models, ['agy-cli/*'])
+  assert.equal(record.runtime_type, 'docker')
+  assert.equal(record.os_kernel, 'debian-12')
+  assert.equal(record.policy.maxConcurrency, 9)
+  assert.equal(record.proxy.id, 'proxy-socks')
+  assert.equal(record.schedulable, false)
+  const persisted = JSON.parse(fs.readFileSync(path.join(project, 'vms', `${record.id}.json`), 'utf8'))
+  assert.equal(persisted.magpie_account_verified, false)
+  assert.equal(record.egress_verified, false)
+  assert.deepEqual(pool.bindings.get(record.id), 'proxy-socks')
+})
+
+test('托管 Magpie 显式并发、模型、OS 和 KVM 保留请求覆盖', async (t) => {
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), 'magpie-managed-overrides-'))
+  t.after(() => fs.rmSync(project, { recursive: true, force: true }))
+  seedManagedMagpieStore(project, t)
+  const pool = trackedProxyPool([
+    { id: 'proxy-socks', scheme: 'socks5', kind: 'socks5', enabled: true, status: 'ok', host: 'socks.test', port: 1080 },
+  ])
+  const { handle, response } = setup(project, {
+    id: 'managed-overrides',
+    kernel: 'magpie',
+    managed: true,
+    backend: 'claude',
+    account: 'claude@example.test',
+    model: 'claude/claude-opus-5-5',
+    magpie_models: ['claude/claude-opus-5-5', 'claude/claude-sonnet-5-5'],
+    concurrency: 4,
+    max_rpm: 12,
+    queue_limit: 8,
+    queue_wait_seconds: 15,
+    min_interval_ms: 100,
+    hypervisor: 'kvm',
+    os_kernel: 'ubuntu-24.04',
+    start: false,
+  }, undefined, {
+    proxyPool: pool,
+    routingConfig: { vm: { default_kernel: 'debian-12' }, concurrency: { default_max_per_account: 9 } },
+  })
+  await handle({ method: 'POST', url: '/api/panel/vms/create' }, {}, new URL('http://localhost/api/panel/vms/create'))
+  assert.equal(response.status, 200, JSON.stringify(response.body))
+  const record = getVm(project, 'managed-overrides')
+  assert.equal(record.magpie_model, 'claude/claude-opus-5-5')
+  assert.deepEqual(record.magpie_models, ['claude/claude-opus-5-5', 'claude/claude-sonnet-5-5'])
+  assert.deepEqual(record.policy.allowed_models, ['claude/claude-opus-5-5', 'claude/claude-sonnet-5-5'])
+  assert.equal(record.runtime_type, 'kvm')
+  assert.equal(record.os_kernel, 'ubuntu-24.04')
+  assert.equal(record.policy.maxConcurrency, 4)
+  assert.equal(record.policy.maxRpm, 12)
+  assert.equal(record.magpie.limits.queue_limit, 8)
+  assert.equal(record.magpie.limits.queue_wait_seconds, 15)
+  assert.equal(record.magpie.limits.min_interval_ms, 100)
+})
+
+test('自动分配没有独立 SOCKS5 出口时安全失败且不写入槽位', async (t) => {
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), 'magpie-no-egress-'))
+  t.after(() => fs.rmSync(project, { recursive: true, force: true }))
+  const pool = trackedProxyPool([
+    { id: 'proxy-http', scheme: 'http', kind: 'http', enabled: true, status: 'ok', host: 'http.test', port: 8080 },
+    { id: 'proxy-full', scheme: 'socks5', kind: 'socks5', enabled: true, status: 'ok', host: 'full.test', port: 1080, bound_vm_ids: ['existing'] },
+  ])
+  const { handle, response } = setup(project, {
+    id: 'managed-no-egress', kernel: 'magpie', managed: true, backend: 'claude', account: 'no-egress@example.test', start: false,
+  }, undefined, { proxyPool: pool })
+  await handle({ method: 'POST', url: '/api/panel/vms/create' }, {}, new URL('http://localhost/api/panel/vms/create'))
+  assert.equal(response.status, 409)
+  assert.equal(response.body.error.code, 'proxy_unavailable')
+  assert.equal(getVm(project, 'managed-no-egress'), null)
+  assert.equal(pool.bindings.size, 0)
+})
+
+test('预留代理后初始化失败会清理槽位、设备身份和出口绑定', async (t) => {
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), 'magpie-create-rollback-'))
+  t.after(() => fs.rmSync(project, { recursive: true, force: true }))
+  const pool = trackedProxyPool([
+    { id: 'proxy-socks', scheme: 'socks5', kind: 'socks5', enabled: true, status: 'ok', host: 'socks.test', port: 1080 },
+  ], { failTimezone: true })
+  const { handle, response } = setup(project, {
+    id: 'managed-rollback', kernel: 'magpie', managed: true, backend: 'claude', account: 'rollback@example.test', start: false,
+  }, undefined, { proxyPool: pool })
+  await handle({ method: 'POST', url: '/api/panel/vms/create' }, {}, new URL('http://localhost/api/panel/vms/create'))
+  assert.equal(response.status, 500)
+  assert.equal(getVm(project, 'managed-rollback'), null)
+  assert.equal(fs.existsSync(path.join(project, 'vms', 'managed-rollback.json')), false)
+  assert.equal(fs.existsSync(path.join(project, 'vms', 'managed-rollback')), false)
+  assert.deepEqual(pool.rows.find((row) => row.id === 'proxy-socks').bound_vm_ids, [])
+  assert.equal(pool.bindings.size, 0)
+})
+
+test('托管创建拒绝 HTTP、已满和无权使用的显式代理', async (t) => {
+  const cases = [
+    { proxy: { id: 'http', scheme: 'http', kind: 'http', enabled: true, status: 'ok', host: 'http.test', port: 8080 }, code: 'proxy_required' },
+    { proxy: { id: 'full', scheme: 'socks5', kind: 'socks5', enabled: true, status: 'ok', host: 'full.test', port: 1080, bind_limit: 1, bound_vm_ids: ['existing'] }, code: 'proxy_unavailable' },
+    { proxy: { id: 'owned', scheme: 'socks5', kind: 'socks5', enabled: true, status: 'ok', host: 'owned.test', port: 1080, owner_user_id: 'u-1' }, code: 'proxy_not_found' },
+  ]
+  for (const [index, item] of cases.entries()) {
+    const project = fs.mkdtempSync(path.join(os.tmpdir(), `magpie-explicit-proxy-${index}-`))
+    t.after(() => fs.rmSync(project, { recursive: true, force: true }))
+    const pool = trackedProxyPool([item.proxy])
+    const { handle, response } = setup(project, {
+      id: `managed-rejected-${index}`, kernel: 'magpie', managed: true, backend: 'claude', account: `proxy-${index}@example.test`, proxy_id: item.proxy.id, start: false,
+    }, undefined, { proxyPool: pool })
+    await handle({ method: 'POST', url: '/api/panel/vms/create' }, {}, new URL('http://localhost/api/panel/vms/create'))
+    assert.equal(response.status, item.code === 'proxy_not_found' ? 404 : 409)
+    assert.equal(response.body.error.code, item.code)
+    assert.equal(getVm(project, `managed-rejected-${index}`), null)
+  }
+})
+
+test('并发托管创建对同一出口只成功绑定一个槽位', async (t) => {
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), 'magpie-parallel-proxy-'))
+  t.after(() => fs.rmSync(project, { recursive: true, force: true }))
+  seedManagedMagpieStore(project, t)
+  const pool = trackedProxyPool([
+    { id: 'proxy-socks', scheme: 'socks5', kind: 'socks5', enabled: true, status: 'ok', host: 'socks.test', port: 1080 },
+  ])
+  const inputs = ['one', 'two'].map((suffix) => setup(project, {
+    id: `managed-${suffix}`, kernel: 'magpie', managed: true, backend: 'claude', account: `${suffix}@example.test`, start: false,
+  }, undefined, { proxyPool: pool }))
+  await Promise.all(inputs.map(({ handle }) => handle({ method: 'POST', url: '/api/panel/vms/create' }, {}, new URL('http://localhost/api/panel/vms/create'))))
+  assert.equal(inputs.filter(({ response }) => response.status === 200).length, 1)
+  assert.equal(inputs.filter(({ response }) => response.status === 409).length, 1)
+  assert.equal(listVms(project).length, 1)
+  assert.equal(pool.rows.find((row) => row.id === 'proxy-socks').bound_vm_ids.length, 1)
+})
+
+test('并发托管创建不会重复绑定同一 Magpie 账号', async (t) => {
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), 'magpie-parallel-account-'))
+  t.after(() => fs.rmSync(project, { recursive: true, force: true }))
+  seedManagedMagpieStore(project, t)
+  const pool = trackedProxyPool([
+    { id: 'proxy-one', scheme: 'socks5', kind: 'socks5', enabled: true, status: 'ok', host: 'one.test', port: 1080 },
+    { id: 'proxy-two', scheme: 'socks5', kind: 'socks5', enabled: true, status: 'ok', host: 'two.test', port: 1080 },
+  ])
+  const inputs = ['one', 'two'].map((suffix) => setup(project, {
+    id: `managed-account-${suffix}`, kernel: 'magpie', managed: true, backend: 'claude', account: 'same@example.test', start: false,
+  }, undefined, { proxyPool: pool }))
+  await Promise.all(inputs.map(({ handle }) => handle({ method: 'POST', url: '/api/panel/vms/create' }, {}, new URL('http://localhost/api/panel/vms/create'))))
+  assert.equal(inputs.filter(({ response }) => response.status === 200).length, 1)
+  assert.equal(inputs.filter(({ response }) => response.body?.error?.code === 'duplicate_magpie_account').length, 1)
+  assert.equal(listVms(project).length, 1)
+  assert.equal(pool.bindings.size, 1)
+})
+
 test('managed VM creation preserves an explicit KVM hypervisor and custom guest OS', async (t) => {
   const project = fs.mkdtempSync(path.join(os.tmpdir(), 'magpie-kvm-create-'))
   t.after(() => fs.rmSync(project, { recursive: true, force: true }))
+  seedManagedMagpieStore(project, t)
   const { handle, response } = setup(project, {
     id: 'managed-kvm-route', runtime_type: 'kvm', kernel: 'magpie', os_kernel: 'debian-13', managed: true,
     hypervisor: 'kvm', backend: 'claude', account: 'kvm@example.test',

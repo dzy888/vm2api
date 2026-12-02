@@ -3,7 +3,7 @@ import { isFableModel } from './upstream-error-policy.mjs'
 import { getModelEntry, getPolicyCatalogIds, resolvePolicyModelId } from '../protocol/model-policy.mjs'
 import { getGptPolicyCatalogIds, listImageToolModels, resolveGptFastAlias } from '../protocol/gpt-model-policy.mjs'
 import { isCodexCatalogModel } from '../protocol/models.mjs'
-import { isCodexVm } from '../vm/vm-kind.mjs'
+import { isCodexVm, isManagedMagpieVm } from '../vm/vm-kind.mjs'
 
 export function normalizeAllowedModels(raw) {
   if (raw == null) return null
@@ -51,6 +51,11 @@ export function modelMatchesAllowlist(model, allowed) {
   const requestKeys = modelKeys(model)
   if (!requestKeys.length) return false
   for (const item of list) {
+    const pattern = String(item || '').trim().toLowerCase()
+    if (/^(claude|agy-cli)\/\*$/.test(pattern)) {
+      const requested = String(model || '').trim().toLowerCase()
+      if (requested.startsWith(pattern.slice(0, -1))) return true
+    }
     if (keysIntersect(requestKeys, modelKeys(item))) return true
   }
   return false
@@ -177,7 +182,17 @@ export function slotAllowsModel({ vm, account = null, model, fableRequiresMax = 
   const deniedUntil = Number(account?.unified?.model_denied_until?.[canonical]) || 0
   if (deniedUntil > Date.now()) return { ok: false, reason: 'model_not_supported' }
   const allowed = normalizeAllowedModels(vm?.policy?.allowed_models)
-  if (allowed && !modelMatchesAllowlist(modelKey, allowed)) {
+  const magpieBackend = isManagedMagpieVm(vm)
+    ? String(vm.magpie_backend || vm.magpie_provider || vm.magpie?.backend || '')
+    : ''
+  const magpieScope = magpieBackend && allowed?.includes(`${magpieBackend}/*`)
+  const magpieModelMatches = magpieScope && (() => {
+    const raw = String(modelKey).trim().toLowerCase()
+    if (raw.includes('/')) return raw.startsWith(`${magpieBackend}/`)
+    if (magpieBackend === 'agy-cli') return !raw.startsWith('claude-') && !raw.startsWith('claude/')
+    return !raw.startsWith('gemini-') && !raw.startsWith('ag-')
+  })()
+  if (allowed && !magpieModelMatches && !modelMatchesAllowlist(modelKey, allowed)) {
     return { ok: false, reason: 'model_not_allowed' }
   }
   return { ok: true }

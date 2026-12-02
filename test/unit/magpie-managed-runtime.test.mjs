@@ -190,6 +190,7 @@ test('通用物化和 fresh home 安装标准入口，kernel.json 使用 Go gate
   assert.equal(managedMagpiePaths(root, vm.id).adminKey, path.join(root, 'vms', vm.id, 'run', 'adapter', 'admin.key'))
   assert.equal(managedMagpiePaths(root, vm.id).webKey, path.join(root, 'vms', vm.id, 'run', 'adapter', 'web.key'))
   assert.equal(config.magpie.store_root, '/opt/kin/store')
+  assert.deepEqual(config.magpie.models, ['claude/model'])
   assert.equal(config.internal_token, fs.readFileSync(written.tokenPath, 'utf8').trim())
 })
 
@@ -200,6 +201,7 @@ test('配置兼容 magpie 子对象、backend/model/account 及 limits', () => {
   assert.equal(config.account, 'agy/account')
   assert.equal(config.limits.max_concurrency, 7)
   assert.equal(config.limits.max_rpm, 42)
+  assert.deepEqual(config.models, ['agy-cli/gemini'])
   assert.equal(config.cli_bin, '/opt/kin/store/claude/current/claude')
   assert.equal(config.web_listen, '0.0.0.0:3431')
   assert.equal(managedMagpieConfig({ ...vm, magpie: { ...vm.magpie, web_listen: '' } }).web_listen, '')
@@ -233,6 +235,29 @@ test('reload 复用标准运行时并回滚未确认的配置', async (t) => {
   assert.equal(vm.magpie_max_concurrency, previous.magpie_max_concurrency ?? null)
   const config = JSON.parse(fs.readFileSync(managedMagpiePaths(root, vm.id).config, 'utf8'))
   assert.equal(config.magpie.limits.max_concurrency, 2)
+  assert.equal(config.magpie.limits.max_rpm, 0)
+})
+
+test('托管配置使用每槽模型范围和全局调度值', () => {
+  const vm = {
+    ...managedVm(),
+    magpie_backend: 'agy-cli',
+    magpie_model: 'agy-cli/gemini-4-flash',
+    magpie_models: ['agy-cli/*'],
+    magpie_max_concurrency: 6,
+    magpie_max_rpm: 18,
+    magpie: { limits: { queue_limit: 9, queue_wait_seconds: 20, min_interval_ms: 100 } },
+  }
+  const config = managedMagpieConfig(vm)
+  assert.equal(config.model, 'agy-cli/gemini-4-flash')
+  assert.deepEqual(config.models, ['agy-cli/*'])
+  assert.deepEqual(config.limits, {
+    max_concurrency: 6,
+    max_rpm: 18,
+    queue_limit: 9,
+    queue_wait_seconds: 20,
+    min_interval_ms: 100,
+  })
 })
 
 test('KVM runner 仅挂载标准 home/run/store 而不启动专用 Magpie RPC', (t) => {

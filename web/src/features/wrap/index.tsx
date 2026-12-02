@@ -46,6 +46,7 @@ import {
   vmsListQueryOptions,
 } from '@/features/vm/queries'
 import { MagpieSlotsDialog } from '@/features/vm/magpie-slots-dialog'
+import { CreateVmDialog } from '@/features/vm/create-vm-dialog'
 import { CragGeminiKernelRow } from './craggemini-row'
 import { KernelLicenseDialog } from './license-dialog'
 import {
@@ -148,6 +149,8 @@ export function WrapSamplePage() {
     message: string
   } | null>(null)
   const [magpieOpen, setMagpieOpen] = useState(false)
+  const [createOpen, setCreateOpen] = useState(false)
+  const [createMagpieOpen, setCreateMagpieOpen] = useState(false)
   const rows = useMemo<{ vm: Vm; kernel: KernelId }[]>(
     () =>
       (dashboard.data?.vms || [])
@@ -1220,7 +1223,23 @@ export function WrapSamplePage() {
           onClose={() => setLicenseVm(null)}
         />
       ) : null}
-      <MagpieSlotsDialog open={magpieOpen} onOpenChange={setMagpieOpen} />
+      <CreateVmDialog
+        open={createOpen}
+        startWithMagpie={createMagpieOpen}
+        onOpenChange={(open) => {
+          setCreateOpen(open)
+          if (!open) setCreateMagpieOpen(false)
+        }}
+      />
+      <MagpieSlotsDialog
+        open={magpieOpen}
+        onOpenChange={setMagpieOpen}
+        onCreateSlot={canEdit ? () => {
+          setMagpieOpen(false)
+          setCreateMagpieOpen(true)
+          setCreateOpen(true)
+        } : undefined}
+      />
     </PageHeader>
   )
 }

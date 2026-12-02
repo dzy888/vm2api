@@ -1,9 +1,12 @@
+import type { VmProxySnap } from '@/types/panel-vm'
+
 export type MagpieBackend = 'claude' | 'agy-cli'
 export type UnifiedMagpieSlot = {
   id: string
   backend?: MagpieBackend
   provider?: MagpieBackend
   model: string
+  models?: string[] | null
   account: string
   mode: 'managed' | 'external'
   source: string
@@ -27,6 +30,21 @@ export type MagpieSlotStatusGroup = 'running' | 'stopped' | 'drift' | 'missing'
 export function magpieSlotBackend(slot: Pick<UnifiedMagpieSlot, 'backend' | 'provider'>): MagpieBackend | null {
   const backend = slot.backend || slot.provider
   return backend === 'claude' || backend === 'agy-cli' ? backend : null
+}
+
+export function isManagedMagpieProxyCandidate(proxy: VmProxySnap): boolean {
+  const scheme = String(proxy.scheme || '').trim().toLowerCase()
+  return Boolean(
+    proxy.id &&
+      proxy.enabled === true &&
+      proxy.status === 'ok' &&
+      proxy.kind !== 'local' &&
+      proxy.kind !== 'http' &&
+      ['socks5', 'socks5h', 'socks'].includes(scheme) &&
+      !['dead', 'fail'].includes(proxy.status || '') &&
+      !proxy.blocked_reason &&
+      !(proxy.bound_vm_ids?.length || proxy.bound_vm_id || (proxy.bound_count || 0) > 0)
+  )
 }
 
 export function magpieSlotStatusGroup(status: string): MagpieSlotStatusGroup {
@@ -53,6 +71,7 @@ export type MagpieSlotRecord = {
   managed?: boolean
   magpie_account?: string | null
   magpie_model?: string | null
+  magpie_models?: string[] | null
   egress_ip?: string | null
   egress_asn?: string | null
   egress_isp?: string | null

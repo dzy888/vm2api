@@ -125,7 +125,7 @@ test('external create probes eligibility and reports pending enable until all ga
       return { vm }
     },
   })
-  const result = await service.create({ id: 'pending-slot', provider: 'claude', model: 'claude/sonnet', account: 'pending@example.test' })
+  const result = await service.create({ id: 'pending-slot', mode: 'external', provider: 'claude', model: 'claude/sonnet', account: 'pending@example.test' })
   inventorySlot = { id: 'pending-slot', backend: 'claude', model: 'claude/sonnet', account: 'pending@example.test', keys_present: true, egress_check_enabled: true, egress_checked: true, egress_ok: false, isolation_checked: true, isolation_ok: true }
   assert.equal(result.enable_status, 'pending_enable')
   assert.equal(result.vm.schedulable, false)
@@ -144,15 +144,15 @@ test('external create probes eligibility and reports pending enable until all ga
 
 test('create validates provider model and rejects duplicate accounts', async (t) => {
   const { service, calls } = fixture(t, { manifestSlots: { existing: (({ id, ...rest }) => rest)(slot('existing')) } })
-  await assert.rejects(service.create({ id: 'bad-model', provider: 'claude', model: 'agy-cli/coder', account: 'x@test' }), /model must/)
-  await assert.rejects(service.create({ id: 'duplicate', provider: 'claude', model: 'claude/sonnet', account: 'existing@example.test' }), /duplicate account/)
+  await assert.rejects(service.create({ id: 'bad-model', mode: 'external', provider: 'claude', model: 'agy-cli/coder', account: 'x@test' }), /model must/)
+  await assert.rejects(service.create({ id: 'duplicate', mode: 'external', provider: 'claude', model: 'claude/sonnet', account: 'existing@example.test' }), /duplicate account/)
   assert.equal(calls.length, 0)
 })
 
 test('external create writes its adapter manifest then delegates VM persistence to the shared creator', async (t) => {
   let createIntent
   const { service, projectRoot, manifest_file, calls } = fixture(t, { createVm: async (body) => { createIntent = body; const vm = { id: body.id, ...body }; fs.writeFileSync(path.join(projectRoot, 'vms', `${vm.id}.json`), JSON.stringify(vm)); return { vm } }, createManaged: async () => { assert.fail('external create must not call the managed creator') } })
-  const result = await service.create({ id: 'new-slot', provider: 'claude', model: 'claude/sonnet', account: 'new@example.test' })
+  const result = await service.create({ id: 'new-slot', mode: 'external', provider: 'claude', model: 'claude/sonnet', account: 'new@example.test' })
   assert.equal(createIntent.kernel, 'magpie')
   assert.equal(createIntent.runtime_type, 'docker')
   assert.equal(createIntent.magpie_backend, 'claude')
@@ -182,7 +182,7 @@ test('create rolls manifest back and reloads kernel when environment creation fa
     request: async () => { reloads++; return {} }, validateEgress: async () => ({ ok: true }), createGeminiEnvironment: async () => { throw new Error('environment failed') },
   })
   t.after(() => fs.rmSync(projectRoot, { recursive: true, force: true }))
-  await assert.rejects(service.create({ id: 'new-slot', provider: 'claude', model: 'claude/sonnet', account: 'new@example.test', create_gemini_env: true }), /environment failed/)
+  await assert.rejects(service.create({ id: 'new-slot', mode: 'external', provider: 'claude', model: 'claude/sonnet', account: 'new@example.test', create_gemini_env: true }), /environment failed/)
   assert.deepEqual(JSON.parse(fs.readFileSync(manifest_file, 'utf8')), original)
   assert.equal(reloads, 2)
 })
@@ -198,7 +198,7 @@ test('discover never revives a slot recorded as deleted', async (t) => {
 
 test('global account inventory rejects native Claude accounts', async (t) => {
   const { service, calls } = fixture(t, { listAccounts: async () => [{ email: 'Taken@Example.Test' }] })
-  await assert.rejects(service.create({ id: 'new-slot', provider: 'claude', model: 'claude/sonnet', account: 'taken@example.test' }), { code: 'duplicate_magpie_account' })
+  await assert.rejects(service.create({ id: 'new-slot', mode: 'external', provider: 'claude', model: 'claude/sonnet', account: 'taken@example.test' }), { code: 'duplicate_magpie_account' })
   assert.equal(calls.length, 0)
 })
 
@@ -221,12 +221,44 @@ test('托管创建向 panel 回调传递 KVM、显式 Docker 和兼容默认值'
       })
       const request = { mode: 'managed', backend, model: `${backend}/model`, account: 'managed@example.test', proxy_id: 'px-1', ...(hypervisor ? { hypervisor } : {}) }
       await service.create(request)
-      assert.deepEqual(intent, { ...request, provider: backend, hypervisor: hypervisor || 'docker', kernel: 'magpie', runtime_type: hypervisor || 'docker', managed: true, magpie_backend: backend, magpie_provider: backend, magpie_model: request.model, magpie_account: request.account, start: true })
+      assert.equal(intent.mode, 'managed')
+      assert.equal(intent.models[0], `${backend}/*`)
+      assert.equal(intent.magpie_models[0], `${backend}/*`)
+      assert.equal(intent.provider, backend)
+      assert.equal(intent.hypervisor, hypervisor || 'docker')
+      assert.equal(intent.runtime_type, hypervisor || 'docker')
+      assert.equal(intent.kernel, 'magpie')
+      assert.equal(intent.managed, true)
+      assert.equal(intent.magpie_backend, backend)
+      assert.equal(intent.magpie_provider, backend)
+      assert.equal(intent.magpie_model, request.model)
+      assert.equal(intent.magpie_account, request.account)
+      assert.equal(intent.start, true)
       assert.deepEqual(JSON.parse(fs.readFileSync(manifest_file, 'utf8')).slots, {})
       assert.equal(calls.length, 0)
       assert.equal(Object.hasOwn(request, 'hypervisor'), hypervisor !== undefined)
     }
   }
+})
+
+test('托管创建默认 managed、模型和 Docker，并仅对显式出口执行探测', async (t) => {
+  const intents = []
+  const egressChecks = []
+  const { service } = fixture(t, {
+    validateEgress: async (body) => { egressChecks.push(body); return { ok: true } },
+    createManaged: async (body) => { intents.push(body); return { id: `managed-${intents.length}` } },
+  })
+  await service.create({ backend: 'claude', account: 'managed-one@example.test' })
+  await service.create({ backend: 'agy-cli', account: 'managed-two@example.test', proxy_id: 'px-explicit' })
+  assert.equal(intents[0].mode, 'managed')
+  assert.equal(intents[0].managed, true)
+  assert.equal(intents[0].runtime_type, 'docker')
+  assert.equal(intents[0].model, 'claude/claude-sonnet-5-5')
+  assert.equal(intents[0].auto_allocate_proxy, true)
+  assert.equal(intents[1].model, 'agy-cli/gemini-4-flash')
+  assert.equal(intents[1].proxy_id, 'px-explicit')
+  assert.equal(egressChecks.length, 1)
+  assert.equal(egressChecks[0].proxy_id, 'px-explicit')
 })
 
 test('托管创建在产生副作用前拒绝无效 hypervisor', async (t) => {
@@ -260,7 +292,8 @@ test('external 创建清除请求和默认配置中的 hypervisor', async (t) =>
   })
   const request = { id: 'external-slot', mode: 'external', backend: 'claude', model: 'claude/sonnet', account: 'external@example.test', hypervisor: 'kvm', create_gemini_env: true }
   const result = await service.create(request)
-  for (const body of [egressIntent, environmentIntent, result.slot, result.vm, JSON.parse(fs.readFileSync(manifest_file, 'utf8')).slots['external-slot'], JSON.parse(fs.readFileSync(path.join(projectRoot, 'vms', 'external-slot.json'), 'utf8'))]) {
+  assert.equal(egressIntent, undefined)
+  for (const body of [environmentIntent, result.slot, result.vm, JSON.parse(fs.readFileSync(manifest_file, 'utf8')).slots['external-slot'], JSON.parse(fs.readFileSync(path.join(projectRoot, 'vms', 'external-slot.json'), 'utf8'))]) {
     assert.equal(Object.hasOwn(body, 'hypervisor'), false)
   }
   assert.equal(request.hypervisor, 'kvm')
@@ -345,7 +378,7 @@ test('external rollback failure records drift for recovery', async (t) => {
     validateEgress: async () => ({ ok: true }), createGeminiEnvironment: async () => { throw new Error('environment failed') },
   })
   t.after(() => fs.rmSync(projectRoot, { recursive: true, force: true }))
-  await assert.rejects(service.create({ id: 'new-slot', provider: 'claude', model: 'claude/sonnet', account: 'new@example.test', create_gemini_env: true }), /environment failed/)
+  await assert.rejects(service.create({ id: 'new-slot', mode: 'external', provider: 'claude', model: 'claude/sonnet', account: 'new@example.test', create_gemini_env: true }), /environment failed/)
   const drift = JSON.parse(fs.readFileSync(path.join(projectRoot, 'vms', 'new-slot.magpie-drift.json'), 'utf8'))
   assert.equal(drift.operation, 'create_rollback')
 })

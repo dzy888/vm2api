@@ -34,6 +34,7 @@ type gatewayWorkerConfig struct {
 type gatewayMagpieConfig struct {
 	Backend        string        `json:"backend"`
 	Model          string        `json:"model"`
+	Models         []string      `json:"models,omitempty"`
 	Account        string        `json:"account"`
 	StoreRoot      string        `json:"store_root"`
 	AdapterBin     string        `json:"adapter_bin"`
@@ -50,6 +51,7 @@ type gatewayMagpieConfig struct {
 type gatewayLimits struct {
 	MaxConcurrency   *int `json:"max_concurrency,omitempty"`
 	MaxRPM           *int `json:"max_rpm,omitempty"`
+	QueueLimit       *int `json:"queue_limit,omitempty"`
 	QueueWaitSeconds *int `json:"queue_wait_seconds,omitempty"`
 	MinIntervalMS    *int `json:"min_interval_ms,omitempty"`
 }
@@ -119,6 +121,22 @@ func (raw gatewayWorkerConfig) adapterConfig() (Config, []byte, error) {
 	if !filepath.IsAbs(m.CLIBin) || !filepath.IsAbs(m.AgYBin) {
 		return Config{}, nil, errors.New("both magpie CLI paths must be absolute")
 	}
+	if m.Backend != "claude" && m.Backend != "agy-cli" {
+		return Config{}, nil, errors.New("magpie backend must be claude or agy-cli")
+	}
+	models := gatewayModels(m)
+	model := strings.TrimSpace(m.Model)
+	if model == "" {
+		model = defaultGatewayModel(m.Backend)
+	}
+	if !validMagpieModel(m.Backend, model) {
+		return Config{}, nil, errors.New("magpie.model must be a model under its backend")
+	}
+	for _, pattern := range models {
+		if !validMagpieModelPattern(m.Backend, pattern) {
+			return Config{}, nil, errors.New("magpie.models must contain models under its backend")
+		}
+	}
 	if m.WebListen != "" {
 		host, port, err := net.SplitHostPort(m.WebListen)
 		n, numberErr := strconv.Atoi(port)
@@ -148,14 +166,42 @@ func (raw gatewayWorkerConfig) adapterConfig() (Config, []byte, error) {
 	base, _ := url.Parse("http://127.0.0.1:3425")
 	config := applyDefaults(Config{Socket: raw.SocketPath, Slots: map[string]Slot{raw.VMID: {
 		BaseURL: base.String(), baseURL: base, APIKeyFile: m.GatewayKeyFile, apiKey: key,
-		AdminKeyFile: m.AdminKeyFile, adminKey: admin, Backend: m.Backend, Model: m.Model, Account: m.Account,
+		AdminKeyFile: m.AdminKeyFile, adminKey: admin, Backend: m.Backend, Model: model, Models: models, Account: m.Account,
 		Proxy: "direct", MaxConcurrency: m.Limits.MaxConcurrency, MaxRPM: m.Limits.MaxRPM,
-		QueueWaitSecond: m.Limits.QueueWaitSeconds, MinIntervalMS: m.Limits.MinIntervalMS,
+		QueueLimit: m.Limits.QueueLimit, QueueWaitSecond: m.Limits.QueueWaitSeconds, MinIntervalMS: m.Limits.MinIntervalMS,
 	}}})
 	if err := validateConfig(config, token); err != nil {
 		return Config{}, nil, err
 	}
 	return config, token, nil
+}
+
+func gatewayModels(m gatewayMagpieConfig) []string {
+	if len(m.Models) > 0 {
+		return append([]string(nil), m.Models...)
+	}
+	if model := strings.TrimSpace(m.Model); model != "" {
+		return []string{model}
+	}
+	return []string{m.Backend + "/*"}
+}
+
+func defaultGatewayModel(backend string) string {
+	if backend == "agy-cli" {
+		return "agy-cli/gemini-4-flash"
+	}
+	return "claude/claude-sonnet-5-5"
+}
+
+func validMagpieModel(backend, model string) bool {
+	return strings.HasPrefix(model, backend+"/") && len(model) > len(backend)+1 && !strings.ContainsAny(model, "* \r\n\t")
+}
+
+func validMagpieModelPattern(backend, pattern string) bool {
+	if pattern == backend+"/*" {
+		return true
+	}
+	return validMagpieModel(backend, pattern)
 }
 
 func validateGatewayArtifacts(m gatewayMagpieConfig) error {
@@ -225,6 +271,7 @@ func gatewayEnvironment(m gatewayMagpieConfig, state string) ([]string, error) {
 	}
 	values := map[string]string{
 		"PATH":                binDir + ":" + filepath.Dir(target) + ":/usr/local/bin:/usr/bin:/bin",
+		"NO_COLOR":            "1",
 		"DISABLE_AUTOUPDATER": "1", "AGY_CLI_DISABLE_AUTO_UPDATE": "1", "DISABLE_TELEMETRY": "1",
 		"DISABLE_ERROR_REPORTING": "1", "DO_NOT_TRACK": "1",
 		"XDG_CONFIG_HOME": filepath.Join(home, ".config"), "XDG_CACHE_HOME": filepath.Join(home, ".cache"),
@@ -390,7 +437,7 @@ func bootstrapGateway(ctx context.Context, m gatewayMagpieConfig, env []string) 
 		if spec.admin {
 			_, err = run(nil, "gateway-key", "admin", id, "local")
 		} else {
-			_, err = run(nil, "gateway-key", "models", id, m.Model)
+			_, err = run(nil, append([]string{"gateway-key", "models", id}, gatewayModels(m)...)...)
 		}
 		if err != nil {
 			return err
@@ -398,8 +445,70 @@ func bootstrapGateway(ctx context.Context, m gatewayMagpieConfig, env []string) 
 		if _, err := run(nil, "gateway-key", "mcp", id, "none"); err != nil {
 			return err
 		}
+		if !spec.admin {
+			configureGatewayProviderLimits(ctx, m, run)
+		}
 	}
 	return nil
+}
+
+type gatewayCommandRunner func(input []byte, args ...string) ([]byte, error)
+
+func configureGatewayProviderLimits(ctx context.Context, m gatewayMagpieConfig, run gatewayCommandRunner) {
+	if ctx.Err() != nil {
+		return
+	}
+	concurrency := defaultMaxConcurrency
+	if m.Limits.MaxConcurrency != nil {
+		concurrency = *m.Limits.MaxConcurrency
+	}
+	rpm := defaultMaxRPM
+	if m.Limits.MaxRPM != nil {
+		rpm = *m.Limits.MaxRPM
+	}
+	queueLimit := defaultQueueLimit
+	if m.Limits.QueueLimit != nil {
+		queueLimit = *m.Limits.QueueLimit
+	}
+	queueWait := 1 // the kernel owns the primary queue, Magpie is a short backup lane
+	syncIfChanged := func(kind, want string, show, set []string) {
+		current, err := run(nil, show...)
+		if err != nil {
+			log.Printf("Magpie provider limit read deferred (%s): %v", kind, err)
+			return
+		}
+		if strings.Contains(string(current), want) {
+			return
+		}
+		if _, err := run(nil, set...); err != nil {
+			log.Printf("Magpie provider limit sync deferred (%s): %v", kind, err)
+		}
+	}
+	queueCount := fmt.Sprintf("%d waiting", queueLimit)
+	if queueLimit == 0 {
+		queueCount = "no bound waiting"
+	}
+	queueDuration := fmt.Sprintf("%ds", queueWait)
+	if queueWait == 0 {
+		queueDuration = "as long as it takes"
+	}
+	syncIfChanged("queue", fmt.Sprintf("%s, each for %s", queueCount, queueDuration),
+		[]string{"provider", "queue", m.Backend},
+		[]string{"provider", "queue", m.Backend, strconv.Itoa(queueLimit), strconv.Itoa(queueWait)})
+	rpmLabel := fmt.Sprintf("at most %d requests a minute", rpm)
+	if rpm == 0 {
+		rpmLabel = "no limit on requests a minute"
+	}
+	syncIfChanged("rpm", rpmLabel,
+		[]string{"provider", "rpm", m.Backend},
+		[]string{"provider", "rpm", m.Backend, strconv.Itoa(rpm)})
+	accountLabel := fmt.Sprintf("at most %d at once (its own)", concurrency)
+	if concurrency == 0 {
+		accountLabel = "no limit at once (its own)"
+	}
+	syncIfChanged("account concurrency", accountLabel,
+		[]string{"provider", "account-concurrency", m.Backend, m.Account},
+		[]string{"provider", "account-concurrency", m.Backend, m.Account, strconv.Itoa(concurrency)})
 }
 
 func gatewayServeArgs(m gatewayMagpieConfig) []string {

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { Readable } from 'node:stream'
 import test from 'node:test'
 import { createGeminiSlotPrefs } from '../../src/lib/gemini/slot-prefs.mjs'
+import { magpieModelMatchesSlot } from '../../src/lib/gemini/slot-prefs.mjs'
 import { createGeminiScheduler } from '../../src/lib/gemini/scheduler.mjs'
 import { createMockSchedulerRuntime } from '../helpers/mock-scheduler-runtime.mjs'
 
@@ -47,6 +48,17 @@ test('Gemini slot rejects a model from another Magpie provider', () => {
     code: 'gemini_invalid_magpie_model',
     status: 400,
   })
+})
+
+test('Gemini slot can bind any model in a Magpie backend scope', () => {
+  const prefs = createGeminiSlotPrefs()
+  prefs.patch('env-a', { inference_backend: 'agy-cli', magpie_model: 'agy-cli/*' })
+  const slot = { backend: 'agy-cli', model: 'agy-cli/gemini-4-flash', models: ['agy-cli/*'] }
+  assert.equal(magpieModelMatchesSlot(prefs.resolved('env-a').magpie_model, slot), true)
+  assert.equal(magpieModelMatchesSlot('agy-cli/gemini-3-pro', slot), true)
+  assert.equal(magpieModelMatchesSlot('claude/claude-sonnet-5-5', slot), false)
+  const exactSlot = { backend: 'agy-cli', model: 'agy-cli/gemini-4-flash' }
+  assert.equal(magpieModelMatchesSlot('agy-cli/*', exactSlot), false)
 })
 
 test('legacy panel account/key preferences are ignored because the kernel owns the isolation pin', () => {
