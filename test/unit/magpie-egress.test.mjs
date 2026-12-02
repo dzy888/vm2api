@@ -10,6 +10,7 @@ import {
   configureManagedMagpieEgress,
   finishMagpieEgressCheck,
   magpieEgressReady,
+  magpieGuestExitArgv,
   magpieProxyFingerprint,
   managedMagpieTurnEgress,
   probeManagedMagpieEgress,
@@ -30,7 +31,8 @@ function fixture(t) {
     magpie_slot: 'vm-magpie',
     magpie_account: 'claude@example.test',
     managed: true,
-    runtime_type: 'magpie-kernel',
+    kernel: 'magpie',
+    runtime_type: 'docker',
     status: 'running',
     schedulable: true,
     magpie_account_verified: true,
@@ -56,6 +58,18 @@ function fixture(t) {
   return { project, vm, state, current: () => getVm(project, vm.id) }
 }
 
+test('egress probe argv uses guest shim for KVM and docker exec for legacy slots', () => {
+  assert.deepEqual(magpieGuestExitArgv({ id: 'vm-magpie', runtime: { type: 'kvm', container: 'kin-magpie' } }), [
+    'exec', 'kin-magpie', '/usr/local/bin/kin-guest-exec', '--',
+    'curl', '--disable', '--fail', '--silent', '--noproxy', '*', '--ipv4',
+    '--max-time', '8', '--max-filesize', '128', '--proto', '=https',
+    '--url', 'https://api.ipify.org',
+  ])
+  assert.deepEqual(magpieGuestExitArgv({ id: 'vm-magpie', runtime: { container: 'kin-magpie' } }).slice(0, 3), [
+    'exec', 'kin-magpie', 'curl',
+  ])
+})
+
 test('fingerprint normalizes SOCKS5 authority and changes for endpoint and credential changes', () => {
   const url = (url) => magpieProxyFingerprint({ url })
   assert.equal(url('socks5://u:p%61ss@EXAMPLE.test'), url('socks5h://u:pass@example.test:1080'))
@@ -76,7 +90,7 @@ test('guest mismatch returns 503, clears the prior verification and rejects infe
   assert.deepEqual([rejected.status, rejected.code], [503, 'magpie_egress_ip_mismatch'])
   assert.equal(current().magpie_account_verified, false)
   assert.equal(current().egress_verified, false)
-  assert.equal(managedMagpieTurnEgress(project, vm).ok, false)
+  assert.equal(managedMagpieTurnEgress(project, current()).ok, false)
 })
 
 test('same-id edit blocks the previous calibration and explicit rebinding forces the new timezone', async (t) => {
@@ -167,7 +181,8 @@ test('duplicate measured exit IP fails calibration closed', async (t) => {
     ...vm,
     id: 'vm-magpie-duplicate',
     managed: true,
-    runtime_type: 'magpie-kernel',
+    kernel: 'magpie',
+    runtime_type: 'docker',
     egress_verified: true,
     egress_timezone: vm.timezone,
     egress_ip: '203.0.113.7',
@@ -222,6 +237,14 @@ test('same /24 is rejected while same ASN is accepted with an explicit warning r
   assert.equal(warned.ok, true)
   assert.equal(current().egress_asn_policy, 'warn')
   assert.equal(current().egress_network_identity, 'AS64500')
+})
+
+test('an unrecognized legacy runtime fails closed at the managed egress gate', async (t) => {
+  const { project, vm } = fixture(t)
+  const legacy = { ...vm, runtime_type: 'magpie-kernel', kernel: 'magpie' }
+  fs.writeFileSync(path.join(project, 'vms', vm.id + '.json'), JSON.stringify(legacy))
+  assert.equal(managedMagpieTurnEgress(project, legacy).ok, false)
+  assert.equal(managedMagpieTurnEgress(project, legacy).code, 'magpie_egress_unverified')
 })
 
 test('an older failed check cannot clear a newer successful verification', async (t) => {

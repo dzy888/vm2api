@@ -1,229 +1,274 @@
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
-import { managedMagpieConfig, managedMagpieMountArgs, managedMagpiePaths, prepareManagedAgyArtifacts, prepareManagedMagpie, retireLegacyMagpieSlot, validateManagedMagpieDependencies, waitManagedMagpie } from '../../src/lib/vm/magpie-managed.mjs'
-import { magpieProxyFingerprint } from '../../src/lib/vm/magpie-egress.mjs'
-import { getVm, recordManagedMagpieVerification } from '../../src/lib/vm/vm-registry.mjs'
 import test from 'node:test'
+import {
+  managedMagpieConfig, managedMagpiePaths, prepareManagedMagpie,
+  reloadManagedMagpie, validateManagedMagpiePayload, waitManagedMagpie,
+} from '../../src/lib/vm/magpie-managed.mjs'
 import { isManagedMagpieVm } from '../../src/lib/vm/vm-kind.mjs'
-import { runtimePatch, slotContainerCommand } from '../../src/lib/vm/vm-runtime.mjs'
-import { evaluateSlotGate } from '../../src/lib/pool/schedule-eligibility.mjs'
+import { materializeResolvedKernel } from '../../src/lib/vm/wrap-cli-runtime.mjs'
+import { seedFreshCliHome, buildRecreatedVmRecord } from '../../src/lib/vm/vm-recreate.mjs'
+import { writeKernelConfig } from '../../src/lib/transport/rust-kernel-supervisor.mjs'
+import { rustKernelPaths } from '../../src/lib/transport/rust-kernel-client.mjs'
+import { resolveHopEngine } from '../../src/lib/transport/kernel-router.mjs'
+import { buildKvmRunArgs, cleanupFailedManagedMagpieBoot, destroyVmRuntime, slotContainerCommand } from '../../src/lib/vm/vm-runtime.mjs'
 
-const managedVm = () => ({
-  id: 'magpie-managed-1',
-  managed: true,
-  runtime_type: 'magpie-kernel',
-  magpie_slot: 'magpie-managed-1',
-  magpie_account: 'account@example.test',
-  magpie_model: 'claude/sonnet',
-  runtime: {
-    type: 'docker',
-    kernel_socket: '/srv/vms/magpie-managed-1/run/worker.sock',
-    worker_socket: '/srv/vms/magpie-managed-1/run/worker.sock',
-    worker_token_file: '/srv/vms/magpie-managed-1/run/internal.token',
-  },
+const managedVm = (runtime = 'docker') => ({
+  id: 'magpie-managed-1', managed: true, kernel: 'magpie', os_kernel: 'ubuntu-24.04',
+  runtime_type: runtime, magpie_slot: 'magpie-managed-1',
+  magpie_account: 'account@example.test', magpie_model: 'claude/sonnet',
+  runtime: { type: runtime },
 })
 
-test('managed Magpie config selects backend from explicit field or model prefix', () => {
-  assert.equal(managedMagpieConfig({ id: 'slot-a', magpie_backend: 'agy-cli', magpie_model: 'agy-cli/gemini-4-flash' }).slots['slot-a'].backend, 'agy-cli')
-  assert.equal(managedMagpieConfig({ id: 'slot-c', magpie_model: 'claude/sonnet' }).slots['slot-c'].backend, 'claude')
-  assert.equal(managedMagpieConfig({ id: 'slot-p', magpie_provider: 'agy-cli', magpie_model: 'agy-cli/gemini-4-flash' }).slots['slot-p'].backend, 'agy-cli')
-  assert.throws(() => managedMagpieConfig({ id: 'slot-x', magpie_backend: 'claude', magpie_model: 'agy-cli/gemini-4-flash' }), /match the model prefix/)
-})
-
-test('managed concurrency and RPM settings reach the generated kernel slot', () => {
-  for (const backend of ['claude', 'agy-cli']) {
-    const config = managedMagpieConfig({ id: 'slot-limit', magpie_backend: backend, magpie_model: `${backend}/model`, magpie_max_concurrency: 7, magpie_max_rpm: 42 })
-    assert.equal(config.slots['slot-limit'].max_concurrency, 7)
-    assert.equal(config.slots['slot-limit'].max_rpm, 42)
-  }
-})
-
-test('managed agy-cli artifacts are copied into the isolated slot directory', (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'magpie-agy-'))
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
-  const paths = managedMagpiePaths(root, 'slot-agy')
-  fs.mkdirSync(paths.dir, { recursive: true })
-  const binary = path.join(root, 'agy-source')
-  const auth = path.join(root, 'auth.json')
-  fs.writeFileSync(binary, 'agy binary', { mode: 0o755 })
-  const credential = { token: { access_token: 'access', refresh_token: 'refresh', expiry: '2099-01-01T00:00:00Z' } }
-  fs.writeFileSync(auth, JSON.stringify(credential), { mode: 0o600 })
-  prepareManagedAgyArtifacts(paths, { binary, authFile: auth })
-  assert.equal(fs.readFileSync(path.join(paths.dir, 'agy'), 'utf8'), 'agy binary')
-  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(paths.dir, 'agy-oauth.json'), 'utf8')), credential)
-  assert.equal(fs.statSync(path.join(paths.dir, 'agy-oauth.json')).mode & 0o777, 0o400)
-  fs.chmodSync(path.join(paths.dir, 'agy-oauth.json'), 0o644)
-  prepareManagedAgyArtifacts(paths, { binary, authFile: auth })
-  assert.equal(fs.statSync(path.join(paths.dir, 'agy-oauth.json')).mode & 0o777, 0o400)
-})
-
-test('managed agy-cli dependency validation returns stable codes without throwing', (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'magpie-agy-validation-'))
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
-  const binary = path.join(root, 'agy')
-  const auth = path.join(root, 'auth.json')
-  const vm = { id: 'slot-agy', magpie_backend: 'agy-cli', magpie_model: 'agy-cli/gemini' }
-  assert.equal(validateManagedMagpieDependencies(vm, { binary, authFile: auth }).code, 'magpie_agy_binary_invalid')
-  assert.equal(validateManagedMagpieDependencies(vm, {}).code, 'magpie_agy_binary_missing')
-  fs.writeFileSync(binary, 'agy', { mode: 0o755 })
-  assert.equal(validateManagedMagpieDependencies(vm, { binary }).code, 'magpie_agy_auth_missing')
-  fs.writeFileSync(binary, 'agy', { mode: 0o644 })
-  assert.equal(validateManagedMagpieDependencies(vm, { binary, authFile: auth }).code, 'magpie_agy_binary_invalid')
-  fs.chmodSync(binary, 0o755)
-  assert.equal(validateManagedMagpieDependencies(vm, { binary, authFile: auth }).code, 'magpie_agy_auth_invalid')
-  fs.writeFileSync(auth, '{invalid')
-  assert.equal(validateManagedMagpieDependencies(vm, { binary, authFile: auth }).code, 'magpie_agy_auth_invalid')
-  fs.writeFileSync(auth, JSON.stringify({ token: { access_token: 'a', refresh_token: 'r', expiry: '2099-01-01T00:00:00Z' } }))
-  assert.deepEqual(validateManagedMagpieDependencies(vm, { binary, authFile: auth }), { ok: true })
-})
-
-test('managed Magpie readiness classifies socket and gateway failures without response bodies', async (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'magpie-readiness-'))
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
-  const paths = managedMagpiePaths(root, 'slot-health')
-  fs.mkdirSync(paths.dir, { recursive: true })
-  fs.writeFileSync(paths.token, 'a'.repeat(64))
-  const absent = await waitManagedMagpie(paths, 'slot-health', { timeoutMs: 10, requestTimeoutMs: 5, retryDelayMs: 1 })
-  assert.equal(absent.code, 'magpie_socket_absent')
-
-  const server = await new Promise((resolve) => {
-    const instance = http.createServer((req, res) => {
-      res.writeHead(503)
-      res.end('sensitive-token-body')
-    })
-    instance.listen(paths.socket, () => resolve(instance))
+function fixture(t, backend = 'claude') {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mp-'))
+  const previous = process.env.KIN_SHARED_STORE_DIR
+  process.env.KIN_SHARED_STORE_DIR = path.join(root, 'store')
+  t.after(() => {
+    if (previous === undefined) delete process.env.KIN_SHARED_STORE_DIR
+    else process.env.KIN_SHARED_STORE_DIR = previous
+    fs.rmSync(root, { recursive: true, force: true })
   })
-  t.after(() => server.close())
-  const unhealthy = await waitManagedMagpie(paths, 'slot-health', { timeoutMs: 100, requestTimeoutMs: 50, retryDelayMs: 1 })
-  assert.equal(unhealthy.code, 'magpie_gateway_unhealthy')
-  assert.doesNotMatch(unhealthy.error, /sensitive-token-body/)
-})
-
-test('managed agy-cli mount uses the real executable and isolated OAuth file paths', () => {
-  const paths = managedMagpiePaths('/srv/project', 'slot-agy')
-  assert.deepEqual(managedMagpieMountArgs(paths, (value) => value, 'agy-cli'), [
-    '-v', `${paths.dir}:/run/kin/adapter:ro`, '-v', `${paths.stateDir}:/run/kin/adapter-state`,
-    '--mount', `type=bind,source=${path.join(paths.dir, 'agy')},target=/usr/local/bin/agy,readonly`,
-    '--mount', `type=bind,source=${path.join(paths.dir, 'agy-oauth.json')},target=/config/home/.gemini/antigravity-cli/antigravity-oauth-token,readonly`,
-  ])
-  assert.throws(() => managedMagpieConfig({ id: 'slot-x', magpie_backend: 'agy-cli', magpie_model: 'claude/sonnet' }), /match the model prefix/)
-})
-
-test('managed Magpie runtime starts Magpie and retains adapter socket metadata', () => {
-  const vm = managedVm()
-  assert.equal(isManagedMagpieVm(vm), true)
-  assert.deepEqual(slotContainerCommand(vm), ['serve', '--web=127.0.0.1:3431'])
-
-  runtimePatch(vm, { running: true, pid: 12, name: 'kin-magpie-managed-1' })
-  assert.equal(vm.runtime.kernel_socket, '/srv/vms/magpie-managed-1/run/worker.sock')
-  assert.equal(vm.runtime.worker_socket, '/srv/vms/magpie-managed-1/run/worker.sock')
-  assert.equal(vm.runtime.worker_token_file, '/srv/vms/magpie-managed-1/run/internal.token')
-})
-
-test('managed Magpie requires its own bound proxy before scheduling', () => {
-  const vm = managedVm()
-  vm.schedulable = true
-  vm.proxy_cli_enabled = true
-  assert.deepEqual(evaluateSlotGate(vm), { ok: false, reason: 'proxy_required' })
-  vm.proxy = { id: 'proxy-1', url: 'socks5://127.0.0.1:1080', enabled: true }
-  assert.deepEqual(evaluateSlotGate(vm), { ok: false, reason: 'magpie_egress_unverified' })
-  vm.proxy_sha256 = magpieProxyFingerprint(vm.proxy)
-  vm.egress_proxy_sha256 = vm.proxy_sha256
-  vm.egress_verified = true
-  assert.deepEqual(evaluateSlotGate(vm), { ok: false, reason: 'no_credential' })
-  vm.magpie_account_verified = true
-  assert.equal(evaluateSlotGate(vm).ok, true)
-})
-
-test('legacy external Magpie is blocked from scheduling pending migration', () => {
-  const vm = managedVm()
-  vm.managed = false
-  assert.deepEqual(evaluateSlotGate(vm), { ok: false, reason: 'magpie_legacy_runtime_disabled' })
-})
-
-test('external Magpie remains outside managed container lifecycle', () => {
-  const vm = managedVm()
-  vm.managed = false
-  assert.equal(isManagedMagpieVm(vm), false)
-  assert.notDeepEqual(slotContainerCommand(vm), ['serve', '--web=127.0.0.1:3431'])
-})
-
-test('managed credential verification parks on 401 until an explicit check succeeds', (t) => {
-  const project = fs.mkdtempSync(path.join(os.tmpdir(), 'magpie-verification-'))
-  t.after(() => fs.rmSync(project, { recursive: true, force: true }))
-  const vm = {
-    ...managedVm(),
-    status: 'running',
-    schedulable: false,
-    egress_ip: '203.0.113.7',
-    egress_geo: { country: 'JP', city: 'Tokyo', timezone: 'Asia/Tokyo' },
-    unschedulable: { reason: 'no_credential' },
-    proxy_sha256: 'pinned',
-    egress_proxy_sha256: 'pinned',
-    egress_verified: true,
+  const dir = path.join(root, 'store', 'magpie', 'v1')
+  fs.mkdirSync(path.join(dir, 'bin'), { recursive: true })
+  fs.mkdirSync(path.join(dir, 'assets'))
+  const manifest = { version: '1.0.0', claude_version: '2.1.332', sha256: {} }
+  for (const name of ['bin/magpie-kernel', 'magpie']) {
+    fs.writeFileSync(path.join(dir, name), name, { mode: 0o755 })
+    manifest.sha256[name] = createHash('sha256').update(name).digest('hex')
   }
-  fs.mkdirSync(path.join(project, 'vms'))
-  fs.writeFileSync(path.join(project, 'vms', vm.id + '.json'), JSON.stringify(vm))
-  assert.equal(recordManagedMagpieVerification(project, vm, true, 100, { automatic: true }), true)
-  assert.equal(getVm(project, vm.id).schedulable, true)
-  assert.equal(getVm(project, vm.id).login_at, new Date(100).toISOString())
-  assert.equal(getVm(project, vm.id).login_egress_ip, '203.0.113.7')
-  assert.deepEqual(getVm(project, vm.id).login_egress_geo, vm.egress_geo)
-  assert.equal(recordManagedMagpieVerification(project, vm, false, 200, { authFailed: true }), true)
-  assert.equal(getVm(project, vm.id).schedulable, false)
-  assert.equal(recordManagedMagpieVerification(project, vm, true, 150), false)
-  assert.equal(recordManagedMagpieVerification(project, vm, true, 300, { automatic: true }), false)
-  assert.equal(recordManagedMagpieVerification(project, vm, true, 400), true)
-  assert.equal(getVm(project, vm.id).schedulable, true)
+  const claude = path.join(root, 'store', 'claude', 'v1')
+  fs.mkdirSync(claude, { recursive: true })
+  fs.writeFileSync(path.join(claude, 'claude'), 'claude/current/claude', { mode: 0o755 })
+  fs.symlinkSync('v1', path.join(root, 'store', 'claude', 'current'))
+  manifest.sha256['claude/current/claude'] = createHash('sha256').update('claude/current/claude').digest('hex')
+  manifest.agy_sha256 = createHash('sha256').update('agy').digest('hex')
+  fs.writeFileSync(path.join(dir, 'manifest.json'), JSON.stringify(manifest))
+  fs.symlinkSync('v1', path.join(root, 'store', 'magpie', 'current'))
+  const agy = path.join(root, 'store', 'agy', 'current')
+  fs.mkdirSync(agy, { recursive: true })
+  fs.writeFileSync(path.join(agy, 'agy'), 'agy', { mode: 0o755 })
+  fs.writeFileSync(path.join(agy, 'manifest.json'), JSON.stringify({ version: '1.0.0', agy_sha256: createHash('sha256').update('agy').digest('hex') }))
+  return { root, dir, agy, manifest, vm: { ...managedVm(), magpie_backend: backend, magpie_model: `${backend}/model` } }
+}
+
+test('托管内核和运行时字段彼此独立，external adapter 保持兼容', () => {
+  for (const kind of ['docker', 'kvm']) {
+    const vm = managedVm(kind)
+    assert.equal(isManagedMagpieVm(vm), true)
+    const command = slotContainerCommand(vm)
+    assert.deepEqual(command.slice(-4), ['/home/kincli/.kin/kin-kernel', '--gateway-worker', '--config', '/run/kin/kernel.json'])
+    assert.equal(command[0], '/bin/sh')
+    assert.equal(resolveHopEngine(vm).reason, 'managed_magpie_kernel')
+  }
+  assert.equal(isManagedMagpieVm({ ...managedVm(), runtime_type: 'magpie-kernel' }), false)
+  const external = { ...managedVm(), managed: false, runtime: { worker_socket: '/external/adapter.sock' } }
+  assert.equal(isManagedMagpieVm(external), false)
+  assert.equal(resolveHopEngine(external).reason, 'external_magpie_kernel')
+  assert.equal(rustKernelPaths({ vm: external }).socketPath, '/external/adapter.sock')
 })
 
-test('migrating the shared adapter preserves only the slot keys and retires it after the last slot', (t) => {
-  const project = fs.mkdtempSync(path.join(os.tmpdir(), 'magpie-migrate-'))
-  t.after(() => fs.rmSync(project, { recursive: true, force: true }))
-  const legacy = path.join(project, 'vms', '.magpie-adapter')
-  fs.mkdirSync(legacy, { recursive: true })
-  const vm = managedVm()
-  const peer = { ...managedVm(), id: 'magpie-peer' }
-  const oldToken = 'a'.repeat(64)
-  const oldKey = 'b'.repeat(64)
-  fs.writeFileSync(path.join(legacy, 'internal.token'), oldToken + '\n')
-  for (const id of [vm.id, peer.id]) {
-    fs.writeFileSync(path.join(legacy, id + '.json'), '{}')
-    fs.writeFileSync(path.join(legacy, id + '.gateway-key'), oldKey + '\n')
+test('manifest 校验实际内核、Magpie 和 Claude 文件摘要且允许 store 内 current 软链', (t) => {
+  const { root, dir, manifest, vm } = fixture(t)
+  assert.equal(validateManagedMagpiePayload(root, vm).ok, true)
+  for (const name of Object.keys(manifest.sha256)) {
+    const file = path.join(name === 'claude/current/claude' ? path.join(root, 'store') : dir, name)
+    fs.writeFileSync(file, 'changed')
+    assert.equal(validateManagedMagpiePayload(root, vm).code, 'magpie_payload_digest_mismatch')
+    fs.writeFileSync(file, name)
   }
-
-  const paths = prepareManagedMagpie(project, vm)
-  assert.equal(fs.readFileSync(paths.key, 'utf8').trim(), oldKey)
-  assert.notEqual(fs.readFileSync(paths.token, 'utf8').trim(), oldToken)
-  assert.equal(JSON.parse(fs.readFileSync(paths.config, 'utf8')).slots[vm.id].base_url, 'http://127.0.0.1:3425')
-  assert.deepEqual(vm.runtime.worker_token_file, paths.token)
-
-  const commands = []
-  const docker = (args) => {
-    commands.push(args)
-    return { ok: true }
-  }
-  retireLegacyMagpieSlot(project, vm.id, docker)
-  assert.ok(fs.existsSync(path.join(legacy, peer.id + '.gateway-key')))
-  assert.ok(!commands.some((args) => args[1] === 'rm'))
-  prepareManagedMagpie(project, peer)
-  retireLegacyMagpieSlot(project, peer.id, docker)
-  assert.ok(commands.some((args) => args[1] === 'rm' && args[2] === '-f'))
-  assert.ok(!fs.existsSync(legacy))
+  delete manifest.sha256['claude/current/claude']
+  fs.writeFileSync(path.join(dir, 'manifest.json'), JSON.stringify(manifest))
+  assert.equal(validateManagedMagpiePayload(root, vm).code, 'magpie_manifest_invalid')
 })
 
-test('managed adapter file preparation rejects symlinks in a slot directory', (t) => {
-  const project = fs.mkdtempSync(path.join(os.tmpdir(), 'magpie-files-'))
-  t.after(() => fs.rmSync(project, { recursive: true, force: true }))
-  const vm = managedVm()
-  const paths = managedMagpiePaths(project, vm.id)
-  fs.mkdirSync(paths.dir, { recursive: true })
-  const outside = path.join(project, 'outside')
-  fs.writeFileSync(outside, 'test', { mode: 0o644 })
-  fs.symlinkSync(outside, paths.token)
-  assert.throws(() => prepareManagedMagpie(project, vm), { code: 'ELOOP' })
+test('assets 可空，非空文件摘要相对 Magpie release 校验', (t) => {
+  const { root, dir, manifest, vm } = fixture(t)
+  assert.deepEqual(fs.readdirSync(path.join(dir, 'assets')), [])
+  assert.equal(validateManagedMagpiePayload(root, vm).ok, true)
+  fs.mkdirSync(path.join(dir, 'assets', 'nested'))
+  const asset = path.join(dir, 'assets', 'nested', 'resource.json')
+  fs.writeFileSync(asset, 'resource')
+  assert.equal(validateManagedMagpiePayload(root, vm).code, 'magpie_manifest_invalid')
+  manifest.sha256['assets/nested/resource.json'] = createHash('sha256').update('resource').digest('hex')
+  fs.writeFileSync(path.join(dir, 'manifest.json'), JSON.stringify(manifest))
+  assert.equal(validateManagedMagpiePayload(root, vm).ok, true)
+  fs.writeFileSync(asset, 'tampered')
+  assert.equal(validateManagedMagpiePayload(root, vm).code, 'magpie_payload_digest_mismatch')
+})
+
+test('两份 manifest 的 AgY 摘要均须匹配真实二进制，Claude 后端同样校验', (t) => {
+  const { root, dir, agy, manifest, vm } = fixture(t)
+  const agyManifest = path.join(agy, 'manifest.json')
+  const original = fs.readFileSync(agyManifest, 'utf8')
+  manifest.agy_sha256 = '0'.repeat(64)
+  fs.writeFileSync(path.join(dir, 'manifest.json'), JSON.stringify(manifest))
+  assert.equal(validateManagedMagpiePayload(root, vm).code, 'magpie_payload_digest_mismatch')
+  manifest.agy_sha256 = createHash('sha256').update('agy').digest('hex')
+  fs.writeFileSync(path.join(dir, 'manifest.json'), JSON.stringify(manifest))
+  fs.writeFileSync(agyManifest, JSON.stringify({ version: '1.0.0', agy_sha256: '0'.repeat(64) }))
+  assert.equal(validateManagedMagpiePayload(root, vm).code, 'magpie_payload_digest_mismatch')
+  fs.writeFileSync(agyManifest, original)
+  fs.writeFileSync(path.join(agy, 'agy'), 'tampered')
+  assert.equal(validateManagedMagpiePayload(root, vm).code, 'magpie_payload_digest_mismatch')
+  fs.writeFileSync(path.join(agy, 'agy'), 'agy')
+  delete manifest.agy_sha256
+  fs.writeFileSync(path.join(dir, 'manifest.json'), JSON.stringify(manifest))
+  assert.equal(validateManagedMagpiePayload(root, vm).code, 'magpie_manifest_invalid')
+})
+
+test('独立 Claude current 越出 store 时拒绝，即使摘要匹配', (t) => {
+  const { root, vm } = fixture(t)
+  const current = path.join(root, 'store', 'claude', 'current')
+  fs.unlinkSync(current)
+  const outside = path.join(root, 'outside-claude')
+  fs.mkdirSync(outside)
+  fs.writeFileSync(path.join(outside, 'claude'), 'claude/current/claude', { mode: 0o755 })
+  fs.symlinkSync(outside, current)
+  assert.equal(validateManagedMagpiePayload(root, vm).code, 'magpie_payload_path_escape')
+})
+
+test('manifest 缺失、越界、错误版本和 AgY 摘要有明确错误码', (t) => {
+  const { root, dir, agy, manifest, vm } = fixture(t, 'agy-cli')
+  assert.equal(validateManagedMagpiePayload(root, vm).ok, true)
+  fs.writeFileSync(path.join(agy, 'agy'), 'tampered')
+  assert.equal(validateManagedMagpiePayload(root, vm).code, 'magpie_payload_digest_mismatch')
+  fs.writeFileSync(path.join(agy, 'agy'), 'agy')
+  manifest.claude_version = 'latest'
+  fs.writeFileSync(path.join(dir, 'manifest.json'), JSON.stringify(manifest))
+  assert.equal(validateManagedMagpiePayload(root, vm).code, 'magpie_manifest_invalid')
+  fs.unlinkSync(path.join(root, 'store', 'magpie', 'current'))
+  fs.symlinkSync(root, path.join(root, 'store', 'magpie', 'current'))
+  assert.equal(validateManagedMagpiePayload(root, vm).code, 'magpie_payload_path_escape')
+  fs.unlinkSync(path.join(root, 'store', 'magpie', 'current'))
+  assert.equal(validateManagedMagpiePayload(root, vm).code, 'magpie_payload_missing')
+})
+
+test('host 生成稳定 0600 密钥且拒绝槽目录中的密钥软链', (t) => {
+  const { root, vm } = fixture(t)
+  const paths = prepareManagedMagpie(root, vm)
+  const files = [paths.token, paths.key, paths.adminKey, paths.webKey]
+  const before = files.map((file) => fs.readFileSync(file, 'utf8'))
+  prepareManagedMagpie(root, vm)
+  assert.deepEqual(files.map((file) => fs.readFileSync(file, 'utf8')), before)
+  assert.equal(new Set(before).size, 4)
+  for (const file of files) assert.equal(fs.statSync(file).mode & 0o777, 0o600)
+  assert.equal(paths.socket, path.join(root, 'vms', vm.id, 'run', 'kernel.sock'))
+  assert.equal(paths.key, path.join(paths.dir, 'adapter', 'gateway.key'))
+  assert.equal(paths.adminKey, path.join(paths.dir, 'adapter', 'admin.key'))
+  assert.equal(paths.webKey, path.join(paths.dir, 'adapter', 'web.key'))
+  fs.unlinkSync(paths.key)
+  const outside = path.join(root, 'outside')
+  fs.writeFileSync(outside, 'b'.repeat(64), { mode: 0o644 })
+  fs.symlinkSync(outside, paths.key)
+  assert.throws(() => prepareManagedMagpie(root, vm), { code: 'ELOOP' })
   assert.equal(fs.statSync(outside).mode & 0o777, 0o644)
+})
+
+test('通用物化和 fresh home 安装标准入口，kernel.json 使用 Go gateway-worker 字段', (t) => {
+  const { root, vm } = fixture(t)
+  const result = materializeResolvedKernel(root, vm)
+  assert.equal(result.ok, true)
+  assert.match(fs.readFileSync(result.wrapper, 'utf8'), /exec \/opt\/kin\/store\/magpie\/current\/bin\/magpie-kernel "\$@"/)
+  assert.equal(seedFreshCliHome(root, vm).homeDir, path.join(root, 'vms', vm.id, 'cli-home'))
+  const written = writeKernelConfig(root, vm)
+  const config = JSON.parse(fs.readFileSync(written.configPath, 'utf8'))
+  assert.equal(config.kernel, 'magpie')
+  assert.equal(config.socket_path, '/run/kin/kernel.sock')
+  assert.equal(config.cli_version, '2.1.332')
+  assert.equal(config.magpie.magpie_bin, '/opt/kin/store/magpie/current/magpie')
+  assert.equal(config.magpie.cli_bin, '/opt/kin/store/claude/current/claude')
+  assert.equal(config.magpie.web_listen, '0.0.0.0:3431')
+  assert.equal(config.magpie.gateway_key_file, '/run/kin/adapter/gateway.key')
+  assert.equal(config.magpie.admin_key_file, '/run/kin/adapter/admin.key')
+  assert.equal(config.magpie.web_key_file, '/run/kin/adapter/web.key')
+  assert.equal(managedMagpiePaths(root, vm.id).key, path.join(root, 'vms', vm.id, 'run', 'adapter', 'gateway.key'))
+  assert.equal(managedMagpiePaths(root, vm.id).adminKey, path.join(root, 'vms', vm.id, 'run', 'adapter', 'admin.key'))
+  assert.equal(managedMagpiePaths(root, vm.id).webKey, path.join(root, 'vms', vm.id, 'run', 'adapter', 'web.key'))
+  assert.equal(config.magpie.store_root, '/opt/kin/store')
+  assert.equal(config.internal_token, fs.readFileSync(written.tokenPath, 'utf8').trim())
+})
+
+test('配置兼容 magpie 子对象、backend/model/account 及 limits', () => {
+  const vm = { ...managedVm(), magpie: { backend: 'agy-cli', model: 'agy-cli/gemini', account: 'agy/account', limits: { max_concurrency: 7, max_rpm: 42 } } }
+  const config = managedMagpieConfig(vm)
+  assert.equal(config.backend, 'agy-cli')
+  assert.equal(config.account, 'agy/account')
+  assert.equal(config.limits.max_concurrency, 7)
+  assert.equal(config.limits.max_rpm, 42)
+  assert.equal(config.cli_bin, '/opt/kin/store/claude/current/claude')
+  assert.equal(config.web_listen, '0.0.0.0:3431')
+  assert.equal(managedMagpieConfig({ ...vm, magpie: { ...vm.magpie, web_listen: '' } }).web_listen, '')
+  assert.throws(() => managedMagpieConfig({ ...vm, magpie: { backend: 'claude', model: 'agy-cli/gemini' } }), /match the model prefix/)
+})
+
+test('健康等待通过标准 kernel.sock 并使用内部 token', async (t) => {
+  const { root, vm } = fixture(t)
+  const paths = prepareManagedMagpie(root, vm)
+  const server = http.createServer((req, res) => {
+    assert.equal(req.headers['x-kin-internal-token'], fs.readFileSync(paths.token, 'utf8').trim())
+    res.end(JSON.stringify({ ok: true, ready: true }))
+  })
+  await new Promise((resolve) => server.listen(paths.socket, resolve))
+  t.after(() => new Promise((resolve) => server.close(resolve)))
+  assert.equal((await waitManagedMagpie(paths, vm.id)).ok, true)
+})
+
+test('reload 复用标准运行时并回滚未确认的配置', async (t) => {
+  const { root, vm } = fixture(t)
+  prepareManagedMagpie(root, vm)
+  const previous = structuredClone(vm)
+  let calls = 0
+  await assert.rejects(reloadManagedMagpie(root, vm, {
+    maxConcurrency: 9,
+    getVm: () => vm,
+    patchVmRecord: (_root, _id, patch) => Object.assign(vm, patch),
+    reload: async () => (++calls === 1 ? { ok: false, code: 'reload_failed', error: 'failed' } : { ok: true }),
+  }), { code: 'reload_failed' })
+  assert.equal(calls, 2)
+  assert.equal(vm.magpie_max_concurrency, previous.magpie_max_concurrency ?? null)
+  const config = JSON.parse(fs.readFileSync(managedMagpiePaths(root, vm.id).config, 'utf8'))
+  assert.equal(config.magpie.limits.max_concurrency, 2)
+})
+
+test('KVM runner 仅挂载标准 home/run/store 而不启动专用 Magpie RPC', (t) => {
+  const { root } = fixture(t)
+  const vm = managedVm('kvm')
+  const runDir = path.join(root, 'vms', vm.id, 'run')
+  const args = buildKvmRunArgs({ vm, projectRoot: root, name: 'kin-test', image: 'official-runner', hostName: 'guest', network: 'kin-eg-test', memory: '1g', accel: 'tcg', uid: 1000, gid: 1000, home: path.join(root, 'home'), runDir, kvmDir: path.join(root, 'kvm'), kvmMode: 'legacy' })
+  assert.ok(args.includes(`${runDir}:/slot/run`))
+  assert.ok(args.includes(`${path.join(root, 'store')}:/opt/kin/store:ro`))
+  assert.equal(args.includes('KIN_MAGPIE_ENABLED=1'), false)
+  assert.equal(args.includes('kin.vm.role=magpie-kvm'), false)
+})
+
+test('重建保持内核配置和运行时种类，失败清理先停机再释放 CID', () => {
+  const vm = { ...managedVm('kvm'), magpie_backend: 'claude', magpie_max_rpm: 42 }
+  const recreated = buildRecreatedVmRecord(vm, null, { mode: 'keep' })
+  assert.equal(recreated.kernel, 'magpie')
+  assert.equal(recreated.runtime_type, 'kvm')
+  assert.equal(recreated.magpie_max_rpm, 42)
+  const calls = []
+  const result = cleanupFailedManagedMagpieBoot(vm, '/project', { ok: false, code: 'not_ready' }, {
+    stop: () => { calls.push('stop'); return { ok: true } },
+    finalizeCid: () => { calls.push('cid'); return { ok: true } },
+  })
+  assert.equal(result.code, 'not_ready')
+  assert.deepEqual(calls, ['stop', 'cid'])
+})
+
+test('删除必须确认标准容器拆除才清理密钥，重建可保留密钥', (t) => {
+  const { root, vm } = fixture(t)
+  const paths = prepareManagedMagpie(root, vm)
+  const missing = { ok: false, code: 1, stdout: '', stderr: `Error: No such container: kin-${vm.id}` }
+  assert.equal(destroyVmRuntime(vm, { projectRoot: root, run: () => ({ ok: false, stderr: 'daemon unavailable' }) }).ok, false)
+  assert.ok(fs.existsSync(paths.key))
+  assert.equal(destroyVmRuntime(vm, { projectRoot: root, preserveMagpieKey: true, run: () => missing }).ok, true)
+  assert.ok(fs.existsSync(paths.key))
+  assert.equal(destroyVmRuntime(vm, { projectRoot: root, run: () => missing }).ok, true)
+  assert.equal(fs.existsSync(paths.key), false)
 })

@@ -63,7 +63,7 @@ test('ensureSlotAgentToken creates and persists a 0600 64-hex token', (t) => {
   assert.notEqual(tok3, tok1)
 })
 
-test('createKvmSlotAgentClient executes all 7 RPC ops matching the newline-JSON wire protocol', async (t) => {
+test('createKvmSlotAgentClient executes all KVM RPC ops matching the newline-JSON wire protocol', async (t) => {
   const token = 'a'.repeat(64)
   const received = []
   const { socketPath } = await startMockAgentServer(t, (req, conn) => {
@@ -135,9 +135,25 @@ test('createKvmSlotAgentClient executes all 7 RPC ops matching the newline-JSON 
   assert.equal(r8.ok, true)
   assert.equal(r8.result.echoed_op, 'status')
 
-  const r8b = await client.restartCrag()
+  const r8c = await client.guestStatus()
+  assert.equal(r8c.ok, true)
+  assert.equal(r8c.result.echoed_op, 'guest_status')
+
+  for (const [target, value] of [
+    ['adapter_gateway_key', 'gateway-secret'],
+    ['adapter_admin_key', 'admin-secret'],
+    ['adapter_web_key', 'web-secret'],
+    ['agy_home_credentials', '{"token":{}}'],
+  ]) {
+    const result = await client.syncFile({ target, content: value })
+    assert.equal(result.ok, true)
+    assert.equal(result.result.params.target, target)
+    assert.equal(Buffer.from(result.result.params.content_b64, 'base64').toString('utf8'), value)
+  }
+
+  const r8b = await client.restartKernel()
   assert.equal(r8b.ok, true)
-  assert.equal(r8b.result.echoed_op, 'restart_crag')
+  assert.equal(r8b.result.echoed_op, 'restart_kernel')
   assert.deepEqual(r8b.result.params, {})
 
   const expectedCoreSha = 'b'.repeat(64)
@@ -146,13 +162,17 @@ test('createKvmSlotAgentClient executes all 7 RPC ops matching the newline-JSON 
   assert.equal(r9.result.echoed_op, 'core_check')
   assert.deepEqual(r9.result.params, { expected_sha256: expectedCoreSha })
 
-  assert.equal(received.length, 11)
+  assert.equal(received.length, 16)
 })
 
 test('createKvmSlotAgentClient rejects unsafe inputs locally before touching socket', async () => {
   const client = createKvmSlotAgentClient({ socketPath: '/nonexistent/agent.sock', token: 'c'.repeat(64) })
 
   assert.equal((await client.syncFile({ target: 'etc_passwd', content: 'x' })).error, 'invalid_target')
+  assert.equal(
+    (await client.syncFile({ target: 'adapter_gateway_key', name: '../escape', content: 'x' })).error,
+    'invalid_payload',
+  )
   assert.equal(
     (await client.syncFile({ target: 'managed_preset', name: '../escape.json', content: '{}' })).error,
     'invalid_preset_name',
@@ -238,9 +258,12 @@ test('readSlotAgentToken, resolveSlotAgentConnection, and syncCustomKvmSlotFiles
   const vm = { id: 'vm-sync-1' }
   const kvmDir = path.join(root, 'vms', vm.id, 'kvm')
   const runDir = path.join(root, 'vms', vm.id, 'run')
-  const claudeDir = path.join(root, 'vms', vm.id, 'cli-home', '.claude')
+  const homeDir = path.join(root, 'vms', vm.id, 'cli-home')
+  const claudeDir = path.join(homeDir, '.claude')
+  const agyDir = path.join(homeDir, '.gemini', 'antigravity-cli')
+  const adapterDir = path.join(runDir, 'adapter')
   const presetDir = path.join(kvmDir, 'fingerprint', 'system', 'etc', 'claude-code', 'managed-settings.d')
-  for (const dir of [kvmDir, runDir, claudeDir, presetDir]) {
+  for (const dir of [kvmDir, runDir, homeDir, claudeDir, agyDir, adapterDir, presetDir]) {
     fs.mkdirSync(dir, { recursive: true })
   }
 
@@ -257,6 +280,10 @@ test('readSlotAgentToken, resolveSlotAgentConnection, and syncCustomKvmSlotFiles
 
   fs.writeFileSync(path.join(runDir, 'kernel.json'), '{"vm_id":"vm-sync-1"}\n')
   fs.writeFileSync(path.join(runDir, 'worker.json'), '{"vm_id":"vm-sync-1","egress_mode":"transparent"}\n')
+  fs.writeFileSync(path.join(adapterDir, 'gateway.key'), 'gateway-secret\n')
+  fs.writeFileSync(path.join(adapterDir, 'admin.key'), 'admin-secret\n')
+  fs.writeFileSync(path.join(adapterDir, 'web.key'), 'web-secret\n')
+  fs.writeFileSync(path.join(agyDir, 'antigravity-oauth-token'), '{"token":{"access_token":"a"}}\n')
   fs.writeFileSync(path.join(claudeDir, 'credentials.json'), '{"claudeAiOauth":{"accessToken":"tok"}}\n')
   fs.writeFileSync(path.join(presetDir, '10-workstation.json'), '{"env":{"CLAUDE_CODE_DISABLE_AUTO_MEMORY":"1"}}\n')
   fs.writeFileSync(path.join(presetDir, 'ignored.txt'), 'skip me\n')
@@ -268,15 +295,31 @@ test('readSlotAgentToken, resolveSlotAgentConnection, and syncCustomKvmSlotFiles
     connSock.end(`${JSON.stringify({ id: req.id, ok: true, result: { target: req.params.target } })}\n`)
   })
 
-  const synced = await syncCustomKvmSlotFiles(root, vm, { socketPath })
+  const synced = await syncCustomKvmSlotFiles(root, vm, { socketPath, homeDir })
   assert.equal(synced.ok, true)
   assert.deepEqual(synced.synced, [
+    'adapter_gateway_key',
+    'adapter_admin_key',
+    'adapter_web_key',
+    'agy_home_credentials',
     'kernel_config',
     'worker_config',
     'credentials',
     'managed_preset:10-workstation.json',
   ])
-  assert.equal(pushed.length, 4)
+  assert.equal(pushed.length, 8)
+  assert.deepEqual(pushed.slice(0, 4).map((request) => request.params.target), [
+    'adapter_gateway_key',
+    'adapter_admin_key',
+    'adapter_web_key',
+    'agy_home_credentials',
+  ])
+  assert.deepEqual(pushed.slice(0, 3).map((request) => Buffer.from(request.params.content_b64, 'base64').toString()), [
+    'gateway-secret\n',
+    'admin-secret\n',
+    'web-secret\n',
+  ])
+  assert.equal(Buffer.from(pushed[3].params.content_b64, 'base64').toString(), '{"token":{"access_token":"a"}}\n')
 
   // Subset target sync only sends worker_config.
   const subsetPushed = []
@@ -317,6 +360,29 @@ test('readSlotAgentToken, resolveSlotAgentConnection, and syncCustomKvmSlotFiles
   assert.equal(missingWorker.error, 'worker_config_missing')
 
   fs.writeFileSync(path.join(runDir, 'kernel.json'), '')
+  for (const target of ['adapter_gateway_key', 'adapter_admin_key', 'adapter_web_key']) {
+    fs.rmSync(path.join(adapterDir, target.replace('adapter_', '').replace('_key', '.key')), { force: true })
+    const missingMagpieKey = await syncCustomKvmSlotFiles(root, vm, {
+      targets: [target],
+      requiredTargets: [target],
+      client: { syncFile: async () => assert.fail(`must not sync missing required target ${target}`) },
+    })
+    assert.equal(missingMagpieKey.ok, false)
+    assert.equal(missingMagpieKey.target, target)
+    assert.equal(missingMagpieKey.error, `${target}_missing`)
+  }
+
+  fs.rmSync(path.join(agyDir, 'antigravity-oauth-token'), { force: true })
+  const missingAgy = await syncCustomKvmSlotFiles(root, vm, {
+    homeDir,
+    targets: ['agy_home_credentials'],
+    requiredTargets: ['agy_home_credentials'],
+    client: { syncFile: async () => assert.fail('must not sync missing required AgY credentials') },
+  })
+  assert.equal(missingAgy.ok, false)
+  assert.equal(missingAgy.target, 'agy_home_credentials')
+  assert.equal(missingAgy.error, 'agy_home_credentials_missing')
+
   const emptyKernel = await syncCustomKvmSlotFiles(root, vm, {
     targets: ['kernel_config'],
     requiredTargets: ['kernel_config'],

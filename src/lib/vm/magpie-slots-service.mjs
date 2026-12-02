@@ -31,6 +31,18 @@ function normalizeAccount(account) {
   return String(account || '').trim().toLowerCase()
 }
 
+function runtimeOf(vm) {
+  return ['docker', 'kvm'].includes(vm?.runtime_type) ? vm.runtime_type : 'docker'
+}
+
+// `kernel` is the inference kernel for Magpie records; only a non-Magpie
+// `kernel` value is a legacy base-OS marker worth carrying into os_kernel.
+function osKernelField(vm) {
+  if (!vm) return {}
+  const os = vm.os_kernel || (vm.kernel && vm.kernel !== 'magpie' ? vm.kernel : null)
+  return os ? { os_kernel: os } : {}
+}
+
 function validateSlot(slot) {
   if (!slot || typeof slot !== 'object' || Array.isArray(slot)) throw new Error('slot must be an object')
   if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(String(slot.id || ''))) throw new Error('slot id is invalid')
@@ -89,7 +101,7 @@ function kernelRequest(config, method, requestPath, body = null, transport = nul
   })
 }
 
-export function createMagpieSlotsService({ projectRoot, config, createManaged, removeManaged, actionManaged, parkGeminiEnvironments, createGeminiEnvironment, removeGeminiEnvironment, listAccounts, validateEgress, onAudit, request: requestTransport = null }) {
+export function createMagpieSlotsService({ projectRoot, config, createManaged, createVm, removeManaged, actionManaged, parkGeminiEnvironments, createGeminiEnvironment, removeGeminiEnvironment, listAccounts, validateEgress, onAudit, request: requestTransport = null }) {
   let magpie = config || {}
   let timer = null
   const manifestPath = () => path.resolve(projectRoot, typeof magpie.manifest_file === 'string' && magpie.manifest_file ? magpie.manifest_file : 'vms/magpie-slots.json')
@@ -190,7 +202,7 @@ export function createMagpieSlotsService({ projectRoot, config, createManaged, r
       const source = managed ? 'managed' : vm?._vm?.magpie_source === 'manifest' ? 'manifest' : vm ? 'manual' : 'manifest'
       const registryStatus = inconsistent ? 'drift' : managed ? 'registered' : live && vm ? 'registered' : live ? 'unregistered' : spec || vm ? 'missing' : 'unregistered'
       const status = registryStatus === 'drift' ? 'drift' : managed ? vm.status : registryStatus === 'registered' ? vm?.status || 'stopped' : registryStatus
-      const available = Boolean(vm && vm.status === 'running' && vm._vm?.magpie_account_verified === true)
+      const available = Boolean(vm && vm.status === 'running' && (managed ? Number.isInteger(vm._vm?.runtime?.magpie_web_port) && vm._vm.runtime.magpie_web_port > 0 : vm._vm?.magpie_account_verified === true))
       const enableStatus = vm?._vm?.magpie_enable_status || null
       const pendingEnableProbe = vm?._vm?.magpie_enable_probe || null
       const isolation = live?.isolation || live?.account_isolation || null
@@ -224,7 +236,7 @@ export function createMagpieSlotsService({ projectRoot, config, createManaged, r
         const existing = existingSummary ? getVm(projectRoot, existingSummary.id) || existingSummary : getVm(projectRoot, id)
         if (existing?.magpie_deleted || existing?.managed === true || existing?.magpie_managed === true || (existing && existing.magpie_slot !== id)) continue
         const vmId = existing?.id || id
-        const fields = { id: vmId, name: existing?.name || id, magpie_slot: id, magpie_provider: provider, magpie_backend: provider, magpie_account: record.account, magpie_model: record.model, runtime_type: 'magpie-kernel', managed: false, magpie_source: 'manifest', magpie_manifest_rev: kernel.revision, runtime: { worker_socket: magpie.worker_socket, kernel_socket: magpie.worker_socket, worker_token_file: magpie.worker_token_file } }
+        const fields = { id: vmId, name: existing?.name || id, magpie_slot: id, magpie_provider: provider, magpie_backend: provider, magpie_account: record.account, magpie_model: record.model, runtime_type: runtimeOf(existing), kernel: 'magpie', ...osKernelField(existing), managed: false, magpie_source: 'manifest', magpie_manifest_rev: kernel.revision, runtime: { ...existing?.runtime, type: runtimeOf(existing), worker_socket: magpie.worker_socket, kernel_socket: magpie.worker_socket, worker_token_file: magpie.worker_token_file } }
         const next = existing ? { ...existing, ...fields, runtime: { ...existing.runtime, ...fields.runtime } } : { ...fields, status: 'stopped', schedulable: false }
         if (existing && existing.status === 'stopped' && existing.magpie_account !== record.account) next.magpie_account_verified = false
         if (!existing || JSON.stringify(existing) !== JSON.stringify(next)) {
@@ -241,6 +253,8 @@ export function createMagpieSlotsService({ projectRoot, config, createManaged, r
     const requested = { ...(body || {}) }
     const mode = requested.mode || 'external'
     if (mode === 'managed') {
+      if (requested.hypervisor != null && !['docker', 'kvm'].includes(requested.hypervisor)) throw Object.assign(new Error('Magpie hypervisor 必须是 docker 或 kvm'), { status: 400, code: 'invalid_magpie_hypervisor' })
+      requested.hypervisor ??= 'docker'
       if (typeof createManaged !== 'function') throw unavailable('createManaged')
       const provider = String(requested.provider || requested.backend || '').toLowerCase()
       if (!PROVIDERS.has(provider)) throw new Error('provider must be claude or agy-cli')
@@ -251,7 +265,7 @@ export function createMagpieSlotsService({ projectRoot, config, createManaged, r
       return locked(async () => {
         await assertAccountAvailable(requested.account)
         await assertEgress(requested)
-        const result = await createManaged({ ...requested, provider, backend: provider })
+        const result = await createManaged({ ...requested, provider, backend: provider, kernel: 'magpie', runtime_type: requested.hypervisor, managed: true, magpie_backend: provider, magpie_provider: provider, magpie_model: model, magpie_account: requested.account, start: requested.start !== false })
         try {
           if (requested.create_gemini_env) await createGeminiEnvironment(result, {
             ...body,
@@ -277,6 +291,9 @@ export function createMagpieSlotsService({ projectRoot, config, createManaged, r
       })
     }
     if (mode !== 'external') throw new Error('mode must be managed or external')
+    delete requested.hypervisor
+    requested.runtime_type = 'docker'
+    requested.kernel = 'magpie'
     const provider = String(requested.provider || requested.backend || '').toLowerCase()
     if (!PROVIDERS.has(provider)) throw new Error('provider must be claude or agy-cli')
     const defaults = magpie.slot_defaults?.[provider]
@@ -290,6 +307,7 @@ export function createMagpieSlotsService({ projectRoot, config, createManaged, r
       expandedDefaults[field] = expandedDefaults[field].replaceAll('{slot_id}', id)
     }
     const slot = validateSlot({ ...expandedDefaults, ...requested, id, backend: provider })
+    delete slot.hypervisor
     return locked(async () => {
       const file = manifestPath()
       const old = readJson(file, { version: 1, slots: {} })
@@ -305,9 +323,9 @@ export function createMagpieSlotsService({ projectRoot, config, createManaged, r
       const next = { ...old, slots: { ...old.slots, [slot.id]: kernelSlot } }
       fs.mkdirSync(path.dirname(file), { recursive: true })
       atomicWriteJson(file, next, { mode: 0o600 })
+      let environment = null
       try {
         await reloadKernel()
-        let environment = null
         if (requested.create_gemini_env) {
           if (typeof createGeminiEnvironment !== 'function') throw unavailable('createGeminiEnvironment')
           environment = await createGeminiEnvironment({
@@ -325,13 +343,36 @@ export function createMagpieSlotsService({ projectRoot, config, createManaged, r
         const egressOk = inventory?.egress_checked === true && inventory.egress_ok === true
         const isolationOk = inventory?.isolation_checked === true && inventory.isolation_ok === true
         const eligible = probe.ok === true && probe.ready === true && identityOk && egressOk && isolationOk
-        const vm = { id: vmId, name: requested.name || slot.account, runtime_type: 'magpie-kernel', managed: false, magpie_slot: slot.id, magpie_provider: provider, magpie_model: slot.model, magpie_account: slot.account, magpie_source: 'manual', magpie_manifest_rev: (await kernelSlots()).revision, proxy_id: requested.proxy_id || null, runtime: { worker_socket: magpie.worker_socket, kernel_socket: magpie.worker_socket, worker_token_file: magpie.worker_token_file }, status: environment?.status || 'stopped', schedulable: false, magpie_enable_status: eligible ? 'eligible' : 'pending_enable', magpie_enable_probe: { ok: probe.ok === true, ready: probe.ready === true, identity_ok: identityOk, egress_ok: egressOk, isolation_ok: isolationOk, checked_at: new Date().toISOString() } }
-        atomicWriteJson(path.join(projectRoot, 'vms', `${vmId}.json`), vm, { mode: 0o600 })
+        const vmBody = {
+          ...requested,
+          id: vmId,
+          name: requested.name || slot.account,
+          runtime_type: 'docker',
+          kernel: 'magpie',
+          managed: false,
+          runtime: { type: 'docker', worker_socket: magpie.worker_socket, kernel_socket: magpie.worker_socket, worker_token_file: magpie.worker_token_file },
+          magpie_slot: slot.id,
+          magpie_provider: provider,
+          magpie_backend: provider,
+          magpie_model: slot.model,
+          magpie_account: slot.account,
+          magpie_source: 'manual',
+          magpie_manifest_rev: (await kernelSlots()).revision,
+          magpie_enable_status: eligible ? 'eligible' : 'pending_enable',
+          magpie_enable_probe: { ok: probe.ok === true, ready: probe.ready === true, identity_ok: identityOk, egress_ok: egressOk, isolation_ok: isolationOk, checked_at: new Date().toISOString() },
+          schedulable: eligible,
+          start: requested.start !== false,
+        }
+        const createExternalVm = createVm
+      if (typeof createExternalVm !== 'function') throw unavailable('createVm')
+      const result = await createExternalVm({ ...vmBody, provider, backend: provider, os_kernel: requested.os_kernel || undefined })
+        const vm = result?.vm || result
+        if (!vm?.id) throw Object.assign(new Error('VM 创建回调未返回 VM 记录'), { code: 'magpie_vm_create_failed', status: 500 })
+        audit('slot.create', { id: vm.id, provider, mode })
         return { slot, environment, vm, enable_status: eligible ? 'eligible' : 'pending_enable', revision: (await kernelSlots()).revision }
       } catch (error) {
         let rollbackError = null
         try { if (requested.create_gemini_env) await removeGeminiEnvironment?.({ ...slot, id: vmId }, { rollback: true }) } catch (cause) { rollbackError = cause }
-        try { fs.unlinkSync(path.join(projectRoot, 'vms', `${vmId}.json`)) } catch (cause) { if (cause.code !== 'ENOENT') rollbackError ||= cause }
         try { atomicWriteJson(file, old, { mode: 0o600 }); await reloadKernel() } catch (cause) { rollbackError ||= cause }
         if (rollbackError) {
           atomicWriteJson(path.join(projectRoot, 'vms', `${slot.id}.magpie-drift.json`), { version: 1, at: new Date().toISOString(), operation: 'create_rollback', slot_id: slot.id, error: errorMessage(rollbackError) }, { mode: 0o600 })
@@ -425,7 +466,7 @@ export function createMagpieSlotsService({ projectRoot, config, createManaged, r
         for (const slot of slots) {
           const existing = getVm(projectRoot, slot.id)
           if (existing?.magpie_slot && existing.magpie_slot !== slot.id) throw new Error(`VM ${slot.id} belongs to another Magpie slot`)
-          const next = { ...(existing || {}), id: slot.id, name: existing?.name || slot.name || slot.id, runtime_type: 'magpie-kernel', managed: false, magpie_slot: slot.id, magpie_provider: slot.backend, magpie_model: slot.model, magpie_account: slot.account, magpie_source: 'manifest', magpie_manifest_rev: (await kernelSlots()).revision, runtime: { ...existing?.runtime, worker_socket: workerSocket, kernel_socket: workerSocket, worker_token_file: workerTokenFile }, status: existing?.status || 'stopped', schedulable: existing?.schedulable === true }
+          const next = { ...(existing || {}), id: slot.id, name: existing?.name || slot.name || slot.id, runtime_type: runtimeOf(existing), kernel: 'magpie', ...osKernelField(existing), managed: false, magpie_slot: slot.id, magpie_provider: slot.backend, magpie_model: slot.model, magpie_account: slot.account, magpie_source: 'manifest', magpie_manifest_rev: (await kernelSlots()).revision, runtime: { ...existing?.runtime, type: runtimeOf(existing), worker_socket: workerSocket, kernel_socket: workerSocket, worker_token_file: workerTokenFile }, status: existing?.status || 'stopped', schedulable: existing?.schedulable === true }
           if (!existing || JSON.stringify(existing) !== JSON.stringify(next)) { atomicWriteJson(path.join(projectRoot, 'vms', `${slot.id}.json`), next, { mode: 0o600 }); imported.push(slot.id) }
         }
         for (const id of removedIds) {
@@ -483,6 +524,7 @@ export function createMagpieSlotsService({ projectRoot, config, createManaged, r
             patchVmRecord(projectRoot, vm.id, { schedulable: false, magpie_enable_status: 'pending_enable', magpie_enable_probe: { ok: probe.ok === true, ready: probe.ready === true, identity_ok: identityOk, egress_ok: egressOk, isolation_ok: isolationOk, checked_at: new Date().toISOString() } })
             throw Object.assign(new Error(`slot ${id} probe or identity/egress eligibility is not ready`), { code: 'magpie_slot_pending_enable', status: 409 })
           }
+          patchVmRecord(projectRoot, vm.id, { magpie_enable_probe: { ok: true, ready: true, identity_ok: identityOk, egress_ok: egressOk, isolation_ok: isolationOk, checked_at: new Date().toISOString() } })
         }
         return patchVmRecord(projectRoot, vm.id, { schedulable: actionName === 'enable', ...(actionName === 'enable' ? { magpie_enable_status: 'eligible' } : {}) })
       }

@@ -2,6 +2,48 @@
 
 Standalone Unix-socket adapter from the vm2api Gemini host contract to isolated Magpie instances. It does not modify the CRAGGemini Rust reconstruction.
 
+## 统一 gateway-worker 配置契约
+
+启动命令为 `magpie-kernel --gateway-worker --config /run/kin/kernel.json`。该模式直接在 Go 内核内运行 adapter，并监督 Magpie 及其 CLI 进程组，不再依赖专用 entrypoint 或 nginx。旧 external adapter 的 `-config` 和 `-managed-dir` 启动方式继续保留。
+
+```json
+{
+  "kernel": "magpie",
+  "vm_id": "slot-1",
+  "socket_path": "/run/kin/kernel.sock",
+  "internal_token": "replace-with-at-least-24-printable-ASCII-characters",
+  "listen_vsock_port": 7070,
+  "magpie": {
+    "backend": "claude",
+    "model": "claude/sonnet",
+    "account": "one@example.test",
+    "store_root": "/opt/kin/store",
+    "adapter_bin": "/opt/kin/store/magpie/current/bin/magpie-kernel",
+    "magpie_bin": "/opt/kin/store/magpie/current/magpie",
+    "cli_bin": "/opt/kin/store/claude/current/claude",
+    "agy_bin": "/opt/kin/store/agy/current/agy",
+    "web_listen": "0.0.0.0:3431",
+    "gateway_key_file": "/run/kin/adapter/gateway.key",
+    "admin_key_file": "/run/kin/adapter/admin.key",
+    "web_key_file": "/run/kin/adapter/web.key",
+    "limits": {
+      "max_concurrency": 2,
+      "max_rpm": 30,
+      "queue_wait_seconds": 30,
+      "min_interval_ms": 250
+    }
+  }
+}
+```
+
+`vm_id` 缺省为 `magpie`，`socket_path` 缺省为 `/run/kin/kernel.sock`；统一内核的其他顶层字段可以透传，`magpie` 内未知字段会被拒绝。Magpie gateway 固定为 `127.0.0.1:3425`；`web_listen` 默认 `0.0.0.0:3431`（容器/guest 内监听，宿主只发布随机 loopback 端口），由 Magpie 原生认证 Web 独占监听，使用 `MAGPIE_WEB_KEY`，Go adapter 不再开第二个 Web listener 或反向代理。三个 key 文件必须非空、至少 16 字节且互不相同。凭据沿用启动用户的 `HOME`；agy-cli 要求既有 `$HOME/.gemini/antigravity-cli/antigravity-oauth-token`，内核不安装 CLI 或写入共享 store。
+
+Linux 上 `verifyGatewayStore` 用 `statfs` 校验 store 所在文件系统只读；两个后端均检查 adapter、Magpie、Claude、AgY 为 store 内固定路径的可执行常规文件。host 校验之外，Go 同时核对 `magpie/current/manifest.json`：`sha256` 必须含 `bin/magpie-kernel`、`magpie`、`claude/current/claude`；Claude 路径相对 store，其余相对 magpie current。`assets/**` 可为空，存在的文件必须全部列出且摘要匹配。`agy_sha256` 必须同时匹配 `agy/current/manifest.json` 和实际 AgY 文件。旧 `launcher_sha256` / `magpie_sha256` 清单和 launcher 成员不被接受。adapter_bin 只作为已校验制品声明，不另起 adapter 生命周期。`listen_vsock_port` 非零时同时监听 Linux AF_VSOCK 和 Unix socket；未设置时可由 `KIN_VSOCK_PORT` 提供，均未提供则只监听 Unix socket。显式配置的 vsock 绑定失败会退出 worker。
+
+`GET /internal/v1/slots` 与 `POST /internal/v1/reload` 保留原鉴权及 inventory 契约；热重载允许 limits 变化并保留 limiter、在途请求及账号 pin 状态。模型、账号、制品路径、密钥路径、Web/vsock/socket 监听或 internal_token 变化需要统一生命周期重启。Magpie 正常或异常退出均按 1–30 秒退避重新初始化并启动，worker 收到 TERM/INT 后先排空 HTTP，再向子进程组发送 TERM，超时强制清理。
+
+本实现覆盖配置、inventory 脱敏、reload、vsock 环境变量、key list 解析和进程取消相关 Go tests；仍需在 Linux 上完成真实 Magpie/CLI/vsock 集成验证。
+
 ## Isolation Model
 
 Each configured slot ID is the isolation-domain ID and owns exactly one Magpie URL, gateway key file, backend, model and pinned account. There is no global URL/key fallback, backend override header, lane indirection or dynamic-slot routing. Duplicate accounts, normalized URLs or key-file paths fail startup. A request for an unknown slot returns `404 magpie_slot_not_configured`.
@@ -14,16 +56,17 @@ Reload reads the same `-config` file used at startup, validates the complete `sl
 
 ## vm2api-managed slots
 
-The unified administrator endpoint is `POST /api/panel/magpie/slots`, with `backend: "claude" | "agy-cli"` and `mode: "managed" | "external"`. Managed slots run on local Linux Docker. The older `POST /api/panel/vms/create` entry remains a compatibility path. Each backend uses the same slot lifecycle and remains subject to account, egress and quota eligibility checks.
+The unified administrator endpoint is `POST /api/panel/magpie/slots`, with `backend: "claude" | "agy-cli"` and `mode: "managed" | "external"`. Managed slots reuse the official vm2api lifecycle: the same Docker image or KVM guest selected by `os_kernel`, creation, networking, identity and teardown code. Only the in-slot kernel binary differs: the guest projects `/opt/kin/store/magpie/current/bin/magpie-kernel` as `.kin/kin-kernel`, and the official command starts it with `--gateway-worker --config /run/kin/kernel.json`. There is no dedicated Magpie image or guest rootfs. The older `POST /api/panel/vms/create` entry remains a compatibility path.
 
 Managed Antigravity dependencies are validated before runtime startup: missing or invalid artifacts return `magpie_agy_binary_missing`, `magpie_agy_binary_invalid`, `magpie_agy_auth_missing`, or `magpie_agy_auth_invalid`. Adapter readiness reports socket absence, refusal, permissions, timeout, or gateway health failure separately and retries gateway startup within the readiness deadline.
 
-Managed Antigravity requires deployment-provided `KIN_MAGPIE_AGY_BIN` (an executable Linux `agy` artifact for the host architecture) and `KIN_MAGPIE_AGY_AUTH_FILE` (the intended account's OAuth JSON containing `token.access_token`, `token.refresh_token` and `token.expiry`). The control plane stages private copies for the slot. The pinned image does not bundle these artifacts; configuration support must not be interpreted as a completed real-account inference test.
+The control plane publishes the store payload with `scripts/build-magpie-store.sh`, which requires an executable `magpie-kernel` adapter, Magpie binary and AgY binary plus optional `assets/`. The manifest is `magpie-store-v1` with a `sha256` map (`bin/magpie-kernel`, `magpie`, `claude/current/claude`, plus every `assets/**` file) and `agy_sha256`; the legacy `launcher_sha256` and guest launcher file are no longer used.
 
 ```json
 {
   "name": "Magpie Claude",
-  "runtime_type": "magpie-kernel",
+  "runtime_type": "docker",
+  "os_kernel": "ubuntu-24.04",
   "managed": true,
   "magpie_account": "claude@example.com",
   "magpie_model": "claude/claude-sonnet-4-6",
@@ -32,27 +75,25 @@ Managed Antigravity requires deployment-provided `KIN_MAGPIE_AGY_BIN` (an execut
 }
 ```
 
-Each managed slot runs Magpie, its adapter, and its Web listener inside one container. The gateway listens on `127.0.0.1:3425`. The control plane uses `vms/<id>/run/adapter-state/adapter.sock`. The slot's token, adapter configuration, gateway key, admin key, and Web key live in the read-only `run/adapter` mount. The separate writable `run/adapter-state` mount holds the socket and enrolled account pin. Its only Docker network is the slot's SOCKS5 egress bridge. The root filesystem is read-only and the slot writes its own `/config`, adapter directory, and temporary files.
+`runtime_type` selects the official Docker container or KVM guest; `os_kernel` selects the official base image. Each managed slot still runs Magpie, its adapter, and its Web listener inside that single container/guest. The internal gateway listens on `127.0.0.1:3425`. The control plane uses `vms/<id>/run/kernel.sock`; the token, gateway key, admin key and Web key live in `vms/<id>/run/` and are synced to `/run/kin/adapter/{gateway,admin,web}.key` in the guest. The root filesystem is read-only and the slot writes only `/config` and its temporary directories.
 
 Sign in to the Claude account named in `magpie_account`. The watchdog or **探测** verifies the single enabled account and model, sets an unset account proxy to `direct` at enrollment, and binds the gateway key to the account's stable Magpie pin. Inference reuses successful verification for up to three seconds and combines concurrent refreshes. An upstream 401 or 404 invalidates the cache. When Magpie confirms a new stable pin still maps to the enrolled account, the adapter updates its local pin atomically. If a second account is enabled, the configured model disappears, or the key or proxy settings drift, the slot returns 503 and vm2api takes it out of scheduling. The admin key is local to the container.
 
 On start, reload and **探测**, vm2api resolves the bound SOCKS5's public IPv4 and timezone. It then runs a direct HTTPS request to `api.ipify.org` inside the slot and compares the result with the proxy reference. Both readings must identify the same IPv4. Rotating proxies that return different IPs for those requests cannot pass this calibration. The persisted `proxy_sha256` pins the normalized SOCKS5 connection, including credentials. Explicit edits and rebinds revoke calibration before updating the helper. The next start or reload refreshes the timezone, checks the new exit and restores eligibility only after a match. **出口探测** repeats the check on a running slot. The control plane stores the measured IP, its SHA-256, and the proxy geolocation. The identity matrix shows calibration and warns when two running managed slots in this project report the same exit IP. On upgrade, previously running slots need to pass calibration before scheduling resumes.
 
-Magpie starts Claude Code for subscription inference. Claude Code handles OAuth and device state inside the account directory persisted under `/config`. The slot runs as the nonroot `dev` user and gives Claude Code a private container `/tmp` through `TMPDIR=/tmp` and a persisted scratch directory through `CLAUDE_CODE_TMPDIR=/config/tmp`. The image provides the supported UTF-8 locales.
+Magpie starts Claude Code for subscription inference. Claude Code handles OAuth and device state inside the account directory persisted under `cli-home`. The store publishes Claude Code under `/opt/kin/store/claude/current/claude`; the slot sets `DISABLE_AUTOUPDATER=1`, `DISABLE_TELEMETRY=1`, `DISABLE_ERROR_REPORTING=1`, and `DO_NOT_TRACK=1`. The control plane handles recovery and egress calibration after a host reboot.
 
-The image pins Claude Code to `2.1.332`. The build validates the native binary against Anthropic's release manifest, and startup checks the version and Magpie's binary selection. Set `KIN_MAGPIE_CLAUDE_CODE_VERSION` to select a fixed release for a vm2api-built image, or pass `CLAUDE_CODE_VERSION` to Docker when building it yourself. The slot sets `DISABLE_AUTOUPDATER=1`, `DISABLE_TELEMETRY=1`, `DISABLE_ERROR_REPORTING=1`, and `DO_NOT_TRACK=1`. Docker restarts the container after a child failure. The control plane handles recovery and egress calibration after a host reboot.
-
-The container's Web listener publishes a random loopback port on the Docker host. Open **获取 Magpie 登录地址** in the running slot's details or fetch it through the admin API `GET /api/panel/vms/magpie-slots?web_login=<slot-id>`. Forward that port over SSH when operating remotely. The Web listener sets `Cache-Control: no-store` and `Referrer-Policy: no-referrer` and exchanges the key for a cookie. To rotate the Web key, remove `vms/<id>/run/adapter/<id>.web-key` and reload the slot.
+The Web listener binds `0.0.0.0:3431` inside the container or guest. Docker publishes a random loopback port; KVM adds a QEMU `hostfwd` for the same port and publishes it the same way. Open **获取 Magpie 登录地址** in the running slot's details or fetch it through the admin API `GET /api/panel/vms/magpie-slots?web_login=<slot-id>`. Forward that port over SSH when operating remotely. The Web listener sets `Cache-Control: no-store` and `Referrer-Policy: no-referrer` and exchanges the key for a cookie. To rotate the Web key, remove `vms/<id>/run/adapter/web.key` and reload the slot.
 
 Reload and reset with `{"mode":"keep"}` preserve the login, hardware identity and credentials. Reset with `{"mode":"traits"}` replaces the identity and keys and clears the login. Delete removes the container, HOME and adapter directory. When upgrading a slot from the shared adapter, reload it to copy its keys and preserve its login. vm2api removes the old shared service after the last registered slot moves. Stopped slots' keys are retained until those slots move or are deleted.
 
-The slot image builds from the project root using `docker/kin-magpie/Dockerfile`, which compiles the adapter and includes it in the pinned Magpie image. `KIN_MAGPIE_IMAGE` selects a compatible combined image. Existing `KIN_MAGPIE_ADAPTER_IMAGE` settings have no effect on managed slots.
+Managed slots use the official `imageForKernel(os_kernel)` Docker image or `kvmImageForKernel(os_kernel)` KVM runner. The store payload is mounted read-only at `/opt/kin/store`; no `docker/kin-magpie` image is built or selected.
 
 ### Docker identity and host boundaries
 
 The identity matrix checks unique hostname, MAC, machine-id, DMI UUID and serials, and allocated boot ID across slots in this project. The container reads the slot's `os-release`, CPU model view and DMI files. Model and vendor strings can legitimately match across devices. The complete generated DMI set is visible at `/etc/kin-dmi`. Docker projects each entry to sysfs when the relevant target exists. The panel displays missing targets. Available LXCFS views provide memory and uptime reporting when those views are available to the control plane.
 
-Docker runtimes can reject the bind mount over `/proc/sys/kernel/random/boot_id`. On those runtimes, the matrix reports the guest's boot ID as unmounted while retaining its separately allocated value. CPU instructions, `uname`, the kernel, host clock and Docker daemon remain shared. A deployment that requires independent kernel and clock views needs separate VMs. The managed creation flow supports local Docker.
+Docker runtimes do not reliably allow bind mounts over `/proc/sys/kernel/random/boot_id`. Managed Docker slots expose their separately allocated boot ID at `/etc/kin-hardware/boot_id`, and identity collection reads that slot-specific source. The matrix reports this source as mounted only when the `/etc/kin-hardware` directory mount is present. CPU instructions, `uname`, the kernel, host clock and Docker daemon remain shared. A deployment that requires independent kernel and clock views needs separate VMs. The managed creation flow supports local Docker.
 
 ## Legacy external deployment
 

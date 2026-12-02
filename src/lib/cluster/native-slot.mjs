@@ -354,7 +354,7 @@ async function configureSlot(vm, projectRoot, routing) {
   const slotDir = path.join(projectRoot, 'vms', vm.id)
   await prepareSlotTree(session, p)
   const relays = await clusterManager().ensureSlotRelays(nodeId, vm.id)
-  writeWorkerFiles(vm, projectRoot, { transparent: true, routing })
+  await writeWorkerFiles(vm, projectRoot, { transparent: true, routing })
   ensureGuestMachineIdFile(projectRoot, vm)
   await pushSlotFiles(vm, slotDir, ['run', 'seed'], session)
   await reconcileSlotCredentials(vm, slotDir, session)

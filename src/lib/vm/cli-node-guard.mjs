@@ -12,7 +12,7 @@
  */
 import { execDetached } from '../cluster/docker-remote.mjs'
 import { NODE_CLAUDE_SETUP_PY, slotContainerName } from '../transport/rust-kernel-supervisor.mjs'
-import { isCodexVm } from './vm-kind.mjs'
+import { isCodexVm, isManagedMagpieVm } from './vm-kind.mjs'
 import { isKvmRuntime } from './runtime-kind.mjs'
 import { resolveKernelDataplane } from './slot-engine.mjs'
 import { slotExecCmd } from './slot-exec.mjs'
@@ -36,7 +36,7 @@ function isCragV2Slot(vm, routing = null) {
 }
 
 export function isCliNodeGuardTarget(vm, routing = null) {
-  if (!vm?.id || isCodexVm(vm)) return false
+  if (!vm?.id || isCodexVm(vm) || isManagedMagpieVm(vm)) return false
   if (isCragV2Slot(vm, routing)) return false
   return !HARD_DOWN.has(String(vm.status || '').toLowerCase())
 }

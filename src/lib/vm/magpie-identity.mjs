@@ -69,6 +69,7 @@ function identityFromDisk(projectRoot, id) {
 }
 
 function writeIdentityFile(file, value) {
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o755 })
   writeJsonIfChanged(file, value + '\n', { mode: 0o644 })
   fs.chmodSync(file, 0o644)
 }

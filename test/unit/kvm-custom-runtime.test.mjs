@@ -9,6 +9,7 @@ import {
   KVM_MODE_LEGACY,
   LXCFS_PROC_FILES,
   dockerLxcfsMountArgs,
+  isCustomOsSlot,
   isCustomKvmMode,
   isVhostVsockUsable,
   resolveKvmMode,
@@ -82,6 +83,14 @@ test('resolveKvmMode defaults to legacy and supports custom-erofs / custom-os op
   assert.equal(resolveKvmMode({ env: { KIN_OS_RUNTIME_MODE: 'custom-os' } }), KVM_MODE_CUSTOM_EROFS)
   // Explicit legacy overrides custom-os runtime mode for instant rollback.
   assert.equal(resolveKvmMode({ env: { KIN_OS_RUNTIME_MODE: 'custom-os', KIN_KVM_MODE: 'legacy' } }), KVM_MODE_LEGACY)
+})
+
+test('Magpie logical kernel preserves the official base OS runtime selection', () => {
+  const vm = { kernel: 'magpie', os_kernel: 'crag-debian13', runtime: { type: 'kvm' } }
+  assert.equal(resolveKvmMode({ vm, env: {} }), KVM_MODE_CUSTOM_EROFS)
+  assert.equal(isCustomOsSlot(vm, { env: {} }), true)
+  assert.equal(resolveKvmMode({ vm: { ...vm, os_kernel: 'ubuntu-24.04' }, env: {} }), KVM_MODE_LEGACY)
+  assert.equal(isCustomOsSlot({ ...vm, os_kernel: 'ubuntu-24.04' }, { env: {} }), false)
 })
 
 test('buildKvmRunArgs legacy mode omits custom KVM env, vsock device, token, and store mount', (t) => {

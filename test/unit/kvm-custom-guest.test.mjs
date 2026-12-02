@@ -189,6 +189,30 @@ function runEntryDryRun(tmp, extraEnv = {}) {
   return JSON.parse(res.stdout.trim())
 }
 
+unixTest('Magpie reuses the standard guest image, state disk and vsock channels', (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-kvm-magpie-state-'))
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }))
+  const plan = runEntryDryRun(tmp, {
+    KIN_KVM_MODE: 'custom-erofs', KIN_KVM_STORE_MODE: 'auto',
+    KIN_KVM_VSOCK_CID: '1042', KIN_KVM_DRY_RUN_VSOCK: '1', KIN_MAGPIE_ENABLED: '1',
+  })
+  assert.equal(fs.statSync(plan.state_disk).size, 32 * 1024 * 1024)
+  const qemuArgs = plan.qemu
+  assert.equal(qemuArgs.includes('hostfwd=tcp:127.0.0.1:7072-:7072'), false)
+  assert.equal(qemuArgs.includes('hostfwd=tcp:0.0.0.0:3430-:3430'), false)
+  assert.equal(qemuArgs.some((arg) => arg.includes('magpie-root')), false)
+  assert.match(plan.socat_kernel.join(' '), /VSOCK-CONNECT:1042:7070/)
+  assert.match(plan.socat_agent.join(' '), /VSOCK-CONNECT:1042:7071/)
+  const init = fs.readFileSync(GUEST_INIT, 'utf8')
+  const agent = fs.readFileSync(SLOT_AGENT, 'utf8')
+  assert.match(init, /supervise_kernel_once\(\)/)
+  assert.doesNotMatch(init, /supervise_crag_once|supervise_magpie_once|kin-magpie-guest/)
+  assert.match(agent, /"restart_kernel": self\._op_restart_kernel/)
+  assert.match(agent, /"restart_crag": self\._op_restart_crag/)
+  assert.doesNotMatch(agent, /def _op_magpie_|--magpie-/)
+  assert.equal(fs.existsSync(path.join(KVM_DIR, 'guest', 'kin-magpie-guest')), false)
+})
+
 unixTest(
   'kin-kvm-entry custom-erofs builds virtiofs + vsock + full SMBIOS + offline ext4 + zero 9p/KSM/cloud-init',
   (t) => {
@@ -457,6 +481,8 @@ test('Dockerfile, kin-guest-init, and build-custom-debian13-os.sh align with Pha
   assert.match(buildScript, /kin-guest-init/)
   assert.match(buildScript, /kin-slot-agent/)
   assert.match(buildScript, /kin-kernel-relay/)
+  assert.doesNotMatch(buildScript, /kin-magpie-guest/)
+  assert.match(buildScript, /ln -sfn \/opt\/kin\/store\/agy\/current "\$\{ROOTFS_DIR\}\/usr\/local\/bin\/agy"/)
   assert.match(
     buildScript,
     /ln -sfn \/opt\/kin\/store\/bin\/kin-oauth-auth "\$\{ROOTFS_DIR\}\/usr\/local\/bin\/kin-oauth-auth"/,
@@ -504,8 +530,66 @@ test('Dockerfile, kin-guest-init, and build-custom-debian13-os.sh align with Pha
   assert.deepEqual(scan.violations, [])
 })
 
+unixTest('generic kernel selects Magpie only by config and projects the shared store without replacing home files', (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-guest-kernel-select-'))
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }))
+  const init = fs.readFileSync(GUEST_INIT, 'utf8')
+  const marker = init.indexOf('\ntrap shutdown_guest ')
+  assert.ok(marker > 0)
+  const lib = path.join(tmp, 'init-lib.sh')
+  const home = path.join(tmp, 'home')
+  const store = path.join(tmp, 'store')
+  const run = path.join(tmp, 'run')
+  const bin = path.join(tmp, 'bin')
+  fs.writeFileSync(lib, init.slice(0, marker + 1))
+  for (const dir of [home, run, bin, path.join(store, 'crag', 'current'), path.join(store, 'magpie', 'current', 'bin')]) {
+    fs.mkdirSync(dir, { recursive: true })
+  }
+  fs.writeFileSync(path.join(bin, 'setpriv'), '#!/bin/sh\nwhile [ "$1" != "--" ]; do shift; done\nshift\nexec "$@"\n', { mode: 0o755 })
+  const stub = (name) => `#!/bin/sh\nprintf '%s|%s|%s|%s|%s\\n' '${name}' "$HOME" "$USER" "$CLAUDE_CONFIG_DIR" "$*"\n`
+  fs.writeFileSync(path.join(store, 'crag', 'current', 'crag-v2'), stub('official'), { mode: 0o755 })
+  fs.writeFileSync(path.join(store, 'magpie', 'current', 'bin', 'magpie-kernel'), stub('magpie'), { mode: 0o755 })
+  fs.writeFileSync(path.join(bin, 'home-kernel'), stub('home'), { mode: 0o755 })
+  const out = execFileSync('/bin/sh', ['-eu', '-c', `
+    . "$1"
+    PATH="$2:$PATH"
+    export PATH
+    SLOT_HOME="$3"
+    STORE_DIR="$4"
+    RUN_KIN="$5"
+    SLOT_USER=slotcheck
+    SLOT_UID="$(id -u)"
+    SLOT_GID="$(id -g)"
+    project_store_kernel
+    test -L "$SLOT_HOME/.kin/kin-kernel"
+    test "$(readlink "$SLOT_HOME/.kin/kin-kernel")" = "$STORE_DIR/magpie/current/bin/magpie-kernel"
+    run_once() {
+      CRAG_PID=''
+      supervise_kernel_once
+      wait "$CRAG_PID"
+    }
+    printf '{"kernel":"magpie"}\\n' > "$RUN_KIN/kernel.json"
+    run_once
+    printf '{"kernel":"crag"}\\n' > "$RUN_KIN/kernel.json"
+    run_once
+    rm "$SLOT_HOME/.kin/kin-kernel"
+    printf '{"kernel":"magpie"}\\n' > "$RUN_KIN/kernel.json"
+    supervise_kernel_once
+    test -z "$CRAG_PID"
+    cp "$2/home-kernel" "$SLOT_HOME/.kin/kin-kernel"
+    project_store_kernel
+    test ! -L "$SLOT_HOME/.kin/kin-kernel"
+    run_once
+  `, '--', lib, bin, home, store, run], { encoding: 'utf8' })
+  const selected = out.trim().split('\n').map((line) => line.split('|'))
+  assert.deepEqual(selected.map((parts) => parts[0]), ['magpie', 'official', 'home'])
+  for (const parts of selected) {
+    assert.deepEqual(parts.slice(1), [home, 'slotcheck', `${home}/.claude`, `--gateway-worker --config ${run}/kernel.json`])
+  }
+})
+
 unixTest(
-  'kin-guest-init proc_alive + supervise_crag_once reaps SIGTERM-killed crag-v2 zombie and respawns with updated crag.pid',
+  'kin-guest-init proc_alive + supervise_kernel_once reaps SIGTERM-killed crag-v2 zombie and respawns with updated crag.pid',
   (t) => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-guest-init-supervise-'))
     t.after(() => fs.rmSync(tmp, { recursive: true, force: true }))
@@ -519,7 +603,7 @@ unixTest(
     fs.mkdirSync(fakeBin, { recursive: true })
     fs.writeFileSync(path.join(runKin, 'kernel.json'), '{"rev":1}\n')
 
-    // Pass-through setpriv shim so unprivileged test can run supervise_crag_once directly under /bin/sh.
+    // Pass-through setpriv shim so unprivileged test can run supervise_kernel_once directly under /bin/sh.
     const fakeSetpriv = path.join(fakeBin, 'setpriv')
     fs.writeFileSync(
       fakeSetpriv,
@@ -552,7 +636,7 @@ unixTest(
         KINCLI_UID="$(id -u)"
         KINCLI_GID="$(id -g)"
         CRAG_PID=""
-        supervise_crag_once
+        supervise_kernel_once
         pid1="$(cat "$RUN_KIN/crag.pid")"
         test -n "$pid1"
         proc_alive "$pid1"
@@ -566,9 +650,9 @@ unixTest(
           sleep 0.05 2>/dev/null || sleep 1
           i=$((i + 1))
         done
-        # Re-run supervise_crag_once (as main loop does) after updating kernel.json.
+        # Re-run supervise_kernel_once (as main loop does) after updating kernel.json.
         printf '{"rev":2}\\n' > "$RUN_KIN/kernel.json"
-        supervise_crag_once
+        supervise_kernel_once
         pid2="$(cat "$RUN_KIN/crag.pid")"
         test -n "$pid2"
         test "$pid1" != "$pid2"

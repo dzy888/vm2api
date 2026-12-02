@@ -22,6 +22,7 @@ function project({ complete = true } = {}) {
   fs.writeFileSync(path.join(system, 'dmi', 'id', 'sys_vendor'), 'MSI\n')
   fs.writeFileSync(path.join(system, 'dmi', 'id', 'product_name'), 'MS-7851\n')
   fs.writeFileSync(path.join(system, 'hardware', 'mac'), '02:42:ac:11:00:02\n')
+  fs.writeFileSync(path.join(system, 'hardware', 'boot_id'), 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee\n')
   fs.symlinkSync('/etc/shadow', path.join(system, 'hardware', 'leak'))
   return root
 }
@@ -69,9 +70,23 @@ test('only regular files of a complete local identity are published', () => {
   const files = localComputerFiles(root, vm())
   assert.deepEqual(
     files.map((f) => f.rel),
-    ['etc/kin-computer', 'dmi/id/product_name', 'dmi/id/sys_vendor', 'hardware/mac'],
+    [
+      'etc/kin-computer',
+      'dmi/id/product_name',
+      'dmi/id/sys_vendor',
+      'hardware/boot_id',
+      'hardware/mac',
+    ],
   )
   assert.equal(localComputerFiles(project({ complete: false }), vm()), null)
+})
+
+test('cluster identity publication includes a slot-specific boot ID file', () => {
+  const root = project()
+  const files = localComputerFiles(root, vm())
+  const boot = files.find((file) => file.rel === 'hardware/boot_id')
+  assert.ok(boot)
+  assert.equal(boot.data.toString().trim(), 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee')
 })
 
 test('a running slot is recreated for the identity only when its telemetry is on', () => {

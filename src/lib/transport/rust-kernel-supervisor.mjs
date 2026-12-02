@@ -32,7 +32,8 @@ import {
   isCustomOsSlot,
   isVhostVsockUsable,
 } from '../vm/custom-os-runtime.mjs'
-import { isCodexVm } from '../vm/vm-kind.mjs'
+import { isCodexVm, isManagedMagpieVm } from '../vm/vm-kind.mjs'
+import { managedMagpieConfig, prepareManagedMagpie } from '../vm/magpie-managed.mjs'
 import { isKvmRuntime, runtimeKind } from '../vm/runtime-kind.mjs'
 import { slotExecArgv } from '../vm/slot-exec.mjs'
 import { ensureHostPrivateDir } from '../vm/private-dir.mjs'
@@ -1008,7 +1009,8 @@ async function startCustomKvmGuestKernel(
   }
 
   const publishFn = publishCragLicense || publishKvmCragLicense
-  if (crag) {
+  const magpie = isManagedMagpieVm(exec.vm)
+  if (crag && !magpie) {
     while (startCurrent(control)) {
       try {
         if (!(await publishFn(projectRoot, exec.vm, { force: true, runDockerExec, agentClient: client }))) {
@@ -1023,7 +1025,7 @@ async function startCustomKvmGuestKernel(
       }
     }
     if (!startCurrent(control)) return { ok: false, reason: 'start_cancelled' }
-  } else {
+  } else if (!magpie) {
     try {
       await clearKvmCragSubscription(projectRoot, exec.vm, { runDockerExec, agentClient: client })
     } catch (error) {
@@ -1032,11 +1034,18 @@ async function startCustomKvmGuestKernel(
     if (!startCurrent(control)) return { ok: false, reason: 'start_cancelled' }
   }
 
+  const requiredTargets = ['kernel_config']
+  if (magpie) {
+    requiredTargets.push('adapter_gateway_key', 'adapter_admin_key', 'adapter_web_key')
+    if (String(exec.vm?.magpie?.backend || exec.vm?.magpie_backend || exec.vm?.magpie_provider || '').trim() === 'agy-cli') {
+      requiredTargets.push('agy_home_credentials')
+    }
+  }
   const synced = await syncCustomKvmSlotFiles(projectRoot, exec.vm, {
     client,
     runDir: paths.runDir,
     homeDir: exec.homeDir,
-    requiredTargets: ['kernel_config'],
+    requiredTargets,
   })
   if (!startCurrent(control)) return { ok: false, reason: 'start_cancelled' }
   if (!synced.ok) {
@@ -1048,14 +1057,14 @@ async function startCustomKvmGuestKernel(
   }
 
   const cragRunning = ready.result?.crag_running === true || Number(ready.result?.crag_pid) > 0
-  if (force || cragRunning) {
-    const restarted = await client.restartCrag()
+  if (force || cragRunning || magpie) {
+    const restarted = magpie ? await client.restartKernel() : await client.restartCrag()
     if (!startCurrent(control)) return { ok: false, reason: 'start_cancelled' }
     if (!restarted?.ok) {
       return {
         ok: false,
-        reason: restarted?.error || 'crag_restart_failed',
-        error: restarted?.message || 'Failed to signal guest crag-v2 restart',
+        reason: restarted?.error || (magpie ? 'kernel_restart_failed' : 'crag_restart_failed'),
+        error: restarted?.message || `Failed to signal guest ${magpie ? 'kernel' : 'crag-v2'} restart`,
       }
     }
     const signaledPid = Number(restarted.result?.pid)
@@ -1100,7 +1109,10 @@ async function startKvmGuestKernel(
     waitForHealthFn = null,
   },
 ) {
-  if (!exec.vm?.node_id && isCustomKvmMode({ vm: exec.vm, kernel: exec.vm?.kernel })) {
+  if (
+    !exec.vm?.node_id &&
+    (isCustomKvmMode({ vm: exec.vm, kernel: exec.vm?.os_kernel }) || isManagedMagpieVm(exec.vm))
+  ) {
     return startCustomKvmGuestKernel(exec, {
       timeoutMs,
       control,
@@ -1538,8 +1550,10 @@ export function writeKernelConfig(
 ) {
   // Callers pass partial vm snapshots; persisted placement owns the guest run mount.
   const record = getVm(projectRoot, vm.id) || vm
+  const magpie = isManagedMagpieVm({ ...record, ...vm })
+  const magpieFiles = magpie ? prepareManagedMagpie(projectRoot, { ...record, ...vm }) : null
   const homeDir = path.join(projectRoot, 'vms', vm.id, 'cli-home')
-  const runDir = workerPaths({
+  const runDir = magpie ? magpieFiles.dir : workerPaths({
     vm: record,
     homeDir,
     runRoot: String(process.env.KIN_SLOT_RUN_ROOT || '').trim(),
@@ -1573,7 +1587,7 @@ export function writeKernelConfig(
   const testEndpoints = process.env.KIN_KERNEL_TEST_ENDPOINTS === '1'
   const target = { ...record, ...vm }
   const kernelRouting = routing ?? { inference: previous }
-  const dataplane = resolveKernelDataplane(target, kernelRouting) || 'wrap'
+  const dataplane = magpie ? 'magpie' : resolveKernelDataplane(target, kernelRouting) || 'wrap'
   const host = slotHost(record)
   // Before any kernel (cli-node or CRAG) starts the CLI: an empty .claude/.claude.json crash-loops it.
   if (host.kind === 'local' && !isCodexVm(record)) {
@@ -1653,7 +1667,8 @@ export function writeKernelConfig(
     max_event_bytes: 64 * 1024 * 1024,
     runtime_kind: kind,
     test_endpoints: testEndpoints,
-    provider: 'local_cli',
+    provider: magpie ? 'magpie' : 'local_cli',
+    ...(magpie ? { kernel: 'magpie', magpie: managedMagpieConfig(target) } : {}),
     dataplane,
     ...(dataplane === 'crag' ? { license_dir: '/run/kin/crag-license' } : {}),
     claude_bin: claudeBin,
@@ -1661,7 +1676,7 @@ export function writeKernelConfig(
     persona_preset: resolveSlotPersonaPreset(vm, routing || {}),
     system_layout: resolveCliSystemLayout(vm, routing || {}),
     // cli-node hot-reads this per job: UA, billing cc_version and CCH input follow the slot's profile.
-    cli_version: profileForPreset(resolveSlotPersonaPreset(vm, routing || {})).cliVersion,
+    cli_version: magpie ? magpieFiles.payload.manifest.claude_version : profileForPreset(resolveSlotPersonaPreset(vm, routing || {})).cliVersion,
     default_cache_ttl: defaultCacheTtl,
     thinking_display: thinkingDisplay,
     cc_entrypoint:
@@ -1739,6 +1754,14 @@ export function writeKernelConfig(
     }
   }
 
+  if (magpie && kind === 'kvm' && isCustomKvmMode({ vm: target, kvmMode, runtimeMode })) {
+    const resolvedAccel = String(accel || target.runtime?.accel || '').trim()
+    const hasVsockDev = existsSync === fs.existsSync ? isVhostVsockUsable() : existsSync('/dev/vhost-vsock')
+    if (vsockEnabled === true || (vsockEnabled !== false && resolvedAccel !== 'tcg' && existsSync('/dev/kvm') && hasVsockDev)) {
+      const port = Number(listenVsockPort ?? DEFAULT_KVM_VSOCK_PORT)
+      if (Number.isInteger(port) && port >= 1 && port <= 65535) config.listen_vsock_port = port
+    }
+  }
   if (tz) config.timezone = tz
   if (loc) config.locale = loc
   if (testEndpoints) {

@@ -174,6 +174,10 @@ test('vm-runtime Docker user mounts, label-gated /etc overrides, slotContainerCo
   fs.writeFileSync(path.join(etcDir, 'os-release'), 'ID=ubuntu\nVERSION_ID="24.04"\n')
   fs.writeFileSync(path.join(etcDir, 'localtime'), Buffer.from('TZif2' + '\0'.repeat(48)))
   fs.writeFileSync(path.join(etcDir, 'timezone'), 'America/New_York\n')
+  const dmiDir = path.join(compDir, 'system', 'dmi', 'id')
+  fs.mkdirSync(dmiDir, { recursive: true })
+  fs.writeFileSync(path.join(dmiDir, 'product_uuid'), '11111111-2222-4333-8444-555555555555\n')
+  fs.writeFileSync(path.join(dmiDir, 'board_serial'), 'BOARD-TEST-01\n')
 
   const legacyArgs = computerDockerArgs({ dir: compDir, mac: '02:00:00:00:00:01', regularEtcTargets: false })
   assert.equal(
@@ -193,6 +197,9 @@ test('vm-runtime Docker user mounts, label-gated /etc overrides, slotContainerCo
   assert.ok(gatedArgs.some((a) => a.endsWith(':/etc/os-release:ro')))
   assert.ok(gatedArgs.some((a) => a.endsWith(':/etc/localtime:ro')))
   assert.ok(gatedArgs.some((a) => a.endsWith(':/etc/timezone:ro')))
+  const magpieArgs = computerDockerArgs({ dir: compDir, mac: '02:00:00:00:00:01', mountDmi: true })
+  assert.ok(magpieArgs.some((a) => a.includes('/system/dmi/id:/etc/kin-dmi:ro')))
+  assert.ok(!magpieArgs.some((a) => a.includes('/sys/class/dmi/id/')))
 
   // dockerSlotUserArgs: custom user vs legacy kincli
   let calledWith = null
@@ -913,7 +920,7 @@ sleep 2
       resolve_slot_identity
       apply_kernel_uts_once
       LANG="$KIN_LANG"
-      supervise_crag_once
+      supervise_kernel_once
       sleep 0.2
       kill -TERM "$CRAG_PID" 2>/dev/null || true
       wait "$CRAG_PID" 2>/dev/null || true

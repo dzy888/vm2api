@@ -9,9 +9,8 @@ export const VM_KIND_CODEX = 'codex'
 export function isManagedMagpieVm(vm = {}) {
   return (
     vm?.managed === true &&
-    String(vm?.runtime_type || '')
-      .trim()
-      .toLowerCase() === 'magpie-kernel'
+    String(vm?.kernel || '').trim().toLowerCase() === 'magpie' &&
+    ['docker', 'kvm'].includes(String(vm?.runtime_type || vm?.runtime?.type || 'docker').trim().toLowerCase())
   )
 }
 

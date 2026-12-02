@@ -2349,7 +2349,7 @@ function enrichVm(v, accountQuota, active, extras = {}) {
     status: v.status,
     active: v.id === active,
     kernel: v.kernel || null,
-    runtime_type: magpieRuntime ? 'magpie-kernel' : runtimeKind(v),
+    runtime_type: runtimeKind(v),
     managed: managedMagpie,
     magpie_slot: v.magpie_slot || null,
     magpie_account: v.magpie_account || null,
@@ -2558,7 +2558,7 @@ function enrichVm(v, accountQuota, active, extras = {}) {
     physical_features: publicPhysicalFeatures(v),
     runtime: magpieRuntime
       ? {
-          type: 'magpie-kernel',
+          type: runtimeKind(v),
           ...(managedMagpie && extras.role === 'admin'
             ? {
                 magpie_web_port: v.runtime?.magpie_web_port || null,

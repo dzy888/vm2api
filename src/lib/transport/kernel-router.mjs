@@ -9,6 +9,7 @@ import { credentialModeOfVm, CREDENTIAL_OAUTH } from '../oauth/credential-mode.m
 import { hasCredentialPresence, readWorkerCredentialFile } from '../oauth/oauth-credentials.mjs'
 import { isCrsMock } from './crs-mock.mjs'
 import { slotHost } from '../vm/slot-host.mjs'
+import { isManagedMagpieVm } from '../vm/vm-kind.mjs'
 import { vmNodeDataPath } from '../cluster/placement.mjs'
 import { GATE_DIAL_TIMEOUT_MS } from '../cluster/direct-link.mjs'
 import path from 'node:path'
@@ -157,6 +158,9 @@ export function peekRustHealth(exec, ttlMs, now = Date.now()) {
 
 export function resolveHopEngine(vm, _routing = {}, { rustReady = null, binPath = null } = {}) {
   const wanted = 'rust'
+  if (isManagedMagpieVm(vm)) {
+    return { engine: 'rust', wanted, reason: 'managed_magpie_kernel', fallback: false }
+  }
   if (vm?.magpie_slot) {
     return { engine: 'rust', wanted, reason: 'external_magpie_kernel', fallback: false }
   }

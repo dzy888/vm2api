@@ -38,5 +38,8 @@ else:
     os.kill(pid, 15)
     print('SSH operation timed out')
     sys.exit(4)
+if buffer:
+    sys.stdout.write(buffer.decode(errors='replace'))
+    sys.stdout.flush()
 _, status = os.waitpid(pid, 0)
 sys.exit(os.waitstatus_to_exitcode(status))

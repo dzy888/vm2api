@@ -235,7 +235,7 @@ export type VmPhysicalDmi = {
 
 export type VmPhysicalFeatures = {
   observed_at?: string | null
-  runtime_type?: RuntimeType | 'magpie-kernel' | string | null
+  runtime_type?: RuntimeType | string | null
   managed?: boolean
   hostname?: string | null
   os_id?: string | null
@@ -498,8 +498,9 @@ export type Vm = {
   crag_kernel_version?: 'legacy' | 'v2' | 'self' | null
   resolved_crag_kernel_version?: 'legacy' | 'v2' | 'self' | null
   kernel?: string
+  os_kernel?: string | null
   /** docker | kvm。缺省按 docker 展示。 */
-  runtime_type?: RuntimeType | 'magpie-kernel' | null
+  runtime_type?: RuntimeType | null
   magpie_slot?: string | null
   magpie_account?: string | null
   magpie_model?: string | null

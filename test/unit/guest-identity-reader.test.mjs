@@ -141,6 +141,7 @@ const hardwareJson = JSON.stringify({
   memory_bytes: 4294967296,
   root_disk: '/dev/vda2',
   mac: '52:54:00:11:22:33',
+  boot_id: 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee',
   dmi: {
     manufacturer: 'Dell Inc.',
     product: 'OptiPlex 7090',
@@ -173,6 +174,7 @@ test('parses optional hardware JSON and ignores invalid extra field', () => {
   assert.equal(hw.cpu_model, 'Intel(R) Xeon(R) CPU')
   assert.equal(hw.cpu_cores, 4)
   assert.equal(hw.memory_bytes, 4294967296)
+  assert.equal(hw.boot_id, 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee')
   assert.equal(hw.dmi.product, 'OptiPlex 7090')
   assert.equal(hw.package_managers, 'apt')
   assert.equal(parseGuestHardware(''), null)
@@ -188,6 +190,7 @@ test('collects guest hardware JSON without breaking required identity fields', a
   assert.equal(result.body.identity.hardware.cpu_model, 'Intel(R) Xeon(R) CPU')
   assert.equal(result.body.identity.hardware.cpu_cores, 4)
   assert.equal(result.body.identity.hardware.mac, '52:54:00:11:22:33')
+  assert.equal(result.body.identity.hardware.boot_id, 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee')
   assert.equal(result.body.identity.hardware.dmi.manufacturer, 'Dell Inc.')
   assert.equal(result.body.identity.hardware.shell, 'bash')
   assert.ok(result.body.identity.hardware.observed_at)
@@ -268,6 +271,11 @@ test('Docker slot hardware comes from the slot computer and cgroup limits, not t
   assert.equal(hw.dmi.manufacturer, 'Dell Inc.')
   assert.equal(hw.dmi.product, 'Inspiron 5502')
   assert.equal(hw.dmi.family, 'Inspiron')
+})
+
+test('guest boot_id probe uses proc rather than the persisted slot identity file', () => {
+  assert.match(READ_IDENTITY, /hw_boot_id=\$\(trim "\$\(read_sys \/proc\/sys\/kernel\/random\/boot_id\)"\)/)
+  assert.doesNotMatch(READ_IDENTITY, /read_sys "\$KIN_HW_DIR\/boot_id"/)
 })
 
 test('unlimited cgroup falls back to the slot computer cores and memory', async (t) => {

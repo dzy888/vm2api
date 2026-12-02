@@ -287,18 +287,43 @@ jobs:
           node-version: '22'
       - run: npm ci
       - name: Stage verified guest helpers
-        run: node scripts/fetch-payload.mjs --dest "$RUNNER_TEMP/magpie-payload"
+        run: node scripts/fetch-payload.mjs
+      - name: Prepare isolated smoke project and shared store
+        run: |
+          if [ ! -d store/magpie/current ]; then
+            echo 'Missing store/magpie/current: publish the versioned Magpie payload before this smoke' >&2
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/magpie-smoke/store"
+          cp -a store/magpie "$RUNNER_TEMP/magpie-smoke/store/"
       - name: Test managed Magpie on Linux Docker
         env:
-          KIN_MAGPIE_IMAGE: vm2api/magpie-slot:smoke
+          KIN_MAGPIE_SMOKE_RUNTIME: docker
+          KIN_MAGPIE_SMOKE_OS_KERNEL: ubuntu-24.04
         run: |
-          docker build -q -f docker/kin-magpie/Dockerfile -t "$KIN_MAGPIE_IMAGE" \
-            --build-arg MAGPIE_BASE=ghcr.io/yetone/magpie@sha256:294cb09a17d32103906bac5c653c571f9fed56340290aedb72410df7253f0064 .
-          trap 'docker image rm "$KIN_MAGPIE_IMAGE"' EXIT
           sudo env \
             KIN_EGRESS_RUNTIME=process \
-            KIN_COMPUTER_BIN="$RUNNER_TEMP/magpie-payload/bin/kin-computer" \
-            KIN_EGRESS_BIN="$RUNNER_TEMP/magpie-payload/bin/kin-egress" \
-            KIN_MAGPIE_SMOKE_PROJECT="$PWD" \
-            KIN_MAGPIE_IMAGE="$KIN_MAGPIE_IMAGE" \
+            KIN_COMPUTER_BIN="$PWD/bin/kin-computer" \
+            KIN_EGRESS_BIN="$PWD/bin/kin-egress" \
+            KIN_SHARED_STORE_DIR="$RUNNER_TEMP/magpie-smoke/store" \
+            KIN_MAGPIE_SMOKE_PROJECT="$RUNNER_TEMP/magpie-smoke" \
+            KIN_MAGPIE_SMOKE_RUNTIME=docker \
+            KIN_MAGPIE_SMOKE_OS_KERNEL=ubuntu-24.04 \
+            "$(command -v node)" test/deploy/magpie-managed-smoke.mjs
+      - name: Test managed Magpie on Linux KVM with explicit TCG
+        if: inputs.magpie
+        env:
+          KIN_MAGPIE_SMOKE_RUNTIME: kvm
+          KIN_MAGPIE_SMOKE_OS_KERNEL: ubuntu-24.04
+          KIN_MAGPIE_SMOKE_TCG: '1'
+        run: |
+          sudo env \
+            KIN_EGRESS_RUNTIME=process \
+            KIN_COMPUTER_BIN="$PWD/bin/kin-computer" \
+            KIN_EGRESS_BIN="$PWD/bin/kin-egress" \
+            KIN_SHARED_STORE_DIR="$RUNNER_TEMP/magpie-smoke/store" \
+            KIN_MAGPIE_SMOKE_PROJECT="$RUNNER_TEMP/magpie-smoke" \
+            KIN_MAGPIE_SMOKE_RUNTIME=kvm \
+            KIN_MAGPIE_SMOKE_OS_KERNEL=ubuntu-24.04 \
+            KIN_MAGPIE_SMOKE_TCG=1 \
             "$(command -v node)" test/deploy/magpie-managed-smoke.mjs

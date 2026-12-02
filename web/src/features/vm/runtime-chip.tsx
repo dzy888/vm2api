@@ -10,10 +10,10 @@ export function RuntimeChip({
   vm,
   className,
 }: {
-  vm: Pick<Vm, 'runtime_type'>
+  vm: Pick<Vm, 'runtime_type' | 'kernel'>
   className?: string
 }) {
-  const magpie = vm.runtime_type === 'magpie-kernel'
+  const magpie = vm.kernel === 'magpie'
   const type = runtimeTypeOf(vm)
   const kvm = type === 'kvm'
   const label = magpie ? 'Magpie' : runtimeTypeLabel(type)
@@ -29,7 +29,7 @@ export function RuntimeChip({
           : 'border-border/70 text-muted-foreground',
         className
       )}
-      title={magpie ? '外部 Magpie 内核' : kvm ? 'KVM 虚拟机' : 'Docker 容器'}
+      title={magpie ? 'Magpie 槽位' : kvm ? 'KVM 虚拟机' : 'Docker 容器'}
     >
       <Icon className='size-2.5 shrink-0' aria-hidden='true' />
       <span className='truncate'>{label}</span>

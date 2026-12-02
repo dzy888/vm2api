@@ -8,7 +8,7 @@ Protocol (SSOT):
   - Response: {"id":"<req_id>","ok":true,"result":{...}}
            or {"id":"<req_id>","ok":false,"error":"<code>","message":"<msg>"}
   - Supported ops:
-      sync_file, publish, publish_universal, block, clear, status, core_check, restart_crag
+      sync_file, publish, publish_universal, block, clear, status, guest_status, core_check, restart_kernel, restart_crag
   - Zero external dependencies (Python 3 stdlib only), zero reverse-pull.
 """
 
@@ -41,6 +41,8 @@ TMPFS_MAGIC = 0x01021994
 MAX_LINE_BYTES = 2 * 1024 * 1024
 MAX_CONTENT_BYTES = 1024 * 1024
 MAX_LOCALTIME_BYTES = 64 * 1024
+MAX_ADAPTER_KEY_BYTES = 4096
+MAX_AGY_HOME_CREDENTIALS_BYTES = 256 * 1024
 MAX_PUBLISH_FILES = 64
 
 HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
@@ -553,7 +555,9 @@ class SlotAgentService:
             "block": self._op_block,
             "clear": self._op_clear,
             "status": self._op_status,
+            "guest_status": self._op_guest_status,
             "core_check": self._op_core_check,
+            "restart_kernel": self._op_restart_kernel,
             "restart_crag": self._op_restart_crag,
         }
         handler = handlers.get(op)
@@ -572,11 +576,43 @@ class SlotAgentService:
 
     def _op_sync_file(self, params: dict[str, Any]) -> dict[str, Any]:
         target = params.get("target")
-        if target not in ("credentials", "kernel_config", "worker_config", "managed_preset"):
+        if target not in (
+            "credentials", "kernel_config", "worker_config", "managed_preset",
+            "adapter_gateway_key", "adapter_admin_key", "adapter_web_key", "agy_home_credentials",
+        ):
             raise RpcError("invalid_params", f"unsupported sync_file target: {target!r}")
         raw, sha256_hex = decode_and_verify_payload(params.get("content_b64"), params.get("sha256"))
 
-        if target == "credentials":
+        if target in ("adapter_gateway_key", "adapter_admin_key", "adapter_web_key"):
+            key_value = raw[:-1] if raw.endswith(b"\n") else raw
+            if len(key_value) == 0 or len(key_value) > MAX_ADAPTER_KEY_BYTES or any(byte < 0x21 or byte > 0x7e for byte in key_value):
+                raise RpcError("invalid_params", "adapter key must be 1..4096 printable ASCII bytes")
+            adapter_name = {
+                "adapter_gateway_key": "gateway.key",
+                "adapter_admin_key": "admin.key",
+                "adapter_web_key": "web.key",
+            }[target]
+            dir_fd = open_dir_nofollow(self.cfg.run_dir, ("adapter",), create_sub=True, mode=0o700)
+            filename = adapter_name
+            dest_path = self.cfg.run_dir / "adapter" / filename
+            mode, uid, gid = 0o600, self.cfg.kincli_uid, self.cfg.kincli_gid
+        elif target == "agy_home_credentials":
+            if len(raw) == 0 or len(raw) > MAX_AGY_HOME_CREDENTIALS_BYTES or b"\x00" in raw:
+                raise RpcError("invalid_params", "AgY home credentials must be 1..262144 bytes without NUL")
+            if self.cfg.claude_dir is not None:
+                try:
+                    home_dir = self.cfg.claude_dir.parent.relative_to(self.cfg.state_dir).parts
+                except ValueError as exc:
+                    raise RpcError("unsafe_path", "AgY home credential target is outside slot state") from exc
+            else:
+                home_dir = ("home",)
+            dir_fd = open_dir_nofollow(
+                self.cfg.state_dir, (*home_dir, ".gemini", "antigravity-cli"), create_sub=True, mode=0o700
+            )
+            filename = "antigravity-oauth-token"
+            dest_path = self.cfg.state_dir.joinpath(*home_dir, ".gemini", "antigravity-cli", filename)
+            mode, uid, gid = 0o600, self.cfg.kincli_uid, self.cfg.kincli_gid
+        elif target == "credentials":
             if self.cfg.claude_dir is not None:
                 claude_dir = self.cfg.claude_dir
                 try:
@@ -866,6 +902,35 @@ class SlotAgentService:
         except OSError:
             return None
 
+    def _op_restart_kernel(self, _params: dict[str, Any]) -> dict[str, Any]:
+        pid = self._read_crag_pid_raw(strict_path=True)
+        if pid is None:
+            return {"signaled": False, "pid": None}
+        if pid <= 1 or pid == os.getpid():
+            raise RpcError("unsafe_pid", f"refusing to signal protected pid {pid}")
+        info = _read_process_info(pid)
+        if info is None or info[0] in ("Z", "X"):
+            return {"signaled": False, "pid": None}
+        _state, ruid, euid = info
+        if ruid != self.cfg.kincli_uid or euid != self.cfg.kincli_uid:
+            raise RpcError(
+                "pid_uid_mismatch",
+                f"refusing to signal pid {pid}: uid ({ruid}/{euid}) != kincli_uid ({self.cfg.kincli_uid})",
+            )
+        try:
+            cmdline = Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\x00", b" ").decode("utf-8", errors="ignore")
+        except OSError:
+            return {"signaled": False, "pid": None}
+        if "--gateway-worker" not in cmdline:
+            raise RpcError("pid_identity_mismatch", f"refusing to signal pid {pid}: not a gateway worker")
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            return {"signaled": False, "pid": None}
+        except PermissionError as exc:
+            raise RpcError("permission_denied", f"cannot signal pid {pid}: {exc.strerror or exc}") from exc
+        return {"signaled": True, "pid": pid}
+
     def _op_restart_crag(self, _params: dict[str, Any]) -> dict[str, Any]:
         pid = self._read_crag_pid_raw(strict_path=True)
         if pid is None:
@@ -949,6 +1014,34 @@ class SlotAgentService:
             "virtio9p_mounts": _count_mounts_by_fstype("9p"),
             "crag_mounts_ro": crag_mounts_ro,
             "crag_dumpable": _read_process_dumpable(crag_pid),
+        }
+
+    def _op_guest_status(self, _params: dict[str, Any]) -> dict[str, Any]:
+        """Report isolation facts read from this guest's kernel interfaces."""
+        def read_text(file_path: Path) -> str | None:
+            try:
+                value = file_path.read_text(encoding="utf-8", errors="ignore").strip()
+                return value or None
+            except OSError:
+                return None
+
+        dmi = {}
+        for fname in DMI_STATUS_FIELDS:
+            dmi[fname] = read_text(self.cfg.dmi_dir / fname)
+        return {
+            "boot_id": read_text(Path("/proc/sys/kernel/random/boot_id")),
+            "kernel_release": read_text(Path("/proc/sys/kernel/osrelease")),
+            "hostname": read_text(Path("/proc/sys/kernel/hostname")),
+            "machine_id": read_text(self.cfg.machine_id_file),
+            "timezone": read_text(Path("/etc/timezone")),
+            "clock_unix": time.time(),
+            "dmi": dmi,
+            "procfs": _mount_fstype_for("/proc") == "proc",
+            "proc_version": read_text(Path("/proc/version")),
+            "proc_uptime": read_text(Path("/proc/uptime")),
+            "pid1_comm": read_text(Path("/proc/1/comm")),
+            "virtio9p_mounts": _count_mounts_by_fstype("9p"),
+            "dockerenv_exists": Path("/.dockerenv").exists(),
         }
 
     def _op_core_check(self, params: dict[str, Any]) -> dict[str, Any]:

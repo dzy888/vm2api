@@ -24,6 +24,7 @@ const (
 )
 
 func main() {
+	gatewayWorker := flag.Bool("gateway-worker", false, "run the unified Magpie gateway worker")
 	configPath := flag.String("config", "/etc/vm2api-magpie/kernel.json", "path to kernel config")
 	managedDir := flag.String("managed-dir", "", "directory of vm2api-managed registrations")
 	managedSlotID := flag.String("managed-slot", "", "slot served by the managed adapter")
@@ -31,6 +32,22 @@ func main() {
 	healthcheck := flag.Bool("healthcheck", false, "probe the running adapter over its socket and exit")
 	healthcheckSlots := flag.Bool("healthcheck-slots", false, "with -healthcheck, probe every slot instead of adapter liveness only")
 	flag.Parse()
+	if *gatewayWorker {
+		configSpecified := false
+		flag.Visit(func(f *flag.Flag) {
+			if f.Name == "config" {
+				configSpecified = true
+			}
+		})
+		if !configSpecified {
+			*configPath = "/run/kin/kernel.json"
+		}
+		if err := runGatewayWorker(*configPath); err != nil {
+			log.Printf("gateway-worker: %v", err)
+			os.Exit(1)
+		}
+		return
+	}
 	if *managedDir != "" {
 		if err := serveManaged(*managedDir, *managedStateDir, *managedSlotID); err != nil {
 			log.Printf("managed Magpie adapter: %v", err)

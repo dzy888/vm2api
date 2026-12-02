@@ -39,6 +39,7 @@ export function normalizeGuestHardware(doc) {
     memory_bytes: intOrNull(doc.memory_bytes),
     root_disk: textOrNull(doc.root_disk),
     mac: textOrNull(doc.mac),
+    boot_id: textOrNull(doc.boot_id),
     dmi: dmiFrom(doc),
     shell: textOrNull(doc.shell),
     package_managers: textOrNull(doc.package_managers),
@@ -119,6 +120,7 @@ hw_root_disk=$(trim "$(awk '$2=="/"{print $1; exit}' /proc/mounts 2>/dev/null)")
 case $hw_root_disk in *docker*|*containerd*|*podman*) hw_root_disk=overlay ;; esac
 hw_mac=$(trim "$(read_sys "$KIN_HW_DIR/mac")")
 [ "$hw_mac" = "00:00:00:00:00:00" ] && hw_mac=""
+hw_boot_id=$(trim "$(read_sys /proc/sys/kernel/random/boot_id)")
 for _n in /sys/class/net/*; do
   [ -z "$hw_mac" ] || break
   [ -e "\$_n" ] || continue
@@ -170,8 +172,8 @@ add_rt ruby ruby
 add_rt php php
 add_rt deno deno
 add_rt perl perl
-hw_json=$(printf '{"cpu_model":%s,"cpu_cores":%s,"memory_bytes":%s,"root_disk":%s,"mac":%s,"dmi":{"manufacturer":%s,"product":%s,"version":%s,"family":%s,"serial":%s,"uuid":%s},"shell":%s,"package_managers":%s,"runtimes":%s}' \\
-  "$(jstr "$hw_cpu_model")" "$(jnum "$hw_cpu_cores")" "$(jnum "$hw_memory_bytes")" "$(jstr "$hw_root_disk")" "$(jstr "$hw_mac")" \\
+hw_json=$(printf '{"cpu_model":%s,"cpu_cores":%s,"memory_bytes":%s,"root_disk":%s,"mac":%s,"boot_id":%s,"dmi":{"manufacturer":%s,"product":%s,"version":%s,"family":%s,"serial":%s,"uuid":%s},"shell":%s,"package_managers":%s,"runtimes":%s}' \\
+  "$(jstr "$hw_cpu_model")" "$(jnum "$hw_cpu_cores")" "$(jnum "$hw_memory_bytes")" "$(jstr "$hw_root_disk")" "$(jstr "$hw_mac")" "$(jstr "$hw_boot_id")" \\
   "$(jstr "$hw_dmi_manufacturer")" "$(jstr "$hw_dmi_product")" "$(jstr "$hw_dmi_version")" "$(jstr "$hw_dmi_family")" "$(jstr "$hw_dmi_serial")" "$(jstr "$hw_dmi_uuid")" \\
   "$(jstr "$hw_shell")" "$(jstr "$hw_pms")" "$(jstr "$hw_rts")")
 [ -n "$hw_json" ] || hw_json='{}'

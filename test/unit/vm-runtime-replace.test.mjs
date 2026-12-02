@@ -438,7 +438,7 @@ test('writeWorkerFiles and startVmRuntime use defaults when routing.json is abse
       proxy_cli_enabled: true,
       proxy: { id: 'px-local', scheme: 'local', host: 'local', port: 0, url: null },
     }
-    const paths = writeWorkerFiles(vm, root, { transparent: true })
+    const paths = await writeWorkerFiles(vm, root, { transparent: true })
     assert.ok(fs.existsSync(paths.config))
     const result = await startVmRuntime(vm, root)
     assert.ok(result)

@@ -101,6 +101,76 @@ func TestManagedSlotReloadPreservesLastValidRegistration(t *testing.T) {
 	wg.Wait()
 }
 
+func TestManagedReloadEndpointForcesConfigReloadAndKeepsLimiter(t *testing.T) {
+	t.Setenv("HTTP_PROXY", "")
+	t.Setenv("HTTPS_PROXY", "")
+	t.Setenv("ALL_PROXY", "")
+	t.Setenv("http_proxy", "")
+	t.Setenv("https_proxy", "")
+	t.Setenv("all_proxy", "")
+	token := []byte("only-slot-A-internal-token")
+	dir, stateDir := t.TempDir(), t.TempDir()
+	configPath := filepath.Join(dir, "test.json")
+	config := Config{Socket: filepath.Join(stateDir, "adapter.sock"), InternalTokenFile: filepath.Join(dir, "internal.token"), DefaultMaxConcurrency: 2, DefaultMaxRPM: 30, DefaultQueueLimit: 2, FirstByteTimeoutSecond: 2, StreamIdleTimeoutSecond: 2, QueueWaitSecond: 1, Slots: map[string]Slot{"test": {BaseURL: "http://127.0.0.1:3425", APIKeyFile: filepath.Join(dir, "key"), Backend: "claude", Model: "claude/sonnet", Account: "one@example.test"}}}
+	write := func() {
+		t.Helper()
+		for name, value := range map[string]string{config.InternalTokenFile: string(token), config.Slots["test"].APIKeyFile: "gateway-key"} {
+			if err := os.WriteFile(name, []byte(value+"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		data, err := json.Marshal(config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(configPath, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write()
+	adapter := &managedAdapter{dir: dir, stateDir: stateDir, id: "test", token: token}
+	first, err := adapter.slot("test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	limiter := first.getLimiter("slot:test", first.slotLimiterSettings(first.config.Slots["test"]))
+	seven := 7
+	config.Slots["test"] = Slot{BaseURL: "http://127.0.0.1:3425", APIKeyFile: config.Slots["test"].APIKeyFile, Backend: "claude", Model: "claude/sonnet", Account: "one@example.test", MaxConcurrency: &seven}
+	write()
+	req := httptest.NewRequest(http.MethodPost, "/internal/v1/reload", nil)
+	req.Header.Set("X-Kin-Internal-Token", string(token))
+	response := httptest.NewRecorder()
+	adapter.ServeHTTP(response, req)
+	if response.Code != http.StatusOK {
+		t.Fatalf("reload status=%d body=%s", response.Code, response.Body)
+	}
+	var inventory map[string]any
+	if err := json.Unmarshal(response.Body.Bytes(), &inventory); err != nil {
+		t.Fatal(err)
+	}
+	if inventory["revision"] == configRevision(first.config) {
+		t.Fatal("reload returned the old config revision")
+	}
+	inventorySlots := inventory["slots"].([]any)
+	if inventorySlots[0].(map[string]any)["max_concurrency"] != float64(7) {
+		t.Fatal("reload inventory did not confirm effective concurrency")
+	}
+	current, err := adapter.slot("test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if current == first {
+		t.Fatal("reload did not publish a new kernel")
+	}
+	current.getLimiter("slot:test", current.slotLimiterSettings(current.config.Slots["test"]))
+	limiter.mu.Lock()
+	got, version := limiter.limit, limiter.version
+	limiter.mu.Unlock()
+	if got != 7 || version != current.limiterVersion {
+		t.Fatalf("limiter not updated: limit=%d version=%d", got, version)
+	}
+}
+
 func TestManagedAccountVerification(t *testing.T) {
 	for _, tc := range []struct {
 		name, backend, account, model, masked, want, proxy string

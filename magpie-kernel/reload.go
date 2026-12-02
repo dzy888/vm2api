@@ -48,10 +48,11 @@ type reloadableKernel struct {
 	current atomic.Pointer[Kernel]
 	mu      sync.Mutex
 	path    string
+	load    func() (Config, []byte, error)
 }
 
 func newReloadableKernel(path string, kernel *Kernel) *reloadableKernel {
-	handler := &reloadableKernel{path: path}
+	handler := &reloadableKernel{path: path, load: func() (Config, []byte, error) { return loadConfig(path) }}
 	handler.current.Store(kernel)
 	return handler
 }
@@ -77,7 +78,7 @@ func slotInventory(kernel *Kernel) map[string]any {
 		kernel.egressMu.Lock()
 		egress, egressChecked := kernel.egressChecks[id]
 		kernel.egressMu.Unlock()
-		slots = append(slots, map[string]any{"id": id, "provider": slot.Backend, "provider_alias": slot.Backend, "backend": slot.Backend, "model": slot.Model, "account": slot.Account, "keys_present": len(slot.apiKey) > 0, "egress_check_enabled": kernel.config.VerifyEgress || slot.EgressReporterTokenFile != "", "egress_checked": egressChecked && !egress.checked.IsZero(), "egress_ok": egressChecked && egress.ok && time.Since(egress.checked) < probeFresh, "isolation_checked": checked, "isolation_ok": checked && isolation.ok})
+		slots = append(slots, map[string]any{"id": id, "provider": slot.Backend, "provider_alias": slot.Backend, "backend": slot.Backend, "model": slot.Model, "account": slot.Account, "max_concurrency": kernel.slotLimiterSettings(slot).maxConcurrency, "keys_present": len(slot.apiKey) > 0, "egress_check_enabled": kernel.config.VerifyEgress || slot.EgressReporterTokenFile != "", "egress_checked": egressChecked && !egress.checked.IsZero(), "egress_ok": egressChecked && egress.ok && time.Since(egress.checked) < probeFresh, "isolation_checked": checked, "isolation_ok": checked && isolation.ok})
 	}
 	return map[string]any{"ok": true, "slots": slots, "revision": configRevision(kernel.config)}
 }
@@ -86,7 +87,7 @@ func (handler *reloadableKernel) reload() (*Kernel, error) {
 	handler.mu.Lock()
 	defer handler.mu.Unlock()
 	previous := handler.current.Load()
-	config, token, err := loadConfig(handler.path)
+	config, token, err := handler.load()
 	if err != nil {
 		return nil, err
 	}
@@ -97,6 +98,7 @@ func (handler *reloadableKernel) reload() (*Kernel, error) {
 	if err != nil {
 		return nil, err
 	}
+	next.managed = previous.managed
 	// Materialize current slot limiters, then carry their pointers forward so
 	// in-flight requests retain concurrency, RPM history and rest state.
 	for id, slot := range previous.config.Slots {

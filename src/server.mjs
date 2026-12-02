@@ -26,6 +26,7 @@ import {
   startLoadWriter,
 } from './lib/pool/foreign-load.mjs'
 import http from 'node:http'
+import { Readable } from 'node:stream'
 import fs from 'node:fs'
 import path from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -81,7 +82,9 @@ import {
   normalizeCragZombieGuardConfig,
 } from './lib/vm/crag-zombie-guard.mjs'
 import { kernelFaults, rustKernelHealth } from './lib/transport/rust-kernel-client.mjs'
-import { slotExec } from './lib/vm/slot-runtime.mjs'
+import { slotExec, startSlotReady, stopSlot, reloadSlotReady } from './lib/vm/slot-runtime.mjs'
+import { managedMagpieLoginPlan, managedMagpieLoginPin } from './lib/vm/magpie-managed-login.mjs'
+import { readManagedMagpieWebURL } from './lib/vm/magpie-managed.mjs'
 import { fillVmTimezoneFromExit } from './lib/vm/proxy-timezone.mjs'
 import { releaseKernelInstallSafetyHold, resumePendingKernelInstalls } from './lib/vm/kernel-install.mjs'
 import { createUsageProbeMonitor, normalizeUsageProbeConfig } from './lib/oauth/usage-probe-monitor.mjs'
@@ -127,6 +130,8 @@ import { PanelUserStore } from './lib/admin/panel-users.mjs'
 import { RequestLogStore } from './lib/admin/request-log.mjs'
 import {
   bindVmProxy,
+  patchVmRecord,
+  recordManagedMagpieVerification,
   listVms,
   getVm,
   getActiveVmId,
@@ -137,6 +142,7 @@ import {
 } from './lib/vm/vm-registry.mjs'
 import { createCragSubscription } from './lib/vm/crag-subscription.mjs'
 import { configureManagedMagpieEgress } from './lib/vm/magpie-egress.mjs'
+import { reloadManagedMagpie } from './lib/vm/magpie-managed.mjs'
 import { startMagpieEgressMonitor, stopMagpieEgressMonitor } from './lib/vm/magpie-egress-monitor.mjs'
 import { isManagedMagpieVm } from './lib/vm/vm-kind.mjs'
 import { probeManagedMagpieEgress } from './lib/vm/magpie-egress.mjs'
@@ -184,7 +190,6 @@ import { slotImageSpec } from './lib/cluster/slot-image.mjs'
 import { OS_CATALOG } from './lib/vm/os-catalog.mjs'
 import { isKvmRuntime } from './lib/vm/runtime-kind.mjs'
 import { resolveKernelDataplane } from './lib/vm/slot-engine.mjs'
-import { startVmRuntime, stopVmRuntime, destroyVmRuntime } from './lib/vm/vm-runtime.mjs'
 import {
   assertCragSubscriptionTarget,
   isCragSubscriptionSlotEnabled,
@@ -220,7 +225,7 @@ import { countTokensEnabled, handleUserCountTokens, handleUserUsage } from './li
 import { createKeySelfHandler, KEY_SELF_PATHS } from './lib/protocol/key-self.mjs'
 import { createPanelHandler, syncInstalledKernels } from './lib/admin/panel-routes.mjs'
 import { IntegrationTokenStore } from './lib/admin/integration-tokens.mjs'
-import { createIntegrationHandler } from './lib/admin/integration-routes.mjs'
+import { createIntegrationHandler, INTEGRATION_DELEGATED } from './lib/admin/integration-routes.mjs'
 import {
   createCragShopHandler,
   createGeminiCragShopHandler,
@@ -1823,9 +1828,32 @@ poolScheduler?.setSchedulerRuntime?.(schedulerRuntime)
 failoverRunner?.setSchedulerRuntime?.(schedulerRuntime)
 apiScheduler?.setSchedulerRuntime?.(schedulerRuntime)
 const integrationTokenStore = new IntegrationTokenStore()
+async function runManagedVmRecordAction(vm, action, body = {}) {
+  const pathname = `/api/panel/vms/${encodeURIComponent(vm.id)}${action === 'remove' ? '' : '/reset'}`
+  const req = Readable.from(action === 'remove' ? [] : [Buffer.from(JSON.stringify(body))])
+  req.method = action === 'remove' ? 'DELETE' : 'POST'
+  req.url = pathname
+  req.headers = {}
+  req[INTEGRATION_DELEGATED] = true
+  let result
+  const res = {
+    req,
+    statusCode: 200,
+    writeHead(status) { this.statusCode = status },
+    end(data) { result = JSON.parse(String(data)) },
+  }
+  await handlePanel(req, res, new URL(pathname, 'http://127.0.0.1'))
+  if (!result || res.statusCode >= 400 || result.ok === false) {
+    throw Object.assign(new Error(result?.error?.message || '托管 VM 操作失败'), {
+      code: result?.error?.code || 'managed_magpie_action_failed',
+      status: res.statusCode >= 400 ? res.statusCode : 503,
+    })
+  }
+  return result
+}
 const handlePanel = createPanelHandler({
   getMagpieSlotsService: () => magpieSlotsService,
-  removeManagedMagpieVm: async (vm, options = {}) => {
+  removeManagedMagpieVm: async (vm) => {
     if (!vm?.id || !(vm.managed === true || vm.magpie_managed === true)) {
       throw Object.assign(new Error('托管 Magpie VM 不存在'), { code: 'managed_magpie_vm_not_found', status: 404 })
     }
@@ -1833,15 +1861,7 @@ const handlePanel = createPanelHandler({
     if (!latest || !(latest.managed === true || latest.magpie_managed === true)) {
       throw Object.assign(new Error('托管 Magpie VM 不存在'), { code: 'managed_magpie_vm_not_found', status: 404 })
     }
-    if (latest.status === 'running') {
-      const stopped = stopVmRuntime(latest, cfg.paths.project)
-      if (!stopped?.ok) throw Object.assign(new Error(stopped?.error || '托管 Magpie runtime 停止失败'), { code: 'managed_magpie_stop_failed', status: 503 })
-    }
-    const removed = destroyVmRuntime(latest, { requireConfirmation: true, projectRoot: cfg.paths.project })
-    if (!removed?.ok || removed.teardownConfirmed !== true) {
-      throw Object.assign(new Error(removed?.error || '无法确认托管 Magpie runtime 已销毁'), { code: 'managed_magpie_teardown_unconfirmed', status: 503 })
-    }
-    return { ok: true, id: latest.id, teardown: removed, ...options }
+    return await runManagedVmRecordAction(latest, 'remove')
   },
   actionManagedMagpieVm: async (vm, action, body = {}) => {
     const latest = vm?.id ? getVm(cfg.paths.project, vm.id) : null
@@ -1849,41 +1869,34 @@ const handlePanel = createPanelHandler({
       throw Object.assign(new Error('托管 Magpie VM 不存在'), { code: 'managed_magpie_vm_not_found', status: 404 })
     }
     if (action === 'start' || action === 'enable') {
-      const result = await startVmRuntime(latest, cfg.paths.project, { routing: routingConfig })
+      const result = await startSlotReady(latest, cfg.paths.project, { routing: routingConfig })
       if (!result?.ok) throw Object.assign(new Error(result?.error || '托管 Magpie runtime 启动失败'), { code: result?.code || 'managed_magpie_start_failed', status: 503 })
       return result
     }
     if (action === 'stop' || action === 'disable' || action === 'park') {
-      const result = stopVmRuntime(latest, cfg.paths.project)
+      const result = await stopSlot(latest, cfg.paths.project)
       if (!result?.ok) throw Object.assign(new Error(result?.error || '托管 Magpie runtime 停止失败'), { code: 'managed_magpie_stop_failed', status: 503 })
       return result
     }
     if (action === 'reset') {
-      const stopped = stopVmRuntime(latest, cfg.paths.project)
-      if (!stopped?.ok) throw Object.assign(new Error(stopped?.error || '托管 Magpie runtime 停止失败'), { code: 'managed_magpie_stop_failed', status: 503 })
-      const started = await startVmRuntime(getVm(cfg.paths.project, latest.id) || latest, cfg.paths.project, { recreate: true, routing: routingConfig })
-      if (!started?.ok) throw Object.assign(new Error(started?.error || '托管 Magpie runtime 重建失败'), { code: started?.code || 'managed_magpie_reset_failed', status: 503 })
-      return started
+      return await runManagedVmRecordAction(latest, 'reset', body)
     }
     if (action === 'probe' || action === 'recalibrate') {
       const result = await probeManagedMagpieEgress(cfg.paths.project, latest, { expectedIp: latest.egress_ip || undefined })
       if (!result?.ok) throw Object.assign(new Error(result?.error || '托管 Magpie 出口校验失败'), { code: result?.code || 'magpie_egress_probe_failed', status: result?.status || 503 })
       return result
     }
-    if (action === 'login') throw Object.assign(new Error('托管 Magpie login 需要显式认证流程，当前没有已配置的登录操作'), { code: 'magpie_action_unavailable', status: 501 })
+    if (action === 'login') return magpieSlotsService.action(latest.magpie_slot || latest.id, 'login', body)
     if (action === 'concurrency') {
       const value = body.max_concurrency ?? body.concurrency
       if (!Number.isInteger(value) || value < 1 || value > 1000) throw Object.assign(new Error('max_concurrency 必须是 1 到 1000 的整数'), { code: 'invalid_magpie_concurrency', status: 400 })
-      patchVmRecord(cfg.paths.project, latest.id, { magpie_max_concurrency: value })
-      await schedulerRuntime.syncConfigNow('magpie_concurrency')
-      return { ok: true, id: latest.id, max_concurrency: value }
+      if (latest.status !== 'running') throw Object.assign(new Error('只有运行中的托管槽才能应用并发变更'), { code: 'managed_magpie_not_running', status: 409 })
+      const result = await reloadManagedMagpie(cfg.paths.project, latest, { maxConcurrency: value, patchVmRecord, getVm, syncConfig: (reason) => schedulerRuntime.syncConfigNow(reason), reload: (target) => reloadSlotReady(target, cfg.paths.project, { routing: routingConfig }) })
+      return { ok: true, id: latest.id, max_concurrency: value, revision: result.revision }
     }
     if (action === 'reload') {
-      const stopped = stopVmRuntime(latest, cfg.paths.project)
-      if (!stopped?.ok) throw Object.assign(new Error(stopped?.error || '托管 Magpie runtime 停止失败'), { code: 'managed_magpie_stop_failed', status: 503 })
-      const result = await startVmRuntime(getVm(cfg.paths.project, latest.id) || latest, cfg.paths.project, { recreate: true, routing: routingConfig })
-      if (!result?.ok) throw Object.assign(new Error(result?.error || '托管 Magpie runtime 重载失败'), { code: result?.code || 'managed_magpie_reload_failed', status: 503 })
-      return result
+      if (latest.status !== 'running') throw Object.assign(new Error('只有运行中的托管槽才能热加载'), { code: 'managed_magpie_not_running', status: 409 })
+      return await reloadManagedMagpie(cfg.paths.project, latest, { getVm, reload: (target) => reloadSlotReady(target, cfg.paths.project, { routing: routingConfig }) })
     }
     throw Object.assign(new Error(`托管 Magpie action 不支持: ${action}`), { code: 'magpie_action_unavailable', status: 501 })
   },
@@ -1987,6 +2000,11 @@ magpieSlotsService = createMagpieSlotsService({
     if (!result?.vm?.id) throw Object.assign(new Error(result?.error?.message || '托管 Magpie 槽创建失败'), { status: result?.status || 500, code: result?.error?.code || 'managed_magpie_create_failed' })
     return { ...result, id: result.vm.id, vm_id: result.vm.id, slot: { id: result.vm.magpie_slot, backend: result.vm.magpie_backend, provider: result.vm.magpie_provider, model: result.vm.magpie_model, account: result.vm.magpie_account } }
   },
+  createVm: async (intent) => {
+    const result = await handlePanel.createVmFromBody(intent)
+    if (!result?.vm?.id) throw Object.assign(new Error(result?.error?.message || '外部 Magpie VM 创建失败'), { status: result?.status || 500, code: result?.error?.code || 'magpie_vm_create_failed' })
+    return result
+  },
   removeManaged: async (vm, options = {}) => {
     if (!vm?.id || !(vm.managed === true || vm.magpie_managed === true)) {
       throw Object.assign(new Error('托管 Magpie VM 不存在'), { code: 'managed_magpie_vm_not_found', status: 404 })
@@ -1997,71 +2015,28 @@ magpieSlotsService = createMagpieSlotsService({
     }
     if (typeof magpieGeminiEnvironment?.park !== 'function') throw new Error('Gemini environment park callback is unavailable')
     await magpieGeminiEnvironment.park(latest, { ...options, remove: true })
-    if (latest.status === 'running') {
-      const stopped = stopVmRuntime(latest, cfg.paths.project)
-      if (!stopped?.ok) throw Object.assign(new Error(stopped?.error || '托管 Magpie runtime 停止失败'), { code: 'managed_magpie_stop_failed', status: 503 })
-    }
-    const removed = destroyVmRuntime(latest, { requireConfirmation: true, projectRoot: cfg.paths.project })
-    if (!removed?.ok || removed.teardownConfirmed !== true) {
-      throw Object.assign(new Error(removed?.error || '无法确认托管 Magpie runtime 已销毁'), { code: 'managed_magpie_teardown_unconfirmed', status: 503 })
-    }
-    return { ok: true, id: latest.id, teardown: removed }
+    return await handlePanel.removeManagedSlot(latest, options)
   },
   actionManaged: async (vm, action, body = {}) => {
+    if (action !== 'login') return await handlePanel.actionManagedSlot(vm, action, body)
     const latest = vm?.id ? getVm(cfg.paths.project, vm.id) : null
     if (!latest || !(latest.managed === true || latest.magpie_managed === true)) {
       throw Object.assign(new Error('托管 Magpie VM 不存在'), { code: 'managed_magpie_vm_not_found', status: 404 })
     }
-    if (action === 'start' || action === 'enable') {
-      const result = await startVmRuntime(latest, cfg.paths.project, { routing: routingConfig })
-      if (!result?.ok) throw Object.assign(new Error(result?.error || '托管 Magpie runtime 启动失败'), { code: result?.code || 'managed_magpie_start_failed', status: 503 })
-      return result
-    }
-    if (action === 'stop' || action === 'disable' || action === 'park') {
-      const result = stopVmRuntime(latest, cfg.paths.project)
-      if (!result?.ok) throw Object.assign(new Error(result?.error || '托管 Magpie runtime 停止失败'), { code: 'managed_magpie_stop_failed', status: 503 })
-      return result
-    }
-    if (action === 'reset') {
-      const stopped = stopVmRuntime(latest, cfg.paths.project)
-      if (!stopped?.ok) throw Object.assign(new Error(stopped?.error || '托管 Magpie runtime 停止失败'), { code: 'managed_magpie_stop_failed', status: 503 })
-      const started = await startVmRuntime(getVm(cfg.paths.project, latest.id) || latest, cfg.paths.project, { recreate: true, routing: routingConfig })
-      if (!started?.ok) throw Object.assign(new Error(started?.error || '托管 Magpie runtime 重建失败'), { code: started?.code || 'managed_magpie_reset_failed', status: 503 })
-      return started
-    }
-    if (action === 'probe' || action === 'recalibrate') {
-      const result = await probeManagedMagpieEgress(cfg.paths.project, latest, { expectedIp: latest.egress_ip || undefined })
-      if (!result?.ok) throw Object.assign(new Error(result?.error || '托管 Magpie 出口校验失败'), { code: result?.code || 'magpie_egress_probe_failed', status: result?.status || 503 })
-      return result
-    }
     if (action === 'login') {
-      throw Object.assign(new Error('托管 Magpie login 需要显式认证流程，当前没有已配置的登录操作'), { code: 'magpie_action_unavailable', status: 501 })
-    }
-    if (action === 'concurrency') {
-      const value = body.max_concurrency ?? body.concurrency
-      if (!Number.isInteger(value) || value < 1 || value > 1000) throw Object.assign(new Error('max_concurrency 必须是 1 到 1000 的整数'), { code: 'invalid_magpie_concurrency', status: 400 })
-      const previous = latest.magpie_max_concurrency
-      if (latest.status !== 'running') throw Object.assign(new Error('只有运行中的托管槽才能应用并发变更'), { code: 'managed_magpie_not_running', status: 409 })
-      patchVmRecord(cfg.paths.project, latest.id, { magpie_max_concurrency: value })
-      try {
-        const stopped = stopVmRuntime(latest, cfg.paths.project)
-        if (!stopped?.ok) throw Object.assign(new Error(stopped?.error || '托管 Magpie runtime 停止失败'), { code: 'managed_magpie_stop_failed', status: 503 })
-        const result = await startVmRuntime(getVm(cfg.paths.project, latest.id) || latest, cfg.paths.project, { recreate: true, routing: routingConfig })
-        if (!result?.ok) throw Object.assign(new Error(result?.error || '托管 Magpie runtime 重载失败'), { code: result?.code || 'managed_magpie_reload_failed', status: 503 })
-        return { ...result, max_concurrency: value }
-      } catch (error) {
-        patchVmRecord(cfg.paths.project, latest.id, { magpie_max_concurrency: previous ?? null })
-        throw error
+      const plan = managedMagpieLoginPlan(cfg.paths.project, latest)
+      if (body.complete === true || body.status === true) {
+        const health = await rustKernelHealth(slotExec(cfg.paths.project, latest), { timeoutMs: 2000 })
+        const accountPin = health?.account_pin || null
+        const verified = health?.ok === true && health?.ready !== false && typeof accountPin === 'string' && accountPin.trim().length > 0
+        const pin = verified ? managedMagpieLoginPin(latest, accountPin) : null
+        recordManagedMagpieVerification(cfg.paths.project, latest, verified, Date.now(), { authFailed: !verified, pin })
+        const persisted = getVm(cfg.paths.project, latest.id)
+        const accepted = verified && persisted?.magpie_account_verified === true && persisted?.magpie_account_pin === pin
+        return { ok: accepted, backend: plan.backend, authenticated: verified, verified: accepted, reason: accepted ? null : health?.error || 'magpie_account_or_egress_unverified', method: plan.method, ...(plan.method === 'deployment-credential' ? { message: accepted ? 'AgY CLI 的部署凭据已通过内核账号和出口校验。' : 'AgY CLI 使用部署凭据，等待账号和出口校验通过。' } : {}) }
       }
+      return { ok: true, ...plan, ...(plan.method === 'magpie-web' ? { login_url: readManagedMagpieWebURL(cfg.paths.project, latest) } : {}) }
     }
-    if (action === 'reload') {
-      const stopped = stopVmRuntime(latest, cfg.paths.project)
-      if (!stopped?.ok) throw Object.assign(new Error(stopped?.error || '托管 Magpie runtime 停止失败'), { code: 'managed_magpie_stop_failed', status: 503 })
-      const result = await startVmRuntime(getVm(cfg.paths.project, latest.id) || latest, cfg.paths.project, { recreate: true, routing: routingConfig })
-      if (!result?.ok) throw Object.assign(new Error(result?.error || '托管 Magpie runtime 重载失败'), { code: result?.code || 'managed_magpie_reload_failed', status: 503 })
-      return result
-    }
-    throw Object.assign(new Error(`托管 Magpie action 不支持: ${action}`), { code: 'magpie_action_unavailable', status: 501 })
   },
   listAccounts: () => {
     if (typeof magpieGeminiEnvironment?.listAccounts !== 'function') throw new Error('Gemini account list callback is unavailable')

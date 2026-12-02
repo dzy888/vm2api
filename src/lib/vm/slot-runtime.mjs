@@ -68,12 +68,6 @@ export async function startSlotReady(vm, projectRoot, opts = {}) {
 }
 
 async function startSlotReadyAdmitted(vm, projectRoot, opts) {
-  if (isManagedMagpieVm(vm)) {
-    const boot = await (opts.ops?.startSlot || startSlot)(vm, projectRoot, opts)
-    if (!boot?.ok) return boot
-    persistVmRuntime(projectRoot, vm.id, boot.runtime)
-    return { ok: true, engine: 'magpie', docker: boot }
-  }
   const codex = isCodexVm(vm)
   if (codex && !slotHost(vm).supports('codex')) return unsupportedOnHost('codex')
   const boot = await (opts.ops?.startSlot || startSlot)(vm, projectRoot, opts)
@@ -131,7 +125,6 @@ async function reloadSlotReadyAdmitted(vm, projectRoot, opts) {
   if (!boot?.ok) return boot
   persistVmRuntime(projectRoot, vm.id, boot.runtime)
   followSlotDesktop(getVm(projectRoot, vm.id) || vm)
-  if (isManagedMagpieVm(vm)) return { ok: true, engine: 'magpie', docker: boot }
   if (isCodexVm(vm)) {
     // The GPT container holds identity/egress; the actual inference process is
     // in the control plane. Reusing its health would keep the old proxy/client.
@@ -182,7 +175,7 @@ export async function ensureSlotInferenceRuntime(vm, projectRoot, opts = {}) {
 
 async function ensureSlotInferenceRuntimeAdmitted(vm, projectRoot, opts) {
   const { routing } = opts
-  const licensed = checkCragLicense(projectRoot, vm, routing)
+  const licensed = isManagedMagpieVm(vm) ? { ok: true } : checkCragLicense(projectRoot, vm, routing)
   if (!licensed.ok) return licensed
   const eager = routing?.inference?.eager_start !== false
   if (isCodexVm(vm)) {
@@ -211,15 +204,17 @@ async function ensureSlotInferenceRuntimeAdmitted(vm, projectRoot, opts) {
     }
     return { ok: true, engine: 'codex', kernel }
   }
-  if (!eager && opts.allowMissingCredential !== true) return { ok: true, skipped: true, reason: 'eager_start_off' }
+  if (!eager && opts.allowMissingCredential !== true && !isManagedMagpieVm(vm)) {
+    return { ok: true, skipped: true, reason: 'eager_start_off' }
+  }
   const engine = resolveInferenceEngine(vm, routing)
   if (engine !== 'rust') return { ok: true, skipped: true, reason: 'engine_not_rust', engine }
-  if (opts.allowMissingCredential !== true && !slotHasCredential(vm, projectRoot)) {
+  if (opts.allowMissingCredential !== true && !isManagedMagpieVm(vm) && !slotHasCredential(vm, projectRoot)) {
     return { ok: true, skipped: true, reason: 'no_credential', engine: 'rust' }
   }
   // A baked slot image ships kernel and CLIs; there is no .kin to materialize or kernel to mount.
   // KVM bind-mounts payload at /opt/kin-guest, not /usr/local/bin/kin-kernel.
-  if (!slotHost(vm).bakedKernel) {
+  if (!slotHost(vm).bakedKernel && !isManagedMagpieVm(vm)) {
     const dest = wrapCliHomeDir(projectRoot, vm.id)
     const dataplane = resolveKernelDataplane(vm, routing) || 'wrap'
     let wrap = dataplane === 'crag' ? null : inspectWrapCliDir(dest)

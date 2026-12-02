@@ -2005,7 +2005,7 @@ async function startRemoteSlotAdmitted(vm, projectRoot, { recreate, routing, pin
       }
       existing = null
     }
-    writeWorkerFiles(vm, projectRoot, { transparent: true, routing })
+    await writeWorkerFiles(vm, projectRoot, { transparent: true, routing })
     ensureGuestMachineIdFile(projectRoot, vm)
     await pushSlotFiles(vm, slotDir, ['run', 'seed'], session)
     if (subscription) await publishClusterSubscription(projectRoot, vm, session, { force: true })
@@ -2149,7 +2149,7 @@ async function reloadRemoteSlotAdmitted(vm, projectRoot, { routing }) {
     }
     await updateRemoteSlotRestartPolicy(session.docker, existing, remoteSlotRestartPolicy(vm, routing))
     const relays = await clusterManager().ensureSlotRelays(nodeId, vm.id)
-    writeWorkerFiles(vm, projectRoot, { transparent: true, routing })
+    await writeWorkerFiles(vm, projectRoot, { transparent: true, routing })
     await pushSlotFiles(vm, slotDir, ['run', 'seed'], session)
     if (subscription) await publishClusterSubscription(projectRoot, vm, session, { force: true })
     await reconcileSlotCredentials(vm, slotDir, session)

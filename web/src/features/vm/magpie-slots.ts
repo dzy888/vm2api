@@ -207,7 +207,8 @@ export function managedMagpieCreatePayload(
     return null
   return {
     name: name.trim() || undefined,
-    runtime_type: 'magpie-kernel',
+    kernel: 'magpie',
+    runtime_type: 'docker',
     managed: true,
     magpie_account: account.trim(),
     magpie_model: model.trim(),

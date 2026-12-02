@@ -344,7 +344,7 @@ linuxTest(
   },
 )
 
-test('ensureRustKernel on custom-erofs KVM uses agent.sock exclusively (zero systemd/AppArmor/docker exec) while legacy KVM is preserved', async (t) => {
+test('ensureRustKernel on custom-erofs and official Magpie KVM uses agent.sock while legacy KVM is preserved', async (t) => {
   const { root, vm, kvmDir, runDir, homeDir, claudeDir, presetDir } = seedSlotWithSubscription(t, {
     kernel: 'crag-debian13',
     vmId: 'vm-cust-1',

@@ -69,6 +69,7 @@ export function MagpieSlotsDialog({
   const [account, setAccount] = useState('')
   const [proxyId, setProxyId] = useState('')
   const [mode, setMode] = useState<'managed' | 'external'>('managed')
+  const [hypervisor, setHypervisor] = useState<'docker' | 'kvm'>('docker')
   const [createGeminiEnv, setCreateGeminiEnv] = useState(false)
   const [legacyOpen, setLegacyOpen] = useState(false)
   const [kernelSocket, setKernelSocket] = useState('')
@@ -100,7 +101,7 @@ export function MagpieSlotsDialog({
   const create = useMutation({
     mutationFn: () => api<{ ok: true; slot: UnifiedMagpieSlot }>('/api/panel/magpie/slots', {
       method: 'POST',
-      body: JSON.stringify(buildMagpieCreateRequest({ backend, model, account, proxyId, mode, concurrency, createGeminiEnv })),
+      body: JSON.stringify(buildMagpieCreateRequest({ backend, model, account, proxyId, mode, hypervisor, concurrency, createGeminiEnv })),
     }),
     onSuccess: async () => { await invalidate(); setAccount(''); toast.success('Magpie 槽已创建') },
     onError: (error: Error) => toast.error(error.message),
@@ -140,8 +141,12 @@ export function MagpieSlotsDialog({
           {(['start', 'stop', 'probe', 'reload', 'recalibrate', 'repair', 'login'] as const).map((verb) => <Button key={verb} size='sm' variant='outline' disabled={action.isPending || (verb === 'start' && slot.status === 'running') || (verb === 'stop' && slot.status !== 'running') || (verb === 'repair' && !['missing', 'drift', 'unregistered'].includes(slot.status)) || (verb === 'login' && !slot.login?.available)} onClick={async () => {
             if (verb === 'login') {
               try {
-                const loginUrl = await magpieLoginRequest(slot.id, (path, options) => api<{ login_url: string }>(path, options))
-                window.open(loginUrl, '_blank', 'noopener,noreferrer')
+                const result = await magpieLoginRequest(slot.id, (path, options) => api<{ login_url?: string; method?: string; message?: string; completion?: string }>(path, options))
+                if (result.login_url) window.open(result.login_url, '_blank', 'noopener,noreferrer')
+                else {
+                  const status = await api<{ message?: string; verified?: boolean }>(`/api/panel/magpie/slots/${encodeURIComponent(slot.id)}/login`, { method: 'POST', body: JSON.stringify({ status: true }) })
+                  toast.success(status.message || result.completion || 'AgY 使用部署配置的 OAuth 凭据；请确认内核账号状态。')
+                }
               } catch (error) { toast.error((error as Error).message) }
             } else action.mutate({ id: slot.id, verb: verb === 'repair' ? 'repair-kernel' : verb })
           }}>{({ start: '启动', stop: '停止', probe: '探测', reload: '重载', recalibrate: '重校准', repair: '按内核配置修复', login: '登录' } as const)[verb]}</Button>)}
@@ -170,6 +175,7 @@ export function MagpieSlotsDialog({
           <div className='grid gap-3 rounded-md border p-4 sm:grid-cols-2'>
             <div className='space-y-1.5'><Label htmlFor='magpie-backend'>Backend</Label><select id='magpie-backend' className='h-10 w-full rounded-md border border-input bg-background px-3 text-sm' value={backend} onChange={(event) => { const next = event.target.value as 'claude' | 'agy-cli'; setBackend(next); setModel(next === 'claude' ? 'claude/claude-sonnet-5-5' : 'agy-cli/flash') }}><option value='claude'>Claude Code</option><option value='agy-cli'>Antigravity</option></select></div>
             <div className='space-y-1.5'><Label htmlFor='magpie-mode'>模式</Label><select id='magpie-mode' className='h-10 w-full rounded-md border border-input bg-background px-3 text-sm' value={mode} onChange={(event) => setMode(event.target.value as 'managed' | 'external')}><option value='managed'>托管</option><option value='external'>外部</option></select></div>
+            {mode === 'managed' && <div className='space-y-1.5 sm:col-span-2'><Label htmlFor='magpie-hypervisor'>隔离方式</Label><select id='magpie-hypervisor' className='h-10 w-full rounded-md border border-input bg-background px-3 text-sm' value={hypervisor} onChange={(event) => setHypervisor(event.target.value as 'docker' | 'kvm')}><option value='docker'>Docker 容器（默认，共享宿主机内核）</option><option value='kvm'>KVM 虚拟机（独立 guest 内核）</option></select><p className='text-xs text-muted-foreground'>仅用于新建托管槽位，已有槽位不会自动迁移。</p></div>}
             <div className='space-y-1.5'><Label htmlFor='magpie-account'>账号</Label><Input id='magpie-account' value={account} onChange={(event) => setAccount(event.target.value)} autoComplete='off' required /></div>
             <div className='space-y-1.5'><Label htmlFor='magpie-model'>模型</Label><Input id='magpie-model' value={model} onChange={(event) => setModel(event.target.value)} placeholder={backend === 'claude' ? 'claude/claude-sonnet-5-5' : 'agy-cli/flash'} required /></div>
             <div className='space-y-1.5'><Label htmlFor='magpie-concurrency'>并发数</Label><Input id='magpie-concurrency' type='number' min={1} step={1} value={concurrency} onChange={(event) => setConcurrency(Number(event.target.value))} required /></div>
@@ -186,7 +192,7 @@ export function MagpieSlotsDialog({
             <summary className='cursor-pointer text-sm font-semibold'>旧版托管清单同步（兼容）</summary>
             <p className='my-2 text-xs text-muted-foreground'>仅用于旧 managed 观测清单的兼容同步；整份清单会按旧接口提交。</p>
             <div className='grid gap-3 sm:grid-cols-2'>
-              <div className='space-y-1.5 sm:col-span-2'><Label htmlFor='legacy-magpie-kernel-select'>内核实例</Label><select id='legacy-magpie-kernel-select' className='h-10 w-full rounded-md border border-input bg-background px-3 text-sm' value={legacyGroups.some((group) => group.socket === kernelSocket) ? kernelSocket : 'new'} onChange={(event) => selectKernel(event.target.value === 'new' ? '' : event.target.value)}><option value='new'>新内核实例</option>{legacyGroups.map((group) => <option key={group.socket} value={group.socket}>{group.socket} · {magpieGroupActiveSlotCount(group)} 个槽</option>)}</select></div>
+              <div className='space-y-1.5 sm:col-span-2'><Label htmlFor='legacy-magpie-kernel-select'>外部 adapter 实例</Label><select id='legacy-magpie-kernel-select' className='h-10 w-full rounded-md border border-input bg-background px-3 text-sm' value={legacyGroups.some((group) => group.socket === kernelSocket) ? kernelSocket : 'new'} onChange={(event) => selectKernel(event.target.value === 'new' ? '' : event.target.value)}><option value='new'>新内核实例</option>{legacyGroups.map((group) => <option key={group.socket} value={group.socket}>{group.socket} · {magpieGroupActiveSlotCount(group)} 个槽</option>)}</select></div>
               <div className='space-y-1.5'><Label htmlFor='legacy-magpie-socket'>内核 Unix socket</Label><Input id='legacy-magpie-socket' value={kernelSocket} onChange={(event) => setKernelSocket(event.target.value)} placeholder='/run/magpie/kernel.sock' /></div>
               <div className='space-y-1.5'><Label htmlFor='legacy-magpie-token'>内部 token 文件</Label><Input id='legacy-magpie-token' value={tokenFile} onChange={(event) => setTokenFile(event.target.value)} placeholder='/run/secrets/internal-token' /></div>
             </div>

@@ -4,6 +4,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
+import '../fixtures/kin-computer-test-env.mjs'
 import { createPanelHandler } from '../../src/lib/admin/panel-routes.mjs'
 import { rustKernelHealth, streamRustKernel } from '../../src/lib/transport/rust-kernel-client.mjs'
 import { countTokensViaKernel } from '../../src/lib/transport/go-worker-client.mjs'
@@ -19,6 +20,7 @@ function setup(project, manifest, getMagpieSlotsService = undefined) {
   const handle = createPanelHandler({
     cfg: { paths: { project }, vm: { id: null } },
     getMagpieSlotsService,
+    probeLocalKvm: async () => ({ ok: true }),
     requireAuth(req) {
       req.apiKeyKind = 'master'
       req.panelRole = 'admin'
@@ -31,6 +33,9 @@ function setup(project, manifest, getMagpieSlotsService = undefined) {
     },
     readBody: async () => manifest,
     proxyPool: {
+      snapshot: () => ({ proxies: [{ id: 'proxy-smoke', scheme: 'socks5', enabled: true, status: 'ok', bind_limit: 5, bound_vm_ids: [] }] }),
+      bind: () => ({ ok: true, proxy: { id: 'proxy-smoke', scheme: 'socks5', url: 'socks5://proxy.test:1080' } }),
+      getProxyForVm: () => ({ id: 'proxy-smoke', scheme: 'socks5', url: 'socks5://proxy.test:1080' }),
       unbindVm() {},
       followProxyTimezoneEnabled: () => true,
       proxyTimezone: () => 'UTC',
@@ -48,6 +53,62 @@ test('managed internal creation validates both backends without invoking HTTP', 
     await assert.rejects(handle.createManagedSlot({ id: `direct-${backend}`, backend, model: `${backend}/model`, account: '' }), (error) => error.status === 400)
   }
   assert.deepEqual(listVms(project), [])
+})
+
+test('legacy Magpie runtime_type is explicitly rejected', async (t) => {
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), 'magpie-legacy-runtime-'))
+  t.after(() => fs.rmSync(project, { recursive: true, force: true }))
+  const { handle, response } = setup(project, { id: 'legacy-magpie', runtime_type: 'magpie-kernel', managed: true, backend: 'claude', account: 'legacy@example.test', model: 'claude/sonnet', start: false })
+  await handle({ method: 'POST', url: '/api/panel/vms/create' }, {}, new URL('http://localhost/api/panel/vms/create'))
+  assert.equal(response.body.error.code, 'invalid_runtime_type')
+  assert.equal(getVm(project, 'legacy-magpie'), null)
+})
+
+test('managed HTTP VM creation accepts the agy-cli model namespace', async (t) => {
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), 'magpie-agy-route-'))
+  t.after(() => fs.rmSync(project, { recursive: true, force: true }))
+  const { handle, response } = setup(project, {
+    id: 'managed-agy-route',
+    runtime_type: 'docker',
+    kernel: 'magpie',
+    managed: true,
+    backend: 'agy-cli',
+    magpie_backend: 'agy-cli',
+    account: 'agy@example.test',
+    model: 'agy-cli/gemini-2.5-pro',
+    start: false,
+    proxy_id: 'proxy-smoke',
+  })
+  await handle(
+    { method: 'POST', url: '/api/panel/vms/create' },
+    {},
+    new URL('http://localhost/api/panel/vms/create'),
+  )
+  assert.notEqual(response.body?.error?.code, 'invalid_magpie_slot')
+  const record = getVm(project, 'managed-agy-route')
+  assert.ok(record, JSON.stringify(response.body))
+  const hardwareDir = path.join(project, 'vms', record.id, 'kvm', 'fingerprint', 'system', 'hardware')
+  const bootId = fs.readFileSync(path.join(hardwareDir, 'boot_id'), 'utf8').trim()
+  assert.match(bootId, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i)
+  assert.ok(fs.statSync(hardwareDir).isDirectory())
+})
+
+test('managed VM creation preserves an explicit KVM hypervisor and custom guest OS', async (t) => {
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), 'magpie-kvm-create-'))
+  t.after(() => fs.rmSync(project, { recursive: true, force: true }))
+  const { handle, response } = setup(project, {
+    id: 'managed-kvm-route', runtime_type: 'kvm', kernel: 'magpie', os_kernel: 'debian-13', managed: true,
+    hypervisor: 'kvm', backend: 'claude', account: 'kvm@example.test',
+    model: 'claude/sonnet', start: false, proxy_id: 'proxy-smoke',
+  })
+  await handle({ method: 'POST', url: '/api/panel/vms/create' }, {}, new URL('http://localhost/api/panel/vms/create'))
+  const record = getVm(project, 'managed-kvm-route')
+  assert.ok(record, JSON.stringify(response.body))
+  assert.equal(record.runtime.type, 'kvm')
+  assert.equal(record.runtime_type, 'kvm')
+  assert.equal(record.kernel, 'magpie')
+  assert.equal(record.os_kernel, 'debian-13')
+  assert.notEqual(record.runtime.magpie_kernel_isolated, true)
 })
 
 test('Magpie slots GET delegates to the injected service contract', async (t) => {
@@ -150,6 +211,9 @@ test('Magpie Claude sync reaches health and Anthropic inference over the configu
   assert.equal(record.magpie_slot, 'slot-claude')
   assert.equal(record.magpie_account, 'claude@example.test')
   assert.equal(record.magpie_model, 'claude/claude-sonnet-5-5')
+  assert.equal(record.kernel, 'magpie')
+  assert.equal(record.runtime_type, 'docker')
+  assert.equal(record.managed, false)
   assert.equal(record.runtime.worker_socket, socketPath)
   assert.equal(record.runtime.kernel_socket, socketPath)
   assert.deepEqual(record.policy.allowed_models, ['claude/claude-sonnet-5-5'])
@@ -157,8 +221,8 @@ test('Magpie Claude sync reaches health and Anthropic inference over the configu
   assert.equal(JSON.stringify(record).includes('upstream-key'), false)
   const summary = listVms(project)[0]
   assert.equal(summary.magpie_slot, 'slot-claude')
-  assert.equal(summary.runtime_type, 'magpie-kernel')
-  assert.deepEqual(summary.runtime, { type: 'magpie-kernel' })
+  assert.equal(summary.runtime_type, 'docker')
+  assert.deepEqual(summary.runtime, { type: 'docker' })
   assert.equal(JSON.stringify(summary).includes(tokenPath), false)
   await handle(
     { method: 'GET', url: '/api/panel/vms/magpie-slots' },
@@ -400,11 +464,19 @@ test('external manifest sync leaves same-socket managed slots intact', async (t)
     path.join(vmDir, 'slot-managed.json'),
     JSON.stringify({
       id: 'slot-managed',
+      kernel: 'magpie',
+      runtime_type: 'docker',
       managed: true,
       magpie_slot: 'slot-managed',
+      magpie_backend: 'claude',
+      kernel: 'magpie',
       magpie_account: 'managed@example.test',
       magpie_model: 'claude/sonnet',
-      runtime_type: 'magpie-kernel',
+      runtime_type: 'docker',
+      kernel: 'magpie',
+      os_kernel: 'debian-13',
+      magpie_backend: 'claude',
+      managed: true,
       status: 'stopped',
       runtime,
     }),

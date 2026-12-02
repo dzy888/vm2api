@@ -352,6 +352,8 @@ find_e2fs_tool() {
 ensure_state_ext4() {
   local state_img="$SLOT_KVM/slot-state.ext4"
   local state_mb=${KIN_KVM_STATE_MB:-32}
+  printf '%s' "$state_mb" | grep -Eq '^[0-9]+$' || die "KIN_KVM_STATE_MB must be a positive integer"
+  [ "$state_mb" -gt 0 ] || die "KIN_KVM_STATE_MB must be a positive integer"
   STATE_IMG=$state_img
   if [ -f "$state_img" ]; then
     return 0
@@ -403,7 +405,7 @@ EOF
     chown -h "${KIN_SLOT_UID}:${KIN_SLOT_GID}" "$stage/home" "$stage/home/.claude" "$stage/home/.claude.json" "$stage/run" || true
   fi
   # Offline ext4 image build via mke2fs -d: zero root mount required, host never mounts RW during QEMU run.
-  "$mke2fs_bin" -t ext4 -q -F -L kinstate -d "$stage" "$tmp_img" "${state_mb}M"
+  "$mke2fs_bin" -t ext4 -q -F -L kinstate -d "$stage" "$tmp_img" "${state_mb}M" >&2
   mv -f "$tmp_img" "$state_img"
   rm -rf "$stage"
   log "initialized offline ext4 state disk $state_img (${state_mb} MiB, user=${KIN_SLOT_USER} ${KIN_SLOT_UID}:${KIN_SLOT_GID}, machine_id=${mid:0:8}...)"
@@ -837,7 +839,7 @@ if [ "$KIN_KVM_MODE" = custom-erofs ]; then
 
   if [ "$EFFECTIVE_TRANSPORT" = vsock ]; then
     QEMU+=(
-      -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:2222-:22"
+      -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:2222-:22,hostfwd=tcp:0.0.0.0:${KIN_KVM_WEB_PORT:-3431}-:${KIN_KVM_WEB_PORT:-3431}"
       -device "virtio-net-pci,netdev=net0,mac=$KIN_KVM_MAC"
       -device "vhost-vsock-pci,id=vsock0,guest-cid=$KIN_KVM_VSOCK_CID"
     )
@@ -853,7 +855,7 @@ if [ "$KIN_KVM_MODE" = custom-erofs ]; then
     )
   else
     QEMU+=(
-      -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:2222-:22,hostfwd=tcp:127.0.0.1:${KIN_KVM_VSOCK_PORT}-:${KIN_KVM_VSOCK_PORT}"
+      -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:2222-:22,hostfwd=tcp:127.0.0.1:${KIN_KVM_VSOCK_PORT}-:${KIN_KVM_VSOCK_PORT},hostfwd=tcp:0.0.0.0:${KIN_KVM_WEB_PORT:-3431}-:${KIN_KVM_WEB_PORT:-3431}"
       -device "virtio-net-pci,netdev=net0,mac=$KIN_KVM_MAC"
       -device "virtio-serial-pci,id=vserial0"
       -chardev "socket,id=char_agent,path=$KIN_KVM_AGENT_SOCK,server=on,wait=off"
@@ -880,9 +882,9 @@ if [ "$KIN_KVM_MODE" = custom-erofs ]; then
       "$KIN_KVM_KERNEL_TRACK" "$BOOT_ENV_SYNCED" "${KIN_KVM_ACPI_OEM_ID:-}" "${KIN_KVM_ACPI_OEM_TABLE_ID:-}" \
       "$KIN_SLOT_USER" "$KIN_SLOT_UID" "$KIN_SLOT_GID" \
       --qemu "${QEMU[@]}" \
-      --virtiofsd "${VIRTIOFSD_CMD[@]}" \
-      --socat-kernel "${SOCAT_KERNEL_CMD[@]}" \
-      --socat-agent "${SOCAT_AGENT_CMD[@]}" <<'PY'
+      --virtiofsd ${VIRTIOFSD_CMD[@]+"${VIRTIOFSD_CMD[@]}"} \
+      --socat-kernel ${SOCAT_KERNEL_CMD[@]+"${SOCAT_KERNEL_CMD[@]}"} \
+      --socat-agent ${SOCAT_AGENT_CMD[@]+"${SOCAT_AGENT_CMD[@]}"} <<'PY'
 import json, os, sys
 (
     mode,

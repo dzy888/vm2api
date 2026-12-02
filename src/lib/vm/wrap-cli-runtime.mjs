@@ -15,7 +15,9 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { kernelBinPath } from '../transport/rust-kernel-supervisor.mjs'
-import { isCodexVm } from './vm-kind.mjs'
+import { isCodexVm, isManagedMagpieVm } from './vm-kind.mjs'
+import { validateManagedMagpiePayload } from './magpie-managed.mjs'
+import { runtimeFileOwner } from '../oauth/oauth-credentials.mjs'
 import { isKvmRuntime } from './runtime-kind.mjs'
 import { nativeCliForVm, NATIVE_CLI_FILES } from './native-cli.mjs'
 import { resolveCragKernelVersion } from './slot-engine.mjs'
@@ -1668,6 +1670,29 @@ export function materializeSlotDataplane(projectRoot, vm, dataplane, opts = {}) 
 }
 
 export function materializeResolvedKernel(projectRoot, vm, opts = {}) {
+  if (isManagedMagpieVm(vm)) {
+    const payload = validateManagedMagpiePayload(projectRoot, vm)
+    if (!payload.ok) return payload
+    const dest = path.join(projectRoot, 'vms', vm.id, 'cli-home', '.kin')
+    fs.mkdirSync(dest, { recursive: true, mode: 0o700 })
+    if (!fs.lstatSync(dest).isDirectory()) return { ok: false, code: 'magpie_path_invalid', error: 'Kernel destination must not be a symlink' }
+    const wrapper = path.join(dest, 'kin-kernel')
+    const body = '#!/bin/sh\nexec /opt/kin/store/magpie/current/bin/magpie-kernel "$@"\n'
+    const temp = path.join(dest, `.kin-kernel.${crypto.randomBytes(8).toString('hex')}.tmp`)
+    try {
+      fs.writeFileSync(temp, body, { mode: 0o755, flag: 'wx' })
+      fs.renameSync(temp, wrapper)
+    } finally {
+      fs.rmSync(temp, { force: true })
+    }
+    if (process.getuid?.() === 0) {
+      const { uid, gid } = { ...runtimeFileOwner(vm), ...opts }
+      fs.chownSync(path.dirname(dest), uid, gid)
+      fs.chownSync(dest, uid, gid)
+      fs.chownSync(wrapper, uid, gid)
+    }
+    return { ok: true, dest, wrapper, kernel_bin: payload.files.kernel, dataplane: 'magpie' }
+  }
   const dataplane = resolveKernelDataplane(vm, opts.routing) || 'wrap'
   return materializeSlotDataplane(projectRoot, vm, dataplane, opts)
 }

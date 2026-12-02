@@ -16,6 +16,8 @@ import path from 'node:path'
 
 export const AGENT_MAX_LINE_BYTES = 2 * 1024 * 1024
 export const AGENT_MAX_CONTENT_BYTES = 1 * 1024 * 1024
+export const AGENT_MAX_ADAPTER_KEY_BYTES = 4096
+export const AGENT_MAX_AGY_HOME_CREDENTIALS_BYTES = 256 * 1024
 export const AGENT_DEFAULT_TIMEOUT_MS = 10_000
 
 const TOKEN_RE = /^[a-f0-9]{64}$/
@@ -23,8 +25,26 @@ const SHA256_RE = /^[a-f0-9]{64}$/
 const SAFE_PRESET_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.json$/
 const SAFE_REL_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
 const RESERVED_PUBLISH_NAMES = new Set(['sync-pending', 'managed', 'lock'])
-const SYNC_TARGETS = new Set(['credentials', 'kernel_config', 'worker_config', 'managed_preset'])
-const DEFAULT_SLOT_SYNC_TARGETS = Object.freeze(['kernel_config', 'worker_config', 'credentials', 'managed_preset'])
+const SYNC_TARGETS = new Set([
+  'credentials',
+  'kernel_config',
+  'worker_config',
+  'managed_preset',
+  'adapter_gateway_key',
+  'adapter_admin_key',
+  'adapter_web_key',
+  'agy_home_credentials',
+])
+const DEFAULT_SLOT_SYNC_TARGETS = Object.freeze([
+  'adapter_gateway_key',
+  'adapter_admin_key',
+  'adapter_web_key',
+  'agy_home_credentials',
+  'kernel_config',
+  'worker_config',
+  'credentials',
+  'managed_preset',
+])
 const PUBLISH_SCOPES = new Set(['license', 'host'])
 const MUTATE_SCOPES = new Set(['license', 'host', 'all'])
 
@@ -282,7 +302,15 @@ export function createKvmSlotAgentClient({ socketPath, token, timeoutMs = AGENT_
         }
         params.name = cleanName
       } else if (name != null && name !== '') {
-        params.name = String(name).trim()
+        const cleanName = String(name).trim()
+        if (!SAFE_REL_NAME_RE.test(cleanName)) {
+          return Promise.resolve({
+            ok: false,
+            error: 'invalid_payload',
+            message: `unsafe sync_file name: ${cleanName}`,
+          })
+        }
+        params.name = cleanName
       }
       try {
         Object.assign(params, encodeContentEntry({ content, contentB64, content_b64, sha256 }))
@@ -346,6 +374,14 @@ export function createKvmSlotAgentClient({ socketPath, token, timeoutMs = AGENT_
       return invoke('status', {}, opts)
     },
 
+    guestStatus(opts = {}) {
+      return invoke('guest_status', {}, opts)
+    },
+
+    restartKernel(opts = {}) {
+      return invoke('restart_kernel', {}, opts)
+    },
+
     restartCrag(opts = {}) {
       return invoke('restart_crag', {}, opts)
     },
@@ -370,8 +406,8 @@ export function createKvmSlotAgentClient({ socketPath, token, timeoutMs = AGENT_
 
 function readRegularFileBytes(filePath) {
   try {
-    const st = fs.statSync(filePath)
-    if (!st.isFile()) return null
+    const st = fs.lstatSync(filePath)
+    if (!st.isFile() || st.isSymbolicLink()) return null
     return fs.readFileSync(filePath)
   } catch {
     return null
@@ -429,8 +465,47 @@ export async function syncCustomKvmSlotFiles(projectRoot, vm, opts = {}) {
   const required = new Set(Array.isArray(opts.requiredTargets) ? opts.requiredTargets : [])
   const rpcOpts = opts.timeoutMs != null ? { timeoutMs: opts.timeoutMs } : {}
   const synced = []
+  const adapterKeyNames = {
+    adapter_gateway_key: 'gateway.key',
+    adapter_admin_key: 'admin.key',
+    adapter_web_key: 'web.key',
+  }
 
   for (const target of targetList) {
+    if (!SYNC_TARGETS.has(target)) {
+      return { ok: false, target, error: 'invalid_target', message: `unsupported sync target: ${String(target)}`, synced }
+    }
+    if (Object.hasOwn(adapterKeyNames, target)) {
+      const content = runDir ? readRegularFileBytes(path.join(runDir, 'adapter', adapterKeyNames[target])) : null
+      const keyLength = content?.at(-1) === 0x0a ? content.length - 1 : content?.length
+      if (content && (keyLength === 0 || keyLength > AGENT_MAX_ADAPTER_KEY_BYTES)) {
+        return { ok: false, target, error: `${target}_invalid`, message: 'Adapter key is empty or exceeds the guest size limit', synced }
+      }
+      if (content && content.length > 0) {
+        const res = await agent.syncFile({ target, content }, rpcOpts)
+        if (!res.ok) return { ok: false, target, error: res.error, message: res.message, synced }
+        synced.push(target)
+      } else if (required.has(target)) {
+        return { ok: false, target, error: `${target}_missing`, message: `Required host ${adapterKeyNames[target]} is missing or empty`, synced }
+      }
+      continue
+    }
+    if (target === 'agy_home_credentials') {
+      const content = homeDir
+        ? readRegularFileBytes(path.join(homeDir, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'))
+        : null
+      if (content && (content.length === 0 || content.length > AGENT_MAX_AGY_HOME_CREDENTIALS_BYTES)) {
+        return { ok: false, target, error: `${target}_invalid`, message: 'AgY home credentials are empty or exceed the guest size limit', synced }
+      }
+      if (content && content.length > 0) {
+        const res = await agent.syncFile({ target, content }, rpcOpts)
+        if (!res.ok) return { ok: false, target, error: res.error, message: res.message, synced }
+        synced.push(target)
+      } else if (required.has(target)) {
+        return { ok: false, target, error: `${target}_missing`, message: 'Required AgY home credentials are missing or empty', synced }
+      }
+      continue
+    }
     if (target === 'kernel_config') {
       const content = runDir ? readRegularFileBytes(path.join(runDir, 'kernel.json')) : null
       if (content && content.length > 0) {

@@ -33,14 +33,19 @@ function resolveDisableNonessential(projectRoot, routing, override) {
 
 const SEED_FILES = ['settings.json', 'claude.setting', 'kin-seed.json']
 
+const FD_ROOT = process.platform === 'linux' ? '/proc/self/fd' : null
+
 function withSeedDirectory(slotDir, create, fn, vm = null) {
   if (create) fs.mkdirSync(slotDir, { recursive: true, mode: 0o700 })
   const handles = []
+  let currentPath = slotDir
   try {
-    let fd = fs.openSync(slotDir, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW)
+    let fd = fs.openSync(currentPath, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW)
     handles.push(fd)
     for (const name of ['cli-home', '.claude']) {
-      const dir = `/proc/self/fd/${fd}/${name}`
+      // Linux resolves the directory through its open fd to defeat symlink races.
+      // macOS /dev/fd only names open files, so fall back to the real path.
+      const dir = FD_ROOT ? `${FD_ROOT}/${fd}/${name}` : path.join(currentPath, name)
       let created = false
       if (create) {
         try {
@@ -52,9 +57,10 @@ function withSeedDirectory(slotDir, create, fn, vm = null) {
       }
       fd = fs.openSync(dir, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW)
       handles.push(fd)
+      currentPath = dir
       if (created) setSeedOwner(fd, vm)
     }
-    const result = fn(`/proc/self/fd/${fd}`)
+    const result = fn(currentPath)
     if (create) fs.fsyncSync(fd)
     return result
   } finally {

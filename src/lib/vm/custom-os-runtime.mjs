@@ -101,7 +101,7 @@ export function resolveKvmMode(options = null) {
   const explicitOs = explicitCustomOsRuntimeMode(options)
   if (explicitOs === CUSTOM_OS_RUNTIME_MODE_LEGACY) return KVM_MODE_LEGACY
   if (explicitOs === CUSTOM_OS_RUNTIME_MODE_CUSTOM) return KVM_MODE_CUSTOM_EROFS
-  const kernel = options?.kernel ?? options?.vm?.kernel
+  const kernel = options?.osKernel ?? options?.vm?.os_kernel ?? options?.kernel ?? options?.vm?.kernel
   if (isCragDebian13Kernel(kernel)) return KVM_MODE_CUSTOM_EROFS
   return KVM_MODE_LEGACY
 }
@@ -284,7 +284,7 @@ export function isCustomOsSlot(vm = null, options = null) {
   const explicit = explicitCustomOsRuntimeMode(options)
   if (explicit === CUSTOM_OS_RUNTIME_MODE_LEGACY) return false
   if (explicit === CUSTOM_OS_RUNTIME_MODE_CUSTOM) return true
-  const kernel = options?.kernel ?? vm?.kernel
+  const kernel = options?.osKernel ?? vm?.os_kernel ?? options?.kernel ?? vm?.kernel
   if (isCragDebian13Kernel(kernel)) return true
   if (vm?.runtime?.runtime_mode !== undefined) {
     return normalizeCustomOsRuntimeMode(vm.runtime.runtime_mode) === CUSTOM_OS_RUNTIME_MODE_CUSTOM

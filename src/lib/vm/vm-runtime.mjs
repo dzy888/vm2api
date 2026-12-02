@@ -17,17 +17,15 @@ import { isValidVmId } from './vm-file.mjs'
 import { isCodexVm, isManagedMagpieVm } from './vm-kind.mjs'
 import {
   waitManagedMagpie,
-  retireLegacyMagpieSlot,
-  ensureManagedMagpieImage,
-  managedMagpieBackend,
-  managedMagpieImage,
-  managedMagpieMountArgs,
+  validateManagedMagpiePayload,
   prepareManagedMagpie,
+  managedMagpieConfig,
   validateManagedMagpieDependencies,
   unregisterManagedMagpie,
+  managedKvmMagpieSharedStoreRoot,
 } from './magpie-managed.mjs'
 import { beginMagpieEgressCheck, finishMagpieEgressCheck, invalidateMagpieEgress } from './magpie-egress.mjs'
-import { MAGPIE_DMI_FIELDS, prepareMagpieIdentity } from './magpie-identity.mjs'
+import { prepareMagpieIdentity } from './magpie-identity.mjs'
 import { defaultSeedPolicy, isTelemetryEnabled } from '../protocol/seed-policy.mjs'
 import { kernelBinPath, writeKernelConfig } from '../transport/rust-kernel-supervisor.mjs'
 import {
@@ -208,9 +206,7 @@ export function timezoneForIndex(i) {
  * then to the in-repo Dockerfile.
  */
 export async function ensureSlotImage(kernel, { run = shAsync, projectRoot, runtime } = {}) {
-  if (runtime === 'magpie-kernel') {
-    return ensureManagedMagpieImage(projectRoot || MODULE_ROOT, run)
-  }
+  if (runtime != null && !['docker', 'kvm'].includes(runtime)) return { ok: false, code: 'runtime_type_invalid', error: 'runtime_type must be docker or kvm' }
   const kvm = runtime === 'kvm' || runtime === RUNTIME_KVM
   const image = kvm ? kvmImageForKernel(kernel) : imageForKernel(kernel)
   if ((await run(['docker', 'pull', image], { timeout: 300_000 })).ok) return { ok: true, action: 'pulled', image }
@@ -381,6 +377,24 @@ export function inspectContainerOutcome(name, { run = sh } = {}) {
 export function inspectContainer(name, opts) {
   const outcome = inspectContainerOutcome(name, opts)
   return outcome.status === 'found' ? outcome.container : null
+}
+
+/** Published container port for the managed Magpie Web listener, or null. */
+export function publishedMagpieWebPort(name, containerPort, { run = sh } = {}) {
+  if (!Number.isInteger(containerPort) || containerPort < 1 || containerPort > 65535) return null
+  const r = run(['docker', 'port', name, `${containerPort}/tcp`], { timeout: 5000 })
+  if (!r.ok) return null
+  const match = /:(\d{1,5})\s*$/m.exec(String(r.stdout || ''))
+  if (!match) return null
+  const port = Number(match[1])
+  return Number.isInteger(port) && port > 0 && port <= 65535 ? port : null
+}
+
+/** Container-side Web port declared by the managed Magpie config. */
+export function magpieWebContainerPort(vm) {
+  const listen = String(managedMagpieConfig(vm).web_listen || '')
+  const match = /:(\d{1,5})\s*$/.exec(listen)
+  return match ? Number(match[1]) : 3431
 }
 
 /** CRAG startup must reach admission; SOCKS slots also need their control-plane egress restored. */
@@ -678,10 +692,9 @@ export const CODEX_SLOT_ROLE = 'codex'
  * few minutes under `--restart unless-stopped`.
  */
 export function slotContainerCommand(vm, { wrapKernel = false, routing = {} } = {}) {
-  if (isManagedMagpieVm(vm)) return ['serve', '--web=127.0.0.1:3431']
   if (isCodexVm(vm)) return ['sleep', 'infinity']
   const argv = [
-    wrapKernel ? `${slotHome(vm)}/.kin/kin-kernel` : '/usr/local/bin/kin-kernel',
+    wrapKernel || isManagedMagpieVm(vm) ? `${slotHome(vm)}/.kin/kin-kernel` : '/usr/local/bin/kin-kernel',
     '--gateway-worker',
     '--config',
     '/run/kin/kernel.json',
@@ -755,7 +768,7 @@ function applyKvmBindChown(name, vm) {
 
 export function runtimePatch(vm, info, extra = {}) {
   const priorRuntime = vm.runtime || {}
-  const kernel = vm.kernel || 'ubuntu-24.04'
+  const kernel = (isManagedMagpieVm(vm) ? vm.os_kernel : vm.kernel) || 'ubuntu-24.04'
   const meta = OS_CATALOG[kernel] || OS_CATALOG['ubuntu-24.04']
   const { routing, memory, ...rest } = extra
   vm.runtime = {
@@ -789,22 +802,25 @@ export function runtimePatch(vm, info, extra = {}) {
     ...(rest.kernel_socket ? { kernel_socket: rest.kernel_socket } : {}),
   }
   if (isManagedMagpieVm(vm)) {
-    for (const key of ['kernel_socket', 'worker_socket', 'worker_token_file']) {
-      if (priorRuntime[key]) vm.runtime[key] = priorRuntime[key]
-    }
+    if (vm.runtime.kernel_socket) vm.runtime.worker_socket = vm.runtime.kernel_socket
     vm.runtime.worker = 'magpie'
     vm.runtime.magpie_timezone = rest.magpie_timezone ?? priorRuntime.magpie_timezone ?? null
     vm.runtime.magpie_web_port = rest.magpie_web_port ?? priorRuntime.magpie_web_port ?? null
     vm.runtime.magpie_dmi_missing = rest.magpie_dmi_missing ?? priorRuntime.magpie_dmi_missing ?? null
     vm.runtime.magpie_lxcfs = rest.magpie_lxcfs ?? priorRuntime.magpie_lxcfs ?? false
-    vm.runtime.magpie_boot_id_mounted = rest.magpie_boot_id_mounted ?? priorRuntime.magpie_boot_id_mounted ?? false
+    vm.runtime.magpie_boot_id_mounted = false
+    vm.runtime.magpie_boot_id_identity_mounted = !isKvmRuntime(vm) && (rest.magpie_boot_id_identity_mounted ?? priorRuntime.magpie_boot_id_identity_mounted ?? false)
+    vm.runtime.magpie_kernel_isolated = isKvmRuntime(vm) && (rest.magpie_kernel_isolated ?? priorRuntime.magpie_kernel_isolated ?? false)
+    for (const key of ['magpie_guest_boot_id', 'magpie_guest_kernel_release', 'magpie_guest_agent']) {
+      vm.runtime[key] = rest[key] ?? priorRuntime[key] ?? null
+    }
   }
   return vm
 }
 
 function workerPaths(projectRoot, vmId, vm = { id: vmId }) {
   const slotRoot = path.join(projectRoot, 'vms', vmId)
-  const runDir = transportWorkerPaths({
+  const runDir = isManagedMagpieVm(vm) ? path.join(slotRoot, 'run') : transportWorkerPaths({
     vm,
     homeDir: path.join(slotRoot, 'cli-home'),
     runRoot: String(process.env.KIN_SLOT_RUN_ROOT || '').trim(),
@@ -915,7 +931,6 @@ export async function reloadSlotWorker(vm, projectRoot, { routing } = {}) {
 }
 
 async function reloadSlotWorkerAdmitted(vm, projectRoot, { routing }) {
-  if (isManagedMagpieVm(vm)) return startVmRuntimeAdmitted(vm, projectRoot, { routing, recreate: true })
   const licensed = checkCragLicense(projectRoot, vm, routing)
   if (!licensed.ok) return licensed
   if (!vm?.id) return { ok: false, error: 'vm required' }
@@ -931,7 +946,7 @@ async function reloadSlotWorkerAdmitted(vm, projectRoot, { routing }) {
   try {
     if (!isLocalEgressProxy(vm.proxy) && vm.proxy_required !== false && !workerProxyUrl(vm))
       throw new Error('slot SOCKS5 proxy is required')
-    worker = writeWorkerFiles(vm, projectRoot, { routing })
+    worker = await writeWorkerFiles(vm, projectRoot, { routing })
   } catch (error) {
     if (!fs.existsSync(paths.config) || !fs.existsSync(paths.token)) {
       return { ok: false, error: String(error.message || error) }
@@ -986,7 +1001,7 @@ async function reloadSlotWorkerAdmitted(vm, projectRoot, { routing }) {
         'docker',
         ...slotExecArgv(
           { ...vm, runtime: { ...vm.runtime, container: name } },
-          kvmCragAppArmorCommand({ restart: true }),
+          isManagedMagpieVm(vm) ? ['systemctl', 'restart', 'kin-kernel.service'] : kvmCragAppArmorCommand({ restart: true }),
           { user: '0', interactive: true },
         ),
       ],
@@ -1013,7 +1028,6 @@ async function reloadSlotWorkerAdmitted(vm, projectRoot, { routing }) {
  * running runner is enough — missing sock must not docker rm the VM.
  */
 export function slotKernelAlive(existing, paths, vm) {
-  if (isManagedMagpieVm(vm)) return existing?.role === 'magpie-isolated'
   if (isKvmRuntime(vm) || existing?.runtime === 'kvm') return true
   if (isCodexVm(vm) && existing?.role === CODEX_SLOT_ROLE) return true
   return fs.existsSync(paths.kernelSocket)
@@ -1032,7 +1046,7 @@ export function resolveSlotRouting(projectRoot, routing) {
   return readProjectRouting(projectRoot) || {}
 }
 
-export function writeWorkerFiles(vm, projectRoot, { transparent, routing, accel } = {}) {
+export async function writeWorkerFiles(vm, projectRoot, { transparent, routing, accel } = {}) {
   assertProxyAllowed(vm.proxy)
   const paths = workerPaths(projectRoot, vm.id, vm)
   const uid = runtimeUidNum(vm)
@@ -1120,18 +1134,33 @@ export function writeWorkerFiles(vm, projectRoot, { transparent, routing, accel 
   shareRuntimeFile(paths.config)
   if (kernel?.configPath) shareRuntimeFile(kernel.configPath)
   ensureSlotClaudeOwnership(path.join(projectRoot, 'vms', vm.id, 'cli-home'), uid, gid)
-  if (!vm?.node_id && isKvmRuntime(vm) && isCustomKvmMode({ vm })) {
+  if (!vm?.node_id && isKvmRuntime(vm)) {
     const kvmDir = path.join(projectRoot, 'vms', vm.id, 'kvm')
     const sockPath = path.join(kvmDir, 'agent.sock')
     if (fs.existsSync(sockPath) && readSlotAgentToken(kvmDir)) {
-      void syncCustomKvmSlotFiles(projectRoot, vm, {
+      const magpieTargets = isManagedMagpieVm(vm)
+        ? undefined
+        : ['worker_config']
+      const requiredTargets = isManagedMagpieVm(vm)
+        ? ['kernel_config', 'adapter_gateway_key', 'adapter_admin_key', 'adapter_web_key', ...(vm.magpie_backend === 'agy-cli' ? ['agy_home_credentials'] : [])]
+        : []
+      const syncPromise = syncCustomKvmSlotFiles(projectRoot, vm, {
         runDir: paths.runDir,
-        targets: ['worker_config'],
+        targets: magpieTargets,
+        requiredTargets,
         timeoutMs: 2500,
-      }).catch(() => {})
+      })
+      if (isManagedMagpieVm(vm)) {
+        const synced = await syncPromise
+        if (!synced.ok) {
+          return { ...paths, ok: false, error: synced.error || 'magpie_guest_sync_failed', message: synced.message || 'Failed to sync managed Magpie files into the KVM guest' }
+        }
+      } else {
+        void syncPromise.catch(() => {})
+      }
     }
   }
-  return { ...paths, kernelSocket: kernel?.socketPath || paths.kernelSocket }
+  return { ...paths, ...(isManagedMagpieVm(vm) ? { socket: kernel?.socketPath || paths.kernelSocket } : {}), kernelSocket: kernel?.socketPath || paths.kernelSocket }
 }
 
 /** Running slots survive Node deploy. Only an explicit recreate or a crash-looping container may docker rm -f. */
@@ -1157,7 +1186,7 @@ function kvmEnvPairs(vm, { uid, gid, memMb, accel, hostName, machineId, shares, 
   return [
     `KIN_VM_ID=${vm.id}`,
     `KIN_VM_NAME=${slotName}`,
-    `KIN_VM_OS=${vm.kernel}`,
+    `KIN_VM_OS=${isManagedMagpieVm(vm) ? vm.os_kernel || 'ubuntu-24.04' : vm.kernel}`,
     `TZ=${vm.timezone || 'UTC'}`,
     `LANG=${vm.locale || STANDARD_LOCALE}`,
     `KIN_KVM_UID=${uid}`,
@@ -1178,6 +1207,7 @@ function kvmEnvPairs(vm, { uid, gid, memMb, accel, hostName, machineId, shares, 
     `KIN_KVM_MACHINE_ID=${machineId}`,
     `KIN_KVM_ACCEL=${accel}`,
     `KIN_KVM_SHARES=${shares}`,
+    ...(isManagedMagpieVm(vm) ? [`KIN_KVM_WEB_PORT=${magpieWebContainerPort(vm)}`] : []),
     ...(usesKernelCpuLimit(vm, routing) ? ['KIN_KVM_KERNEL_CPU_LIMIT=1'] : []),
   ]
 }
@@ -1445,14 +1475,10 @@ export function computerDockerArgs({ dir, mac, hostOf = (p) => p, regularEtcTarg
     '-v',
     `${hostOf(path.join(dir, 'system', 'hardware'))}:/etc/kin-hardware:ro`,
   ]
-  if (mountDmi) {
-    for (const name of MAGPIE_DMI_FIELDS) {
-      const source = path.join(dir, 'system', 'dmi', 'id', name)
-      if (regularNonSymlinkFile(source) && fs.existsSync(`/sys/class/dmi/id/${name}`)) {
-        args.push('--mount', `type=bind,source=${hostOf(source)},target=/sys/class/dmi/id/${name},readonly`)
-      }
-    }
-  }
+  // Docker exposes /sys/class/dmi as a read-only kernel hierarchy, so binding
+  // individual files there is rejected by runc. The guest identity reader uses
+  // the per-slot /etc/kin-dmi directory mounted above instead.
+  void mountDmi
   if (regularEtcTargets) {
     for (const name of ['os-release', 'localtime', 'timezone']) {
       const src = path.join(etc, name)
@@ -1708,6 +1734,8 @@ export function buildKvmRunArgs({
     `kin.vm.os=${vm.kernel}`,
     '--label',
     'kin.vm.runtime=kvm',
+    ...(isManagedMagpieVm(vm) && !customKvm ? ['-v', `${hostOf(managedKvmMagpieSharedStoreRoot(projectRoot))}:/opt/kin/store:ro`] : []),
+    ...(isManagedMagpieVm(vm) ? ['--publish', `127.0.0.1::${magpieWebContainerPort(vm)}`] : []),
     '-v',
     `${hostOf(home)}:/slot/home`,
     '-v',
@@ -1824,8 +1852,13 @@ async function startVmRuntimeAdmitted(
   { recreate, routing: resolvedRouting, accel, useInstalledCrag },
 ) {
   const magpie = isManagedMagpieVm(vm)
-  if (magpie && (isKvmRuntime(vm) || vm.node_id)) {
-    return { ok: false, code: 'magpie_placement_unsupported', error: 'Managed Magpie requires local Docker' }
+  const kvm = isKvmRuntime(vm)
+  if (magpie && vm.node_id) {
+    return { ok: false, code: 'magpie_placement_unsupported', error: 'Managed Magpie KVM requires a local guest artifact and is unavailable on remote nodes' }
+  }
+  if (magpie) {
+    const payload = validateManagedMagpiePayload(projectRoot, vm)
+    if (!payload.ok) return payload
   }
   if (magpie && (!boundProxyUrl(vm.proxy) || isLocalEgressProxy(vm.proxy))) {
     return { ok: false, code: 'proxy_required', error: 'Managed Magpie requires a dedicated SOCKS5 proxy' }
@@ -1859,7 +1892,6 @@ async function startVmRuntimeAdmitted(
   const licensed = checkCragLicense(projectRoot, vm, resolvedRouting)
   if (!licensed.ok) return licensed
   if (licensed.license?.scope === 'kernel') await projectCragUniversalVm(projectRoot, vm)
-  const kvm = isKvmRuntime(vm)
   if (!kvm) slotDockerCpus(vm) // reject corrupt persisted quotas before any lifecycle changes
   let accelOpt = accel
   if (kvm && accelOpt !== 'kvm' && accelOpt !== 'tcg') {
@@ -1873,8 +1905,11 @@ async function startVmRuntimeAdmitted(
   const name = containerName(vm.id)
   const slotName = displayName(vm.id)
   let host = String(vm.fingerprint?.hostname || '').trim() || slotName
-  const kernel = vm.kernel && OS_CATALOG[vm.kernel] ? vm.kernel : 'ubuntu-24.04'
-  vm.kernel = kernel
+  const kernel = magpie ? (OS_CATALOG[vm.os_kernel] ? vm.os_kernel : 'ubuntu-24.04') : vm.kernel && OS_CATALOG[vm.kernel] ? vm.kernel : 'ubuntu-24.04'
+  if (magpie) {
+    vm.os_kernel = kernel
+    vm.runtime_type = kvm ? 'kvm' : 'docker'
+  } else vm.kernel = kernel
   let exitCheck
   if (magpie) {
     exitCheck = await beginMagpieEgressCheck(projectRoot, vm, { boot: true })
@@ -1893,9 +1928,7 @@ async function startVmRuntimeAdmitted(
     kvm && !vm.node_id && /^sha256:[a-f0-9]{64}$/.test(String(vm.machine?.kvm_image_id || ''))
       ? vm.machine.kvm_image_id
       : null
-  const image = magpie
-    ? managedMagpieImage()
-    : pinnedKvmImage || (kvm ? kvmImageForKernel(kernel) : imageForKernel(kernel))
+  const image = pinnedKvmImage || (kvm ? kvmImageForKernel(kernel) : imageForKernel(kernel))
   const home = path.join(projectRoot, 'vms', vm.id, 'cli-home')
   fs.mkdirSync(home, { recursive: true })
   let magpieFiles
@@ -1909,37 +1942,46 @@ async function startVmRuntimeAdmitted(
         error: `Duplicate slot identity: ${checked.duplicates.map(({ field, slot }) => field + '=' + slot).join(', ')}`,
       }
     }
-    magpieFiles = prepareManagedMagpie(projectRoot, vm, { uid: runtimeUidNum(vm), gid: Number(GID) })
+    try {
+      magpieFiles = prepareManagedMagpie(projectRoot, vm, { uid: runtimeUidNum(vm), gid: Number(GID) })
+    } catch (error) {
+      return { ok: false, code: error.code || 'magpie_prepare_failed', error: error.message }
+    }
     vm.runtime.egress_mode = 'per-vm'
     delete vm.runtime.shared_ip
   }
-  const finishMagpieBoot = async (action, info) => {
-    const wired = await waitManagedMagpie(magpieFiles, vm.id)
+  const completeMagpieBoot = async (action, info) => {
+    if (kvm) {
+      finalizeKvmCidAfterStart(vm.id, { ok: true, pid: info?.pid || 0, projectRoot })
+      const chownError = applyKvmBindChown(name, vm)
+      if (chownError) return chownError
+    }
+    const wired = await waitManagedMagpie(magpieFiles, vm.id, { timeoutMs: kvm ? (accelOpt === 'tcg' ? 480000 : 120000) : 25000 })
     if (!wired.ok) return wired
-    const port = sh(['docker', 'port', name, '3430/tcp'])
-    const webPort = Number(/^127\.0\.0\.1:(\d+)$/.exec(port.stdout)?.[1]) || null
-    const mounts = sh(['docker', 'inspect', '--format', '{{range .Mounts}}{{println .Destination}}{{end}}', name])
-    const isolatedDmi = new Set(mounts.stdout.split(/\s+/))
-    const missingDmi = MAGPIE_DMI_FIELDS.filter((file) => !isolatedDmi.has('/sys/class/dmi/id/' + file))
-    if (missingDmi.length && action === 'created')
-      console.warn('[magpie] DMI bind mounts missing for', vm.id, missingDmi.join(', '))
+    const webPort = publishedMagpieWebPort(name, magpieWebContainerPort(vm))
+    if (!webPort) return { ok: false, code: 'magpie_web_port_missing', error: 'Managed Magpie Web port was not published' }
     runtimePatch(vm, info, {
+      ...magpieFiles.runtime,
       memory: mem,
       routing: resolvedRouting,
+      ...(kvm ? { accel: accelOpt } : {}),
       magpie_web_port: webPort,
       magpie_timezone: zone,
-      magpie_dmi_missing: missingDmi,
-      magpie_lxcfs: isolatedDmi.has('/proc/meminfo') && isolatedDmi.has('/proc/uptime'),
-      magpie_boot_id_mounted: isolatedDmi.has('/proc/sys/kernel/random/boot_id'),
+      magpie_kernel_isolated: kvm,
     })
-    const egress = await finishMagpieEgressCheck(projectRoot, vm, exitCheck, {
-      container: name,
-      timezone: zone,
-      runtime: vm.runtime,
-    })
+    const egress = await finishMagpieEgressCheck(projectRoot, vm, exitCheck, { container: name, timezone: zone, runtime: vm.runtime })
     if (!egress.ok) return egress
-    retireLegacyMagpieSlot(projectRoot, vm.id, sh)
     return { ok: true, action, runtime: vm.runtime }
+  }
+  const finishMagpieBoot = async (action, info) => {
+    let result
+    try {
+      result = await completeMagpieBoot(action, info)
+    } catch (error) {
+      result = { ok: false, code: error.code || 'magpie_boot_failed', error: String(error.message || error) }
+    }
+    if (result.ok) return result
+    return cleanupFailedManagedMagpieBoot(vm, projectRoot, result)
   }
   if (!magpie) {
     try {
@@ -1973,8 +2015,7 @@ async function startVmRuntimeAdmitted(
     recreate ||
     (magpie &&
       existing &&
-      (existing.role !== 'magpie-isolated' ||
-        vm.runtime.magpie_timezone !== zone ||
+      (vm.runtime.magpie_timezone !== zone ||
         existing.image !== image ||
         slotContainerNetworkMismatch(existing, vm))) ||
     existing?.restarting ||
@@ -2005,16 +2046,16 @@ async function startVmRuntimeAdmitted(
     return { ok: true, action: 'already-running', runtime: vm.runtime }
   }
   const codex = isCodexVm(vm)
-  if (!magpie && !codex && !preserveCrag) {
+  if (!codex && !preserveCrag) {
     try {
       const laid = materializeResolvedKernel(projectRoot, vm, {
         uid: runtimeUidNum(vm),
         gid: Number(GID),
         routing: resolvedRouting,
       })
-      if ((dataplane === 'crag' || kvm) && laid?.ok === false) return laid
+      if ((magpie || dataplane === 'crag' || kvm) && laid?.ok === false) return laid
     } catch (error) {
-      if (dataplane === 'crag' || kvm) {
+      if (magpie || dataplane === 'crag' || kvm) {
         return { ok: false, code: 'dataplane_materialize_failed', error: String(error?.message || error) }
       }
     }
@@ -2022,17 +2063,15 @@ async function startVmRuntimeAdmitted(
   const wrapKernel = path.join(home, '.kin', 'kin-kernel')
   const kernelBin = kernelBinPath()
   const mountKernel = !magpie && !codex && !!kernelBin && fs.existsSync(kernelBin)
-  if (!magpie && !codex && !fs.existsSync(wrapKernel) && !mountKernel) {
+  if (!codex && !fs.existsSync(wrapKernel) && !mountKernel) {
     return { ok: false, error: 'kin-kernel missing; wrap CLI sample not materialized' }
   }
 
   let worker
-  if (!magpie) {
-    try {
-      worker = writeWorkerFiles(vm, projectRoot, { transparent: true, routing: resolvedRouting, accel: accelOpt })
-    } catch (error) {
-      return { ok: false, error: String(error.message || error) }
-    }
+  try {
+    worker = await writeWorkerFiles(vm, projectRoot, { transparent: true, routing: resolvedRouting, accel: accelOpt })
+  } catch (error) {
+    return { ok: false, code: error.code, error: String(error.message || error) }
   }
   try {
     fs.chownSync(home, runtimeUidNum(vm), Number(GID))
@@ -2058,7 +2097,8 @@ async function startVmRuntimeAdmitted(
   }
   if (replaceContainer) {
     // Container only. Host bind mounts (cli-home, run, kvm/, machine-id) stay.
-    sh(['docker', 'rm', '-f', name])
+    const removed = sh(['docker', 'rm', '-f', name])
+    if (magpie && !removed.ok) return { ok: false, code: 'vm_recreate_teardown_failed', error: removed.stderr || 'docker rm failed' }
     existing = null
   }
   if (existing?.running) {
@@ -2126,7 +2166,7 @@ async function startVmRuntimeAdmitted(
     if (!sh(['docker', 'image', 'inspect', pinnedKvmImage], { timeout: 15_000 }).ok)
       return { ok: false, code: 'kvm_pinned_image_missing', error: '槽位锁定的基础镜像不存在' }
   } else {
-    const img = await ensureSlotImage(kernel, { projectRoot, runtime: magpie ? 'magpie-kernel' : runtimeKind(vm) })
+    const img = await ensureSlotImage(kernel, { projectRoot, runtime: runtimeKind(vm) })
     if (!img.ok) return img
   }
 
@@ -2167,7 +2207,7 @@ async function startVmRuntimeAdmitted(
       uid: runtimeUidNum(vm),
       gid: Number(GID),
       home,
-      runDir: worker.runDir,
+      runDir: magpie ? path.join(projectRoot, 'vms', vm.id, 'run') : worker.runDir,
       kvmDir,
       workerBin: fs.existsSync(WORKER_BIN) ? WORKER_BIN : null,
       kernelBin: mountKernel ? kernelBin : null,
@@ -2175,6 +2215,7 @@ async function startVmRuntimeAdmitted(
       hostOf,
       projectRoot,
       routing: resolvedRouting,
+      ...(magpie && kvm ? { sharedStoreHostDir: managedKvmMagpieSharedStoreRoot(projectRoot) } : {}),
     })
   } else {
     const machineMounts = machineIdFile
@@ -2204,54 +2245,14 @@ async function startVmRuntimeAdmitted(
         ? activeCragManifestForSlot(projectRoot, vm, home)?.capabilities
         : undefined
     const regularEtcTargets = dockerImageHasRegularEtcTargets(image)
-    let slotIdentityArgs
-    if (magpie) {
-      const uid = runtimeUidNum(vm)
-      const gid = Number(GID)
-      const { passwdPath, groupPath } = ensureDockerSlotPasswdFiles(projectRoot, vm, {
-        uid,
-        gid,
-        username: 'dev',
-        homeDir: '/config/home',
-      })
-      const tmpDir = path.join(home, 'tmp')
-      fs.mkdirSync(tmpDir, { recursive: true, mode: 0o700 })
-      if (!fs.lstatSync(tmpDir).isDirectory()) throw new Error('Magpie temporary path must be a directory')
-      if (process.getuid?.() === 0) fs.chownSync(tmpDir, uid, gid)
-      const guestTmp = '/tmp'
-      slotIdentityArgs = {
-        userHome: '/config',
-        mountArgs: [
-          '-v',
-          `${hostOf(passwdPath)}:/etc/passwd:ro`,
-          '-v',
-          `${hostOf(groupPath)}:/etc/group:ro`,
-        ],
-        envArgs: [
-          '-e',
-          'USER=dev',
-          '-e',
-          'LOGNAME=dev',
-          '-e',
-          'SHELL=/bin/bash',
-          '-e',
-          'TERM=xterm-256color',
-          '-e',
-          `TMPDIR=${guestTmp}`,
-          '-e',
-          'CLAUDE_CODE_TMPDIR=/config/tmp',
-        ],
-      }
-    } else {
-      slotIdentityArgs = dockerSlotUserArgs({
-        vm,
-        home,
-        projectRoot,
-        uid: runtimeUidNum(vm),
-        gid: Number(GID),
-        hostOf,
-      })
-    }
+    const slotIdentityArgs = dockerSlotUserArgs({
+      vm,
+      home,
+      projectRoot,
+      uid: runtimeUidNum(vm),
+      gid: Number(GID),
+      hostOf,
+    })
     args = [
       'docker',
       'run',
@@ -2286,39 +2287,18 @@ async function startVmRuntimeAdmitted(
       '--label',
       'kin.vm.runtime=docker',
       ...(codex ? ['--label', `kin.vm.role=${CODEX_SLOT_ROLE}`] : []),
-      ...(magpie
-        ? [
-            '--label',
-            'kin.vm.role=magpie-isolated',
-            '--init',
-            '--security-opt',
-            'no-new-privileges',
-            '--stop-timeout',
-            '25',
-            '--publish',
-            '127.0.0.1::3430',
-          ]
-        : []),
       ...slotIdentityArgs.mountArgs,
-      ...(magpie
-        ? [
-            '-v',
-            `${hostOf(home)}:/config`,
-            ...managedMagpieMountArgs(magpieFiles, hostOf, managedMagpieBackend(vm)),
-            '--mount',
-            `type=bind,source=${hostOf(path.join(computer.dir, 'system', 'hardware', 'cpuinfo'))},target=/proc/cpuinfo,readonly`,
-          ]
-        : [
-            '-v',
-            `${hostOf(worker.runDir)}:/run/kin`,
-            ...slotGuestBinMountArgs({
-              workerBin: fs.existsSync(WORKER_BIN) ? WORKER_BIN : null,
-              kernelBin: mountKernel ? kernelBin : null,
-              guestBinDir: '/usr/local/bin',
-              hostOf,
-              projectRoot,
-            }),
-          ]),
+      '-v',
+      `${hostOf(worker.runDir)}:/run/kin`,
+      ...(magpie ? ['--mount', `type=bind,source=${hostOf(managedKvmMagpieSharedStoreRoot(projectRoot))},target=/opt/kin/store,readonly`] : []),
+      ...(magpie ? ['--publish', `127.0.0.1::${magpieWebContainerPort(vm)}`] : []),
+      ...slotGuestBinMountArgs({
+        workerBin: fs.existsSync(WORKER_BIN) ? WORKER_BIN : null,
+        kernelBin: mountKernel ? kernelBin : null,
+        guestBinDir: '/usr/local/bin',
+        hostOf,
+        projectRoot,
+      }),
       ...machineMounts,
       ...computerDockerArgs({ dir: computer.dir, mac: computer.mac, hostOf, regularEtcTargets, mountDmi: magpie }),
       ...cragCustomOsDockerMountArgs(vm, {
@@ -2336,38 +2316,6 @@ async function startVmRuntimeAdmitted(
       `LANG=${vm.locale}`,
       '-e',
       `LC_ALL=${vm.locale}`,
-      ...(magpie
-        ? [
-            '-e',
-            'HOME=/config/home',
-            '-e',
-            'XDG_CONFIG_HOME=/config',
-            '-e',
-            'XDG_CACHE_HOME=/config/cache',
-            '-e',
-            'XDG_DATA_HOME=/config/data',
-            '-e',
-            'XDG_STATE_HOME=/config/state',
-            '-e',
-            'MAGPIE_ADDR=127.0.0.1:3425',
-            '-e',
-            'DISABLE_TELEMETRY=1',
-            '-e',
-            'DO_NOT_TRACK=1',
-            '-e',
-            'DISABLE_ERROR_REPORTING=1',
-            '-e',
-            'DISABLE_AUTOUPDATER=1',
-            ...['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy'].flatMap((name) => [
-              '-e',
-              name + '=',
-            ]),
-            '-e',
-            `MAGPIE_BACKEND=${String(vm.magpie_backend || vm.magpie_provider || String(vm.magpie_model || '').split('/', 1)[0] || 'claude')}`,
-            '-e',
-            `VM2API_MAGPIE_MODEL=${vm.magpie_model}`,
-          ]
-        : []),
       '-e',
       `KIN_VM_ID=${vm.id}`,
       '-e',
@@ -2388,26 +2336,7 @@ async function startVmRuntimeAdmitted(
     ]
   }
 
-  let r
-  if (magpie) {
-    const bootMount = '--mount'
-    const bootFile = path.join(computer.dir, 'system', 'hardware', 'boot_id')
-    const bootTarget = '/proc/sys/kernel/random/boot_id'
-    const bootArg = `type=bind,source=${hostOf(bootFile)},target=${bootTarget},readonly`
-    r = sh([...args.slice(0, 3), bootMount, bootArg, ...args.slice(3)], { timeout: 90_000 })
-    if (
-      !r.ok &&
-      r.stderr.includes(bootTarget) &&
-      /proc-safety|cannot be mounted because it is inside \/proc|permission denied|operation not permitted|read-only file system/i.test(r.stderr)
-    ) {
-      const removed = confirmVmTeardown(vm, sh)
-      if (!removed.ok) return removed
-      console.warn('[magpie] Docker runtime refused boot ID bind mount for', vm.id)
-      r = sh(args, { timeout: 90_000 })
-    }
-  } else {
-    r = sh(args, { timeout: 90_000 })
-  }
+  const r = sh(args, { timeout: 90_000 })
   if (!r.ok) {
     if (kvm && isCustomKvmMode({ vm })) {
       try {
@@ -2482,7 +2411,12 @@ export function destroyVmRuntime(
   if (!vm?.id) return { ok: false, error: 'vm required' }
   if (isManagedMagpieVm(vm) && projectRoot) {
     const result = confirmVmTeardown(vm, run)
-    if (result.ok) unregisterManagedMagpie(projectRoot, vm, run, { destroy: true, preserveKey: preserveMagpieKey })
+    if (result.ok) {
+      invalidateMagpieEgress(vm)
+      vm.runtime = { ...vm.runtime, magpie_web_port: null, magpie_kernel_isolated: false, magpie_guest_agent: false }
+      unregisterManagedMagpie(projectRoot, vm, run, { destroy: true, preserveKey: preserveMagpieKey })
+      result.runtime = vm.runtime
+    }
     return result
   }
   if (requireConfirmation) return confirmVmTeardown(vm, run)
@@ -2500,10 +2434,28 @@ export function destroyVmRuntime(
   return { ok: true, action: 'removed', runtime: vm.runtime || null }
 }
 
+export function cleanupFailedManagedMagpieBoot(vm, projectRoot, failure, { stop = stopVmRuntime, finalizeCid = finalizeKvmCidAfterStart } = {}) {
+  invalidateMagpieEgress(vm, failure.code)
+  let cleanupError
+  try {
+    const cleanup = stop(vm, projectRoot)
+    if (!cleanup.ok) cleanupError = cleanup.error || 'Magpie runtime shutdown was not confirmed'
+    else if (isKvmRuntime(vm)) {
+      const released = finalizeCid(vm.id, { ok: false, projectRoot })
+      if (released?.ok === false) cleanupError = released.error || released.code || 'KVM CID release was not confirmed'
+    }
+  } catch (error) {
+    cleanupError = String(error.message || error)
+  }
+  return { ...failure, runtime: vm.runtime, ...(cleanupError ? { cleanupError } : {}) }
+}
+
 export function stopVmRuntime(vm, projectRoot) {
   const result = stopContainerRuntime(vm)
   if (result.ok && projectRoot && isManagedMagpieVm(vm)) {
     invalidateMagpieEgress(vm)
+    vm.runtime = { ...vm.runtime, magpie_web_port: null, magpie_kernel_isolated: false, magpie_guest_agent: false }
+    result.runtime = vm.runtime
     unregisterManagedMagpie(projectRoot, vm, sh)
   }
   return result

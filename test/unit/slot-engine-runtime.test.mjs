@@ -114,6 +114,40 @@ test('ensureSlotInferenceRuntime skips uncredentialed, eager_start=false, and em
   assert.equal(empty.reason, 'no_credential')
 })
 
+test('ensureSlotInferenceRuntime uses the unified kernel health path for managed Magpie', async () => {
+  let materializeCalls = 0
+  let starts = 0
+  const result = await ensureSlotInferenceRuntime(
+    {
+      id: 'magpie-managed-01',
+      managed: true,
+      kernel: 'magpie',
+      runtime_type: 'docker',
+      inference_engine: 'rust',
+      magpie_slot: 'magpie-managed-01',
+    },
+    '/tmp/kin-project',
+    {
+      routing: { inference: { engine: 'rust', dataplane: 'crag', eager_start: false } },
+      ops: {
+        materializeWrapCli: () => {
+          materializeCalls += 1
+          return { ok: true }
+        },
+        ensureRustKernel: async () => {
+          starts += 1
+          return { ok: true, health: { engine: 'rust' } }
+        },
+      },
+    },
+  )
+
+  assert.equal(result.ok, true)
+  assert.equal(result.engine, 'rust')
+  assert.equal(starts, 1)
+  assert.equal(materializeCalls, 0)
+})
+
 test('ensureSlotInferenceRuntime starts Codex kernel for GPT slots and skips wrap', async () => {
   let rustStarts = 0
   let wrapCalls = 0

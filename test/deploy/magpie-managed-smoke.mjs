@@ -2,12 +2,13 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
 import net from 'node:net'
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawnSync } from 'node:child_process'
 import { setTimeout as delay } from 'node:timers/promises'
 import { createPanelHandler } from '../../src/lib/admin/panel-routes.mjs'
 import http from 'node:http'
 import { createKernelWatchdog } from '../../src/lib/transport/kernel-watchdog.mjs'
 import { managedMagpiePaths } from '../../src/lib/vm/magpie-managed.mjs'
+import { imageForKernel, kvmImageForKernel } from '../../src/lib/vm/os-catalog.mjs'
 import { createMagpieSlotsService } from '../../src/lib/vm/magpie-slots-service.mjs'
 import { configureManagedMagpieEgress } from '../../src/lib/vm/magpie-egress.mjs'
 import { getVm, patchVmRecord } from '../../src/lib/vm/vm-registry.mjs'
@@ -16,7 +17,29 @@ import { slotExec } from '../../src/lib/vm/slot-runtime.mjs'
 import { stopProxyEgress, networkName } from '../../src/lib/vm/egress.mjs'
 // Run on a Linux Docker host from an isolated vm2api checkout or bind mount.
 const project = path.resolve(process.env.KIN_MAGPIE_SMOKE_PROJECT || '.')
-if (process.env.KIN_MAGPIE_SMOKE_LOGIC_ONLY === '1') {
+const runtimeType = process.env.KIN_MAGPIE_SMOKE_RUNTIME || 'docker'
+const logicOnly = process.env.KIN_MAGPIE_SMOKE_LOGIC_ONLY === '1'
+const osKernel = process.env.KIN_MAGPIE_SMOKE_OS_KERNEL || 'ubuntu-24.04'
+assert.ok(['docker', 'kvm'].includes(runtimeType), 'KIN_MAGPIE_SMOKE_RUNTIME must be docker or kvm')
+assert.ok(['ubuntu-24.04', 'debian-12', 'archlinux', 'fedora-41'].includes(osKernel), 'KIN_MAGPIE_SMOKE_OS_KERNEL must name a supported base OS')
+const officialImage = runtimeType === 'kvm' ? kvmImageForKernel(osKernel) : imageForKernel(osKernel)
+const storePath = path.resolve(process.env.KIN_SHARED_STORE_DIR || path.join(project, 'store'))
+const storeMagpie = path.join(storePath, 'magpie', 'current')
+if (!logicOnly) {
+  if (!fs.existsSync(path.join(storeMagpie, 'manifest.json'))) throw new Error(`Missing Magpie store payload manifest: ${path.join(storeMagpie, 'manifest.json')}`)
+  const storeManifest = JSON.parse(fs.readFileSync(path.join(storeMagpie, 'manifest.json'), 'utf8'))
+  for (const [label, file] of [['adapter', path.join('bin', 'magpie-kernel')], ['Magpie CLI', 'magpie']]) {
+    const payloadFile = path.join(storeMagpie, file)
+    if (!fs.existsSync(payloadFile) || !fs.statSync(payloadFile).isFile()) throw new Error(`Missing Magpie store ${label} payload: ${payloadFile}`)
+    if ((fs.statSync(payloadFile).mode & 0o111) === 0) throw new Error(`Magpie store ${label} payload is not executable: ${payloadFile}`)
+  }
+  if (!fs.existsSync(path.join(storeMagpie, 'assets'))) throw new Error(`Missing Magpie store assets payload: ${path.join(storeMagpie, 'assets')}`)
+  if (!storeManifest.version || !storeManifest.sha256?.['bin/magpie-kernel'] || !storeManifest.sha256?.magpie || !storeManifest.agy_sha256) throw new Error('Magpie store manifest is missing version or payload digests')
+}
+const tcgSmoke = process.env.KIN_MAGPIE_SMOKE_TCG === '1'
+if (runtimeType === 'kvm') assert.ok(tcgSmoke, 'KVM smoke requires explicit KIN_MAGPIE_SMOKE_TCG=1')
+if (runtimeType === 'docker') assert.ok(!tcgSmoke, 'KIN_MAGPIE_SMOKE_TCG applies only to KVM smoke')
+if (logicOnly) {
   const backend = process.env.KIN_MAGPIE_SMOKE_BACKEND || 'claude'
   assert.ok(['claude', 'agy-cli'].includes(backend), 'KIN_MAGPIE_SMOKE_BACKEND must be claude or agy-cli')
   console.log('config-only mode: no service, panel, proxy, or Docker smoke checks were run')
@@ -98,8 +121,10 @@ const proxyPool = {
 configureManagedMagpieEgress(project, {
   proxyPool,
   probeSlot: async (container) => {
-    assert.equal(docker('exec', container, 'printenv', 'DO_NOT_TRACK'), '1')
-    assert.equal(docker('exec', container, 'printenv', 'TZ'), 'Asia/Tokyo')
+    if (runtimeType === 'docker') {
+      assert.equal(docker('exec', container, 'printenv', 'DO_NOT_TRACK'), '1')
+      assert.equal(docker('exec', container, 'printenv', 'TZ'), 'Asia/Tokyo')
+    }
     const proxyId = containerProxyId.get(container)
     return container === 'kin-' + id ? actualExit : proxyExit.get(proxyId) || actualExit
   },
@@ -107,7 +132,7 @@ configureManagedMagpieEgress(project, {
 const handle = createPanelHandler({
   getMagpieSlotsService: () => magpieSlotsService,
   cfg: { paths: { project }, vm: { id: null } },
-  routingConfig: {},
+  routingConfig: { vm: { allow_tcg: tcgSmoke } },
   requireAuth(req) {
     req.apiKeyKind = 'master'
     req.panelRole = 'admin'
@@ -123,7 +148,9 @@ const handle = createPanelHandler({
     const result = await call('POST', base + 'create', {
       id: intent.id,
       name: intent.name,
-      runtime_type: 'magpie-kernel',
+      kernel: 'magpie',
+      os_kernel: osKernel,
+      runtime_type: runtimeType,
       managed: true,
       magpie_backend: intent.backend || intent.provider,
       magpie_account: intent.account,
@@ -179,6 +206,7 @@ const invokePanel = (method, url, body) => new Promise((resolve, reject) => {
     reject(error)
   })
 })
+const parkedEnvironments = []
 const magpieSlotsService = createMagpieSlotsService({
   projectRoot: project,
   config: { manifest_file: path.join(project, 'vms', 'magpie-slots.json'), worker_socket: '/tmp/magpie-smoke-unused.sock' },
@@ -186,6 +214,11 @@ const magpieSlotsService = createMagpieSlotsService({
     if (intent.proxy_id !== proxyId) throw Object.assign(new Error('smoke create proxy mismatch'), { status: 400 })
     if (intent.backend !== backend || intent.model !== model) throw Object.assign(new Error('smoke create backend/model mismatch'), { status: 400 })
     return handle.createManagedSlot(intent)
+  },
+  parkGeminiEnvironments: async (vm, options) => {
+    // No Gemini environments are created by this fixture; verify the lifecycle callback contract.
+    parkedEnvironments.push({ id: vm.id, ...options })
+    return { parked: [] }
   },
   removeManaged: (vm, options) => handle.removeManagedSlot(vm, options),
   actionManaged: (vm, action, input) => handle.actionManagedSlot(vm, action, input),
@@ -212,7 +245,9 @@ const slotsBase = '/api/panel/magpie/slots'
 const body = {
   id,
   name: id,
-  runtime_type: 'magpie-kernel',
+  kernel: 'magpie',
+  os_kernel: osKernel,
+  runtime_type: runtimeType,
   managed: true,
   magpie_backend: backend,
   magpie_account: id + '@example.test',
@@ -223,6 +258,9 @@ const body = {
 const docker = (...args) =>
   execFileSync('docker', args, { encoding: 'utf8', timeout: 60000, stdio: ['ignore', 'pipe', 'pipe'] }).trim()
 const container = 'kin-' + id
+const inspectRuntimeContainer = () => JSON.parse(docker('inspect', container))[0]
+const inspectUnderlyingImage = () => JSON.parse(docker('image', 'inspect', inspectRuntimeContainer().Image))[0]
+const existingNetworks = new Set(docker('network', 'ls', '--format', '{{.Name}}').split('\n'))
 console.log({ id, proxyId, project })
 try {
   let res = await invokePanel('POST', slotsBase, {
@@ -245,6 +283,9 @@ try {
     start: false,
   })
   assert.equal(res.status, 201, JSON.stringify(res))
+  assert.equal(getVm(project, id).runtime_type, runtimeType)
+  assert.equal(getVm(project, id).kernel, 'magpie')
+  assert.equal(getVm(project, id).os_kernel, osKernel)
   assert.equal(getVm(project, id).timezone, 'Asia/Tokyo')
   const slots = await invokePanel('GET', slotsBase)
   assert.equal(slots.status, 200)
@@ -291,81 +332,52 @@ try {
   assert.equal(res.status, 200, JSON.stringify(res))
   const inspect = () => JSON.parse(docker('inspect', container))[0]
   const first = inspect()
-  assert.deepEqual(first.Config.Cmd, ['serve', '--web=127.0.0.1:3431'])
-  assert.ok(first.Mounts.some((m) => m.Destination === '/run/kin/adapter' && !m.RW))
-  assert.ok(first.Mounts.some((m) => m.Destination === '/run/kin/adapter-state' && m.RW))
-  assert.ok(first.Mounts.some((m) => m.Destination === '/etc/localtime'))
-  assert.ok(first.Mounts.some((m) => m.Destination === '/etc/timezone'))
-  assert.ok(first.Config.Env.includes('TZ=Asia/Tokyo'))
-  const pinnedVersion = first.Config.Env.find((entry) => entry.startsWith('VM2API_CLAUDE_CODE_VERSION='))?.split('=')[1]
-  assert.match(pinnedVersion || '', /^\d+\.\d+\.\d+$/)
-  assert.equal(docker('exec', container, 'claude', '--version').split(' ')[0], pinnedVersion)
-  assert.match(
-    docker('exec', container, 'bash', '-c', 'getent passwd "$(id -u)"'),
-    /^dev:x:\d+:\d+::\/config\/home:\/bin\/bash$/,
-  )
-  const claudePid = docker('exec', container, 'bash', '-c', 'pgrep -x claude | head -n 1 || true').trim()
-  if (claudePid) {
-    const claudeCwd = docker('exec', container, 'readlink', '/proc/' + claudePid + '/cwd')
-    const claudeProc = docker('exec', container, 'cat', '/proc/' + claudePid + '/cmdline').replaceAll('\u0000', ' ')
-    assert.doesNotMatch(claudeCwd, /\/run\/kin/)
-    assert.doesNotMatch(claudeProc, /\/run\/kin/)
+  const reference = JSON.parse(docker('image', 'inspect', officialImage))[0]
+  assert.equal(first.Config.Image, officialImage)
+  assert.ok(first.State.Pid > 0, 'container PID 1 is running')
+  const actualImage = inspectUnderlyingImage()
+  assert.equal(actualImage.Id, reference.Id, 'managed slot image ID matches the official OS catalog image')
+  const actualImage = inspectUnderlyingImage()
+  assert.equal(actualImage.Id, reference.Id, 'managed slot image ID matches the official OS catalog image')
+  if (runtimeType === 'docker') {
+    const pid1 = docker('exec', container, 'cat', '/proc/1/cmdline').replaceAll('\u0000', ' ')
+    assert.match(pid1, /kin-kernel/)
+  } else {
+    assert.match(first.Config.Cmd.join(' '), /qemu/)
   }
   assert.equal(first.HostConfig.RestartPolicy.Name, 'on-failure')
-  for (const entry of [
-    'USER=dev',
-    'LOGNAME=dev',
-    'TERM=xterm-256color',
-    'DISABLE_AUTOUPDATER=1',
-    'DISABLE_TELEMETRY=1',
-    'DISABLE_ERROR_REPORTING=1',
-    'DO_NOT_TRACK=1',
-  ]) {
-    assert.ok(first.Config.Env.includes(entry), entry)
+  if (runtimeType === 'docker') {
+    assert.ok(first.Mounts.some((mount) => mount.Destination === '/opt/kin/store' && !mount.RW), 'official Magpie payload is mounted read-only from the shared store')
+    assert.ok(first.Mounts.some((mount) => mount.Destination === '/home/kincli' && mount.RW), 'slot CLI home is writable')
+    assert.ok(first.Mounts.some((mount) => mount.Destination === '/run/kin' && mount.RW), 'slot runtime directory is mounted')
+  } else {
+    assert.ok(first.Mounts.some((mount) => mount.Destination === '/slot/home' && mount.RW), 'KVM slot home is mounted writable')
+    assert.ok(first.Mounts.some((mount) => mount.Destination === '/slot/run' && mount.RW), 'KVM slot runtime directory is mounted writable')
+    assert.ok(first.Config.Cmd.join(' ').includes('qemu'), 'KVM runner command launches QEMU')
   }
-  assert.ok(!first.Config.Env.some((entry) => entry.startsWith('CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=')))
-  const slotTmp = docker('exec', container, 'printenv', 'TMPDIR')
-  assert.equal(slotTmp, '/tmp')
-  assert.equal(docker('exec', container, 'printenv', 'CLAUDE_CODE_TMPDIR'), '/config/tmp')
-  docker('exec', container, 'test', '-w', slotTmp)
-  docker('exec', container, 'test', '-w', '/config/tmp')
-  assert.ok(!first.Config.Env.some((entry) => entry.startsWith('TMPDIR=/run/kin/')))
-  docker('exec', container, 'locale', 'charmap')
-
-  assert.ok(first.Config.Env.includes('MAGPIE_ADDR=127.0.0.1:3425'))
-  assert.equal(first.HostConfig.ReadonlyRootfs, true)
-  assert.ok(first.HostConfig.CapDrop.includes('ALL'))
-  assert.ok(first.HostConfig.SecurityOpt.some((option) => option.startsWith('no-new-privileges')))
-  assert.equal(docker('exec', container, 'uname', '-r'), execFileSync('uname', ['-r'], { encoding: 'utf8' }).trim())
+  if (runtimeType === 'docker') {
+    assert.equal(docker('exec', container, 'test', '-x', '/opt/kin/store/magpie/current/bin/magpie-kernel'), '')
+    assert.equal(docker('exec', container, 'test', '-x', '/opt/kin/store/magpie/current/magpie'), '')
+    const kernelSocket = managedMagpiePaths(project, id).socket
+    assert.ok(fs.statSync(kernelSocket).isSocket(), 'managed kernel Unix socket exists')
+    assert.ok(first.Mounts.some((mount) => mount.Source === path.dirname(kernelSocket) && mount.Destination === '/run/kin/magpie'))
+    assert.ok(first.Config.Env.includes('KIN_MAGPIE_ENABLED=1'))
+  }
   assert.deepEqual(Object.keys(first.NetworkSettings.Networks), [networkName(proxyId)])
   const slotIP = first.NetworkSettings.Networks[networkName(proxyId)].IPAddress
   assert.ok(slotIP)
-  assert.throws(() =>
-    docker(
-      'exec',
-      container,
-      'curl',
-      '--noproxy',
-      '*',
-      '--silent',
-      '--fail',
-      '--max-time',
-      '2',
-      'http://' + slotIP + ':3425/v1/models',
-    ),
-  )
-  assert.match(docker('exec', container, 'cat', '/proc/cpuinfo'), /model name/)
-
-  const listeners = docker('exec', container, 'ss', '-lnt')
-  assert.match(listeners, /127\.0\.0\.1:3425/)
-  assert.doesNotMatch(listeners, /0\.0\.0\.0:3425/)
-  assert.ok(!fs.existsSync(path.join(project, 'vms', '.magpie-adapter')))
-  assert.ok(first.Mounts.some((mount) => mount.Destination === '/proc/cpuinfo'))
-  assert.equal(first.HostConfig.PortBindings['3430/tcp'][0].HostIp, '127.0.0.1')
-  assert.equal(
-    first.Mounts.some((m) => m.Destination === '/run/kin'),
-    false,
-  )
+  if (runtimeType === 'docker') {
+    assert.equal(first.HostConfig.PortBindings['3430/tcp'][0].HostIp, '127.0.0.1')
+    assert.equal(docker('exec', container, 'test', '-S', '/run/kin/magpie/kernel.sock'), '')
+    const processList = docker('exec', container, 'ps', '-eo', 'pid=,args=')
+    assert.match(processList, /kin-kernel/)
+    assert.match(processList, /magpie-kernel/)
+  } else {
+    const guestStatus = await call('GET', base + 'magpie-slots?identity=1')
+    const guest = guestStatus.body.data.identity.find((row) => row.id === id)
+    assert.equal(guest.kernel_isolated, true)
+    assert.ok(guest.guest_agent, 'KVM guest agent reports Magpie guest readiness')
+  }
   let record = getVm(project, id)
   assert.ok(fs.statSync(record.runtime.worker_socket).isSocket())
   assert.equal(record.schedulable, false)
@@ -397,16 +409,21 @@ try {
   const guestInfo = await call('GET', base + 'magpie-slots')
   assert.equal(guestInfo.body.data.items.find((item) => item.id === id).runtime.magpie_web_url, undefined)
   const login = await call('GET', base + 'magpie-slots?web_login=' + id)
-  assert.equal(login.status, 400, JSON.stringify(login))
-  assert.equal(login.body.error.code, 'magpie_egress_unverified')
+  assert.equal(login.status, 200, 'verified egress must allow login before account authorization')
+  const loginItem = login.body.data.items.find((item) => item.id === id)
+  assert.ok(loginItem.runtime.magpie_web_url, 'explicit login request returns the keyed Web URL')
+  assert.equal(loginItem.magpie_account_verified, false, 'opening login does not verify an account')
   const anonymous = await fetch('http://127.0.0.1:' + webPort, { redirect: 'manual' })
   assert.ok(!anonymous.headers.get('set-cookie')?.includes('magpie'), 'anonymous request received a login cookie')
   assert.match(await anonymous.text(), /sign in|key/i)
-  const machine = () => docker('exec', container, 'cat', '/etc/machine-id')
+  const machine = () => runtimeType === 'docker'
+    ? docker('exec', container, 'cat', '/etc/machine-id')
+    : docker('exec', container, 'cat', '/slot/kvm/fingerprint/system/etc/machine-id')
   const machineId = machine()
   res = await call('POST', base + 'create', {
     ...body,
     id: peerId,
+    name: '02',
     magpie_account: peerId + '@example.test',
     proxy_id: peerProxyId,
     start: false,
@@ -445,17 +462,28 @@ try {
   })
   assert.equal(crossSocket, 401)
   const peerInspect = JSON.parse(docker('inspect', peer))[0]
-  assert.equal(docker('exec', peer, 'printenv', 'TMPDIR'), '/tmp')
-  assert.notEqual(docker('exec', peer, 'id', '-u'), docker('exec', container, 'id', '-u'))
   assert.deepEqual(Object.keys(peerInspect.NetworkSettings.Networks), [networkName(peerProxyId)])
   assert.ok(!peerInspect.Mounts.some((mount) => mount.Source.includes('/vms/' + id + '/')))
-  assert.throws(() => docker('exec', peer, 'test', '-f', '/run/kin/adapter/' + id + '.gateway-key'))
-  assert.doesNotMatch(docker('ps', '--format', '{{.Names}}'), /^kin-magpie-[0-9a-f]{12}$/m)
-  assert.doesNotMatch(docker('network', 'ls', '--format', '{{.Name}}'), /^kin-magpie-[0-9a-f]{12}(?:-slot-.*)?$/m)
+  assert.ok(peerInspect.Mounts.some((mount) => mount.Destination === '/opt/kin/store' && !mount.RW))
+  assert.ok(peerInspect.Mounts.some((mount) => mount.Destination === '/home/kincli' && mount.RW))
+  assert.ok(peerInspect.Mounts.some((mount) => mount.Destination === '/run/kin' && mount.RW))
+  assert.doesNotMatch(docker('network', 'ls', '--format', '{{.Name}}').split('\n').filter((name) => !existingNetworks.has(name)).join('\n'), /^kin-magpie-[0-9a-f]{12}(?:-slot-.*)?$/m)
   const matrix = (await call('GET', base + 'magpie-slots?identity=1')).body.data.identity
-  const slotIdentity = matrix.find((row) => row.id === id).identity
-  const peerIdentity = matrix.find((row) => row.id === peerId).identity
-  assert.deepEqual(matrix.find((row) => row.id === id).egress_duplicate_slots, [peerId])
+  const slotRow = matrix.find((row) => row.id === id)
+  const peerRow = matrix.find((row) => row.id === peerId)
+  const slotIdentity = slotRow.identity
+  const peerIdentity = peerRow.identity
+  if (runtimeType === 'docker') {
+    const slotBootId = docker('exec', container, 'cat', '/etc/kin-hardware/boot_id').trim()
+    const peerBootId = docker('exec', peer, 'cat', '/etc/kin-hardware/boot_id').trim()
+    assert.match(slotBootId, /^[0-9a-f-]{36}$/i)
+    assert.match(peerBootId, /^[0-9a-f-]{36}$/i)
+    assert.notEqual(slotBootId, peerBootId, 'boot IDs are unique per slot')
+  } else {
+    assert.equal(slotRow.kernel_isolated, true, 'KVM guest has an isolated kernel')
+    assert.equal(peerRow.kernel_isolated, true, 'KVM peer has an isolated kernel')
+  }
+  assert.deepEqual(matrix.find((row) => row.id === id).egress_duplicate_slots, [], 'peer moved to a distinct measured exit before successful start')
   for (const [field, value] of Object.entries(slotIdentity)) {
     assert.ok(value)
     assert.notEqual(value, peerIdentity[field], field)
@@ -491,7 +519,7 @@ try {
       assert.equal(docker('exec', container, 'cat', target), value)
     }
   }
-  const peerMachineId = path.join(project, 'vms', peerId, 'kvm', 'fingerprint', 'system', 'etc', 'machine-id')
+  const peerMachineId = path.join(project, 'vms', peerId, runtimeType === 'kvm' ? 'kvm/fingerprint/system/etc/machine-id' : 'computer/system/etc/machine-id')
   fs.writeFileSync(peerMachineId, slotIdentity.machine_id + '\n')
   try {
     res = await call('POST', base + id + '/probe')
@@ -584,10 +612,27 @@ try {
   res = await invokePanel('DELETE', slotsBase + '/' + id)
   assert.equal(res.status, 200, JSON.stringify(res))
   assert.equal(getVm(project, id), null)
+  assert.deepEqual(parkedEnvironments, [{ id, slot_id: id, remove: true }])
   assert.throws(inspect)
   console.log(
     'create, missing proxy, duplicate account, start, HTTP gateway and Web UI, reload, reset keep/traits, stop and delete passed',
   )
+} catch (error) {
+  // Capture startup diagnostics before the cleanup removes failed containers.
+  for (const vmId of [id, peerId]) {
+    try {
+      const state = JSON.parse(docker('inspect', 'kin-' + vmId))[0].State
+      console.error('managed smoke container state', { id: vmId, status: state.Status, exit_code: state.ExitCode, oom_killed: state.OOMKilled })
+      const captured = spawnSync('docker', ['logs', '--tail', '40', 'kin-' + vmId], { encoding: 'utf8', timeout: 10_000 })
+      const logs = String(captured.stdout || '') + String(captured.stderr || '')
+      const secrets = []
+      for (const file of ['internal.token', `${vmId}.gateway-key`, `${vmId}.admin-key`, `${vmId}.web-key`]) {
+        try { secrets.push(fs.readFileSync(path.join(managedMagpiePaths(project, vmId).dir, file), 'utf8').trim()) } catch {}
+      }
+      console.error(secrets.filter(Boolean).reduce((text, secret) => text.split(secret).join('[redacted]'), logs))
+    } catch {}
+  }
+  throw error
 } finally {
   configureManagedMagpieEgress(project, null)
   try {

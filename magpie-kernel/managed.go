@@ -63,6 +63,7 @@ type managedAdapter struct {
 	token        []byte
 	mu           sync.Mutex
 	registration managedSlot
+	fixedKernel  *Kernel
 }
 
 type managedSlot struct {
@@ -85,7 +86,13 @@ func (a *managedAdapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			writeError(w, 405, "method_not_allowed", "invalid management method")
 			return
 		}
-		kernel, err := a.slot(a.id)
+		var kernel *Kernel
+		var err error
+		if expected == http.MethodPost {
+			kernel, err = a.reloadSlot(a.id)
+		} else {
+			kernel, err = a.slot(a.id)
+		}
 		if err != nil {
 			writeError(w, 409, "magpie_reload_rejected", "managed slot configuration is unavailable")
 			return
@@ -154,12 +161,28 @@ func (a *managedAdapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // The control plane atomically replaces one file at a time. Each unchanged
 // slot keeps its limiter, queue, and active streams when other slots change.
 func (a *managedAdapter) slot(id string) (*Kernel, error) {
+	if a.fixedKernel != nil {
+		if id != a.id {
+			return nil, os.ErrNotExist
+		}
+		return a.fixedKernel, nil
+	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	return a.loadSlotLocked(id, false)
+}
+
+func (a *managedAdapter) reloadSlot(id string) (*Kernel, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.loadSlotLocked(id, true)
+}
+
+func (a *managedAdapter) loadSlotLocked(id string, force bool) (*Kernel, error) {
 	configPath := filepath.Join(a.dir, id+".json")
 	file, err := os.Stat(configPath)
 	old := a.registration
-	if err == nil && old.file != nil && os.SameFile(old.file, file) && old.file.ModTime() == file.ModTime() && old.file.Size() == file.Size() {
+	if !force && err == nil && old.file != nil && os.SameFile(old.file, file) && old.file.ModTime() == file.ModTime() && old.file.Size() == file.Size() {
 		return old.kernel, nil
 	}
 	if err != nil {
@@ -180,6 +203,17 @@ func (a *managedAdapter) slot(id string) (*Kernel, error) {
 		return nil, errors.New("managed Magpie gateway must be on loopback")
 	}
 	kernel.managed = &managedAccount{pinPath: filepath.Join(a.stateDir, "account.pin")}
+	if old.kernel != nil {
+		old.kernel.limiterMu.Lock()
+		kernel.limiterVersion = old.kernel.limiterVersion + 1
+		for key, limiter := range old.kernel.limiters {
+			kernel.limiters[key] = limiter
+		}
+		old.kernel.limiterMu.Unlock()
+		for newID, newSlot := range config.Slots {
+			kernel.getLimiter("slot:"+newID, kernel.slotLimiterSettings(newSlot))
+		}
+	}
 	a.registration = managedSlot{file: file, kernel: kernel}
 	if old.kernel != nil {
 		old.kernel.transport.CloseIdleConnections()

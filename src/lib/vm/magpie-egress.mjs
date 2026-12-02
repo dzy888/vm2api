@@ -8,6 +8,8 @@ import { lookupProxyGeo } from './proxy-geo.mjs'
 import { socksProxyUrl } from './socks-address.mjs'
 import { getVm, listVms, patchVmRecord, persistVmTimezone, recordManagedMagpieVerification } from './vm-registry.mjs'
 import { isManagedMagpieVm } from './vm-kind.mjs'
+import { isKvmRuntime } from './runtime-kind.mjs'
+import { slotExecArgv } from './slot-exec.mjs'
 import { withVmLock } from './vm-file.mjs'
 
 const runFile = promisify(execFile)
@@ -147,44 +149,42 @@ export async function beginMagpieEgressCheck(projectRoot, vm, { boot = false } =
   return { ok: true, pinned, checkId, geo: reference.geo, timezone }
 }
 
-async function readGuestExit(container) {
-  const { stdout } = await runFile(
-    'docker',
-    [
-      'exec',
-      container,
-      'curl',
-      '--disable',
-      '--fail',
-      '--silent',
-      '--noproxy',
-      '*',
-      '--ipv4',
-      '--max-time',
-      '8',
-      '--max-filesize',
-      '128',
-      '--proto',
-      '=https',
-      '--url',
-      'https://api.ipify.org',
-    ],
-    { timeout: 10_000, maxBuffer: 4096 },
-  )
+export function magpieGuestExitArgv(vm) {
+  const container = vm.runtime?.container || vm.id
+  const command = [
+    'curl', '--disable', '--fail', '--silent', '--noproxy', '*', '--ipv4',
+    '--max-time', '8', '--max-filesize', '128', '--proto', '=https',
+    '--url', 'https://api.ipify.org',
+  ]
+  return isKvmRuntime(vm)
+    ? slotExecArgv({ ...vm, runtime: { ...(vm.runtime || {}), container } }, command)
+    : ['exec', container, ...command]
+}
+
+async function readGuestExit(vm) {
+  const { stdout } = await runFile('docker', magpieGuestExitArgv(vm), { timeout: 10_000, maxBuffer: 4096 })
   return stdout.trim()
 }
 
 export async function finishMagpieEgressCheck(projectRoot, vm, check, { container, startedAt, timezone, runtime, expectedIp }) {
   const { pinned, checkId, geo } = check
   const fail = (code, error) => recordFailure(projectRoot, vm, egressFailure(code, error), pinned, checkId)
-  const probe = contexts.get(path.resolve(projectRoot))?.probeSlot || readGuestExit
+  const mockProbe = contexts.get(path.resolve(projectRoot))?.probeSlot
+  const guestVm = {
+    ...vm,
+    runtime: {
+      ...(vm.runtime || {}),
+      ...(container ? { container } : {}),
+      ...((vm.runtime?.type || vm.runtime_type) ? {} : { type: 'kvm' }),
+    },
+  }
   const ip = container
     ? await Promise.resolve()
-        .then(() => probe(container))
+        .then(() => mockProbe ? mockProbe(container) : readGuestExit(guestVm))
         .catch(() => '')
     : ''
-  if (!isIPv4(ip)) return fail('magpie_egress_probe_failed', '容器未能返回公网 IPv4')
-  if (ip !== geo.ip) return fail('magpie_egress_ip_mismatch', '容器的公网 IPv4 与绑定 SOCKS5 的公网 IPv4 不一致')
+  if (!isIPv4(ip)) return fail('magpie_egress_probe_failed', 'guest 未能返回公网 IPv4')
+  if (ip !== geo.ip) return fail('magpie_egress_ip_mismatch', 'guest 的公网 IPv4 与绑定 SOCKS5 的公网 IPv4 不一致')
   if (expectedIp && ip !== expectedIp) return fail('magpie_egress_ip_drift', '托管槽公网出口 IP 已发生漂移')
   const net24 = ip.split('.').slice(0, 3).join('.') + '.0/24'
   const asn = geo.asn ? String(geo.asn).trim().toUpperCase() : null

@@ -138,6 +138,33 @@ class KinSlotAgentRpcTests(unittest.TestCase):
         self.assertFalse(unknown["ok"])
         self.assertEqual(unknown["error"], "unknown_op")
 
+    def test_restart_kernel_uses_existing_pid_contract_and_removes_dedicated_ops(self) -> None:
+        for op in ("restart_kernel", "restart_crag"):
+            result = self._rpc({"id": op, "token": self.token, "op": op, "params": {}})
+            self.assertTrue(result["ok"], result)
+            self.assertEqual(result["result"], {"signaled": False, "pid": None})
+
+        worker = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)", "--gateway-worker"])
+        try:
+            self.crag_pid_file.write_text(f"{worker.pid}\n", encoding="utf-8")
+            restarted = self._rpc({"id": "kernel-live", "token": self.token, "op": "restart_kernel", "params": {}})
+            self.assertTrue(restarted["ok"], restarted)
+            self.assertEqual(restarted["result"], {"signaled": True, "pid": worker.pid})
+            self.assertEqual(worker.wait(timeout=5), -signal.SIGTERM)
+            self.crag_pid_file.write_text(f"{worker.pid}\n", encoding="utf-8")
+            rejected = self._rpc({"id": "kernel-identity", "token": self.token, "op": "restart_kernel", "params": {}})
+            self.assertFalse(rejected["ok"])
+            self.assertEqual(rejected["error"], "pid_identity_mismatch")
+        finally:
+            if worker.poll() is None:
+                worker.kill()
+                worker.wait(timeout=5)
+
+        for op in ("magpie_start", "magpie_stop", "magpie_reload", "magpie_remove", "magpie_status"):
+            result = self._rpc({"id": op, "token": self.token, "op": op, "params": {}})
+            self.assertFalse(result["ok"])
+            self.assertEqual(result["error"], "unknown_op")
+
     def test_line_and_content_size_limits(self) -> None:
         oversized_line = b"a" * (agent.MAX_LINE_BYTES + 128) + b"\n"
         resp = json.loads(agent.process_line(self.service, oversized_line).decode("utf-8"))
@@ -192,7 +219,7 @@ class KinSlotAgentRpcTests(unittest.TestCase):
         self.assertEqual(os.readlink(dot_cred_path), "credentials.json")
         self.assertEqual(dot_cred_path.read_bytes(), creds2)
 
-        kcfg = b'{"disable_dumpable":true,"listen_vsock_port":7070}\n'
+        kcfg = b'{"kernel":"magpie","socket_path":"/run/kin-guest/kernel.sock","disable_dumpable":true,"listen_vsock_port":7070}\n'
         b64, sha = _b64_and_sha(kcfg)
         res2 = self._rpc({
             "id": "s2",
@@ -203,6 +230,82 @@ class KinSlotAgentRpcTests(unittest.TestCase):
         self.assertTrue(res2["ok"], res2)
         self.assertEqual((self.run_dir / "kernel.json").read_bytes(), kcfg)
         self.assertEqual(stat.S_IMODE((self.run_dir / "kernel.json").stat().st_mode), 0o640)
+
+        for target, filename, value in (
+            ("adapter_gateway_key", "gateway.key", b"gateway-secret\\n"),
+            ("adapter_admin_key", "admin.key", b"admin-secret\\n"),
+            ("adapter_web_key", "web.key", b"web-secret\\n"),
+        ):
+            payload, digest = _b64_and_sha(value)
+            result = self._rpc({
+                "id": target,
+                "token": self.token,
+                "op": "sync_file",
+                "params": {"target": target, "content_b64": payload, "sha256": digest},
+            })
+            self.assertTrue(result["ok"], result)
+            destination = self.run_dir / "adapter" / filename
+            self.assertEqual(destination.read_bytes(), value)
+            self.assertEqual(stat.S_IMODE(destination.stat().st_mode), 0o600)
+            self.assertEqual(result["result"]["path"], str(destination))
+
+        agy = b'{"token":{"access_token":"a","refresh_token":"r","expiry":"2099-01-01T00:00:00Z"}}\\n'
+        agy_b64, agy_sha = _b64_and_sha(agy)
+        agy_result = self._rpc({
+            "id": "agy-home-credentials",
+            "token": self.token,
+            "op": "sync_file",
+            "params": {"target": "agy_home_credentials", "content_b64": agy_b64, "sha256": agy_sha},
+        })
+        self.assertTrue(agy_result["ok"], agy_result)
+        agy_path = self.state_dir / "home" / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
+        self.assertEqual(agy_path.read_bytes(), agy)
+        self.assertEqual(stat.S_IMODE(agy_path.stat().st_mode), 0o600)
+        custom_home = self.state_dir / "home" / "custom-user"
+        custom_claude = custom_home / ".claude"
+        custom_cfg = agent.AgentConfig(
+            token=self.token, state_dir=self.state_dir, claude_dir=custom_claude,
+            run_dir=self.run_dir, crag_root=self.crag_root, managed_preset_dir=self.managed_dir,
+            store_dir=self.store_dir, machine_id_file=self.machine_id_file,
+            crag_pid_file=self.crag_pid_file, dmi_dir=self.dmi_dir,
+            kincli_uid=os.getuid(), kincli_gid=os.getgid(), project_mounts=False,
+        )
+        custom_service = agent.SlotAgentService(custom_cfg)
+        custom_result = custom_service.handle_request({
+            "id": "agy-custom-home", "token": self.token, "op": "sync_file",
+            "params": {"target": "agy_home_credentials", "content_b64": agy_b64, "sha256": agy_sha},
+        })
+        self.assertTrue(custom_result["ok"], custom_result)
+        custom_agy_path = custom_home / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
+        self.assertEqual(custom_agy_path.read_bytes(), agy)
+        self.assertEqual(stat.S_IMODE(custom_agy_path.stat().st_mode), 0o600)
+        if os.geteuid() == 0:
+            self.assertEqual((agy_path.stat().st_uid, agy_path.stat().st_gid), (os.getuid(), os.getgid()))
+
+        for target in ("adapter_gateway_key", "adapter_admin_key", "adapter_web_key"):
+            oversized = b"a" * (agent.MAX_ADAPTER_KEY_BYTES + 1)
+            encoded, digest = _b64_and_sha(oversized)
+            rejected = self._rpc({
+                "id": f"{target}-oversized",
+                "token": self.token,
+                "op": "sync_file",
+                "params": {"target": target, "content_b64": encoded, "sha256": digest},
+            })
+            self.assertFalse(rejected["ok"])
+            self.assertEqual(rejected["error"], "invalid_params")
+
+        adapter_target = self.run_dir / "adapter" / "gateway.key"
+        adapter_target.unlink()
+        adapter_target.symlink_to(self.tmp_root / "outside-adapter.key")
+        symlink_payload, symlink_sha = _b64_and_sha(b"replacement")
+        rejected_symlink = self._rpc({
+            "id": "adapter-symlink",
+            "token": self.token,
+            "op": "sync_file",
+            "params": {"target": "adapter_gateway_key", "content_b64": symlink_payload, "sha256": symlink_sha},
+        })
+        self.assertFalse(rejected_symlink["ok"])
+        self.assertEqual(rejected_symlink["error"], "unsafe_path")
 
         preset = b'{"theme":"dark","env":{"TZ":"America/Los_Angeles","LANG":"en_US.UTF-8"}}\n'
         b64, sha = _b64_and_sha(preset)

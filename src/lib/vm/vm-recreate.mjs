@@ -135,6 +135,7 @@ export function seedFreshCliHome(projectRoot, vm, { routing, preinstallBoth = fa
   if (isManagedMagpieVm(vm)) {
     const homeDir = path.join(projectRoot, 'vms', vm.id, 'cli-home')
     fs.mkdirSync(homeDir, { recursive: true, mode: 0o700 })
+    requireKernelResult(materializeResolvedKernel(projectRoot, vm, { routing, ...runtimeOptions }))
     return { homeDir }
   }
   const host = slotHost(vm)
@@ -268,7 +269,13 @@ export function buildRecreatedVmRecord(prev, generated, { mode = 'traits' } = {}
   if (isManagedMagpieVm(prev)) {
     for (const key of [
       'managed',
-      'runtime_type',
+      'kernel',
+      'os_kernel',
+      'magpie',
+      'magpie_backend',
+      'magpie_provider',
+      'magpie_max_concurrency',
+      'magpie_max_rpm',
       'magpie_slot',
       'magpie_account',
       'magpie_model',
@@ -277,6 +284,9 @@ export function buildRecreatedVmRecord(prev, generated, { mode = 'traits' } = {}
     ]) {
       next[key] = prev[key]
     }
+    next.kernel = 'magpie'
+    next.runtime_type = isKvmRuntime(prev) ? 'kvm' : 'docker'
+    next.runtime.type = next.runtime_type
     next.claude = { account_uuid: prev.account_uuid }
     next.proxy_sha256 = prev.proxy_sha256 || null
     next.egress_verified = false

@@ -13,7 +13,7 @@
 #      filtered /etc/{passwd,group,shadow} RO bind, /etc/{os-release,localtime,timezone} & /usr/lib/os-release RO bind,
 #      managed-settings.d RO bind, hostname
 #   7. configure_locale + mount_shared_store + setup_network
-#   8. start_sshd + start_slot_agent (--slot-uid/--slot-gid/--etc-tz-dir) + start_kernel_relay + supervise_crag_once
+#   8. start_sshd + start_slot_agent (--slot-uid/--slot-gid/--etc-tz-dir) + start_kernel_relay + supervise_kernel_once
 set -eu
 
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -92,7 +92,7 @@ is_valid_slot_user() {
   esac
   printf '%s' "$1" | grep -Eq '^[a-z][a-z0-9_-]{1,31}$' || return 1
   case "$1" in
-    *-|*_ |*--*) return 1 ;;
+    *-|-*|*--*) return 1 ;;
   esac
   return 0
 }
@@ -457,6 +457,19 @@ mount_shared_store() {
   printf '%s\n' "$store_type" > "$RUN_KIN/store-mount-type"
   chmod 0644 "$RUN_KIN/store-mount-type"
   log "mounted shared store ($store_type) at $STORE_DIR"
+
+  project_store_kernel
+}
+
+project_store_kernel() {
+  # 复用只读 store 载荷；host 已下发的 slot home 二进制优先。
+  if [ -f "$STORE_DIR/magpie/current/bin/magpie-kernel" ] \
+     && [ ! -e "$SLOT_HOME/.kin/kin-kernel" ] && [ ! -L "$SLOT_HOME/.kin/kin-kernel" ]; then
+    mkdir -p "$SLOT_HOME/.kin"
+    ln -s "$STORE_DIR/magpie/current/bin/magpie-kernel" "$SLOT_HOME/.kin/kin-kernel"
+    chown "${SLOT_UID}:${SLOT_GID}" "$SLOT_HOME/.kin"
+    chown -h "${SLOT_UID}:${SLOT_GID}" "$SLOT_HOME/.kin/kin-kernel"
+  fi
 }
 
 find_net_iface() {
@@ -624,7 +637,7 @@ proc_alive() {
   return 0
 }
 
-supervise_crag_once() {
+supervise_kernel_once() {
   [ -f "$RUN_KIN/kernel.json" ] || return 0
   if [ -n "$CRAG_PID" ]; then
     if proc_alive "$CRAG_PID"; then
@@ -635,9 +648,31 @@ supervise_crag_once() {
     CRAG_PID=''
     rm -f "$RUN_KIN/crag.pid"
   fi
-  crag_bin=$(find_crag_bin) || return 0
   _eff_user=${SLOT_USER:-kincli}
   _eff_home=${SLOT_HOME:-/home/$_eff_user}
+  kernel_kind=$(python3 - "$RUN_KIN/kernel.json" <<'PY'
+import json
+import sys
+try:
+    value = json.load(open(sys.argv[1], encoding="utf-8")).get("kernel", "")
+except (OSError, ValueError, TypeError, AttributeError):
+    value = ""
+print(value if isinstance(value, str) else "")
+PY
+  )
+  if [ "$kernel_kind" = magpie ]; then
+    if [ ! -f "$_eff_home/.kin/kin-kernel" ]; then
+      log "kernel=magpie requested but missing $_eff_home/.kin/kin-kernel; refusing official kernel fallback"
+      return 0
+    fi
+    crag_bin="$_eff_home/.kin/kin-kernel"
+  elif [ -f "$_eff_home/.kin/kin-kernel" ] && [ ! -L "$_eff_home/.kin/kin-kernel" ]; then
+    # A projected symlink belongs to the Magpie store payload; a regular file is
+    # a host-materialized CRAG/wrap kernel wrapper and takes precedence.
+    crag_bin="$_eff_home/.kin/kin-kernel"
+  else
+    crag_bin=$(find_crag_bin) || return 0
+  fi
   _eff_uid=${SLOT_UID:-$KINCLI_UID}
   _eff_gid=${SLOT_GID:-$KINCLI_GID}
   # Backward-compatible test harness hook: when a caller overrides KINCLI_UID/GID directly without SLOT_UID/GID.
@@ -726,6 +761,6 @@ while [ "$SHUTTING_DOWN" = 0 ]; do
     log "kin-kernel-relay exited; restarting"
     start_kernel_relay
   fi
-  supervise_crag_once
+  supervise_kernel_once
   sleep 1
 done

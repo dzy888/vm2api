@@ -765,7 +765,7 @@ export function buildVmRuntimeCapabilities(vm, { projectRoot = '', health = null
   for (const cap of healthCaps) {
     caps[cap] = true
   }
-  if (isCragDebian13Kernel(vm?.kernel)) {
+  if (isCragDebian13Kernel(vm?.os_kernel || vm?.kernel)) {
     caps.os_crag_debian13 = true
   }
   if (isCustomOsSlot(vm)) {

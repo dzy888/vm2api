@@ -17,7 +17,7 @@ import {
   personaPresetFromLegacyMode,
 } from '../identity/persona-template.mjs'
 import { resolveGlobalUnifiedPreset } from '../identity/system-prompt-spec.mjs'
-import { isCodexVm } from './vm-kind.mjs'
+import { isCodexVm, isManagedMagpieVm } from './vm-kind.mjs'
 import { isCustomOsSlot, sharedClaudeGuestPath, sharedProfilesGuestDir } from './custom-os-runtime.mjs'
 import { slotHome } from './slot-identity.mjs'
 
@@ -309,7 +309,7 @@ export function normalizeKernelDataplane(value, { inherit = false } = {}) {
 }
 
 export function resolveKernelDataplane(vm, routing = {}) {
-  if (isCodexVm(vm)) return null
+  if (isCodexVm(vm) || isManagedMagpieVm(vm)) return null
   const fromVm = normalizeKernelDataplane(vm?.dataplane, { inherit: true })
   if (fromVm) return fromVm
   return normalizeKernelDataplane(routing?.inference?.dataplane)

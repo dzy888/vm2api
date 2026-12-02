@@ -19,7 +19,7 @@ import { checkCragLicense } from './crag-license.mjs'
 import { isValidVmId, withVmLock } from './vm-file.mjs'
 import { ensureHostPrivateDir } from './private-dir.mjs'
 import { getVm, listVms, patchVmRecord, vmHasSchedulableCredential, waitForSlotDrain } from './vm-registry.mjs'
-import { isCodexVm } from './vm-kind.mjs'
+import { isCodexVm, isManagedMagpieVm } from './vm-kind.mjs'
 import { isKvmRuntime } from './runtime-kind.mjs'
 import { slotExec, startSlotReady, stopSlot } from './slot-runtime.mjs'
 import { activeCragManifestForSlot, resolveKernelDataplane } from './slot-engine.mjs'
@@ -327,12 +327,12 @@ export function validateKernelTargets(projectRoot, targets) {
     if (!vm || vm.id !== target.id) {
       return { ok: false, status: 404, code: 'vm_not_found', error: '所选虚拟机不存在' }
     }
-    if (vm.magpie_slot) {
+    if (vm.magpie_slot || isManagedMagpieVm(vm)) {
       return {
         ok: false,
         status: 409,
         code: 'magpie_runtime_external',
-        error: 'Magpie 槽由外部内核管理，不能安装或更新 vm2api 内核',
+        error: 'Magpie 槽由 Magpie 内核生命周期管理，不能安装或更新 vm2api 内核',
       }
     }
   }

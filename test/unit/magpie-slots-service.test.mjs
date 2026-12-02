@@ -43,6 +43,15 @@ test('aggregates manifest and kernel slots and reports provider/source drift', a
   assert.equal(result.slots[0].status, 'drift')
 })
 
+test('managed login is available before account verification when its Web port is ready', async (t) => {
+  const { service } = fixture(t, {
+    vms: [{ id: 'managed-vm', magpie_slot: 'managed-slot', magpie_backend: 'claude', magpie_model: 'claude/sonnet', magpie_account: 'managed@example.test', managed: true, status: 'running', runtime: { magpie_web_port: 12345 }, magpie_account_verified: false }],
+  })
+  const slotView = (await service.list()).slots.find((item) => item.id === 'managed-slot')
+  assert.equal(slotView.login.available, true)
+  assert.equal(slotView.login.account_verified, false)
+})
+
 test('external scheduling requires live account isolation and fresh egress verification', async (t) => {
   const live = slot('eligible')
   const { service } = fixture(t, {
@@ -108,7 +117,14 @@ test('discover imports manifest slots into VM records without rewriting the mani
 test('external create probes eligibility and reports pending enable until all gates pass', async (t) => {
   let probe = { ok: true, ready: true, account_pin: 'pin-1' }
   let inventorySlot = null
-  const { service, projectRoot } = fixture(t, { request: async ({ path: route }) => route === '/internal/v1/slots' ? { slots: inventorySlot ? [inventorySlot] : [], revision: 7 } : route.startsWith('/internal/health') ? probe : { revision: 8 } })
+  const { service, projectRoot } = fixture(t, {
+    request: async ({ path: route }) => route === '/internal/v1/slots' ? { slots: inventorySlot ? [inventorySlot] : [], revision: 7 } : route.startsWith('/internal/health') ? probe : { revision: 8 },
+    createVm: async (body) => {
+      const vm = { id: body.id, ...body }
+      fs.writeFileSync(path.join(projectRoot, 'vms', `${vm.id}.json`), JSON.stringify(vm))
+      return { vm }
+    },
+  })
   const result = await service.create({ id: 'pending-slot', provider: 'claude', model: 'claude/sonnet', account: 'pending@example.test' })
   inventorySlot = { id: 'pending-slot', backend: 'claude', model: 'claude/sonnet', account: 'pending@example.test', keys_present: true, egress_check_enabled: true, egress_checked: true, egress_ok: false, isolation_checked: true, isolation_ok: true }
   assert.equal(result.enable_status, 'pending_enable')
@@ -133,12 +149,23 @@ test('create validates provider model and rejects duplicate accounts', async (t)
   assert.equal(calls.length, 0)
 })
 
-test('external create writes object manifest and a VM record without requiring Gemini environment', async (t) => {
-  const { projectRoot, service, manifest_file, calls } = fixture(t)
+test('external create writes its adapter manifest then delegates VM persistence to the shared creator', async (t) => {
+  let createIntent
+  const { service, projectRoot, manifest_file, calls } = fixture(t, { createVm: async (body) => { createIntent = body; const vm = { id: body.id, ...body }; fs.writeFileSync(path.join(projectRoot, 'vms', `${vm.id}.json`), JSON.stringify(vm)); return { vm } }, createManaged: async () => { assert.fail('external create must not call the managed creator') } })
   const result = await service.create({ id: 'new-slot', provider: 'claude', model: 'claude/sonnet', account: 'new@example.test' })
+  assert.equal(createIntent.kernel, 'magpie')
+  assert.equal(createIntent.runtime_type, 'docker')
+  assert.equal(createIntent.magpie_backend, 'claude')
+  assert.equal(createIntent.managed, false)
   assert.equal(result.slot.base_url, 'https://claude.example/new-slot')
   assert.equal(result.vm.id, 'new-slot')
-  assert.equal(JSON.parse(fs.readFileSync(path.join(projectRoot, 'vms', 'new-slot.json'), 'utf8')).magpie_slot, 'new-slot')
+  const vm = JSON.parse(fs.readFileSync(path.join(projectRoot, 'vms', 'new-slot.json'), 'utf8'))
+  assert.equal(vm.magpie_slot, 'new-slot')
+  assert.equal(vm.runtime_type, 'docker')
+  assert.equal(vm.kernel, 'magpie')
+  assert.equal(vm.magpie_backend, 'claude')
+  assert.equal(vm.magpie_model, 'claude/sonnet')
+  assert.equal(vm.magpie_account, 'new@example.test')
   assert.equal(calls[0].path, '/internal/v1/reload')
   assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(manifest_file, 'utf8')).slots), ['new-slot'])
 })
@@ -183,6 +210,72 @@ test('native VM account conflicts are enforced without an optional account callb
 test('backend field takes precedence when projecting VM records', async (t) => {
   const { service } = fixture(t, { vms: [{ id: 'one', magpie_slot: 'one', magpie_backend: 'agy-cli', magpie_provider: 'claude', magpie_model: 'agy-cli/coder', magpie_account: 'one@example.test' }] })
   assert.equal((await service.list()).slots[0].backend, 'agy-cli')
+})
+
+test('托管创建向 panel 回调传递 KVM、显式 Docker 和兼容默认值', async (t) => {
+  for (const backend of ['claude', 'agy-cli']) {
+    for (const hypervisor of ['kvm', 'docker', undefined]) {
+      let intent
+      const { service, manifest_file, calls } = fixture(t, {
+        createManaged: async (body) => { intent = body; return { id: 'managed-vm' } },
+      })
+      const request = { mode: 'managed', backend, model: `${backend}/model`, account: 'managed@example.test', proxy_id: 'px-1', ...(hypervisor ? { hypervisor } : {}) }
+      await service.create(request)
+      assert.deepEqual(intent, { ...request, provider: backend, hypervisor: hypervisor || 'docker', kernel: 'magpie', runtime_type: hypervisor || 'docker', managed: true, magpie_backend: backend, magpie_provider: backend, magpie_model: request.model, magpie_account: request.account, start: true })
+      assert.deepEqual(JSON.parse(fs.readFileSync(manifest_file, 'utf8')).slots, {})
+      assert.equal(calls.length, 0)
+      assert.equal(Object.hasOwn(request, 'hypervisor'), hypervisor !== undefined)
+    }
+  }
+})
+
+test('托管创建在产生副作用前拒绝无效 hypervisor', async (t) => {
+  let sideEffects = 0
+  const { service, calls, manifest_file } = fixture(t, {
+    validateEgress: async () => { sideEffects++; return { ok: true } },
+    createManaged: async () => { sideEffects++; return { id: 'managed-vm' } },
+  })
+  const before = fs.readFileSync(manifest_file, 'utf8')
+  for (const hypervisor of ['', 'KVM', 'qemu', false, {}]) {
+    await assert.rejects(service.create({ mode: 'managed', backend: 'claude', model: 'claude/sonnet', account: 'managed@example.test', hypervisor }), { status: 400, code: 'invalid_magpie_hypervisor' })
+  }
+  assert.equal(sideEffects, 0)
+  assert.equal(calls.length, 0)
+  assert.equal(fs.readFileSync(manifest_file, 'utf8'), before)
+})
+
+test('external 创建清除请求和默认配置中的 hypervisor', async (t) => {
+  let environmentIntent
+  let egressIntent
+  const { service, projectRoot, manifest_file } = fixture(t, {
+    slot_defaults: { claude: { base_url: 'https://claude.example/{slot_id}', api_key_file: '/keys/{slot_id}/claude', hypervisor: 'kvm' } },
+    validateEgress: async (body) => { egressIntent = body; return { ok: true } },
+    createGeminiEnvironment: async (body) => { environmentIntent = body; return { id: body.id, status: 'running' } },
+    createVm: async (body) => {
+      const vm = { id: body.id, ...body }
+      fs.writeFileSync(path.join(projectRoot, 'vms', `${vm.id}.json`), JSON.stringify(vm))
+      return { vm }
+    },
+    createManaged: async () => { assert.fail('external 不应调用托管创建') },
+  })
+  const request = { id: 'external-slot', mode: 'external', backend: 'claude', model: 'claude/sonnet', account: 'external@example.test', hypervisor: 'kvm', create_gemini_env: true }
+  const result = await service.create(request)
+  for (const body of [egressIntent, environmentIntent, result.slot, result.vm, JSON.parse(fs.readFileSync(manifest_file, 'utf8')).slots['external-slot'], JSON.parse(fs.readFileSync(path.join(projectRoot, 'vms', 'external-slot.json'), 'utf8'))]) {
+    assert.equal(Object.hasOwn(body, 'hypervisor'), false)
+  }
+  assert.equal(request.hypervisor, 'kvm')
+})
+
+test('读取与发现不会为已有托管记录迁移 hypervisor', async (t) => {
+  for (const hypervisor of [undefined, 'docker', 'kvm']) {
+    const record = { id: 'managed-vm', managed: true, magpie_slot: 'managed-slot', magpie_backend: 'claude', magpie_model: 'claude/sonnet', magpie_account: 'managed@example.test', runtime: { worker_socket: '/managed/socket', ...(hypervisor ? { hypervisor } : {}) } }
+    const { service, projectRoot } = fixture(t, { kernelSlots: [slot('managed-slot')], vms: [record] })
+    const file = path.join(projectRoot, 'vms', 'managed-vm.json')
+    const before = fs.readFileSync(file, 'utf8')
+    await service.list()
+    await service.discover()
+    assert.equal(fs.readFileSync(file, 'utf8'), before)
+  }
 })
 
 test('managed create and remove use callbacks without shared manifest entries or worker socket', async (t) => {
