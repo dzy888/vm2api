@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useMemo, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import { VIEW_TITLES } from '@/config/nav'
@@ -6,6 +6,8 @@ import type { Vm } from '@/types/panel-vm'
 import {
   ArrowDownWideNarrow,
   ArrowUpNarrowWide,
+  CheckSquare,
+  Hash,
   LayoutGrid,
   List,
   Network,
@@ -30,6 +32,11 @@ import { EmptyState } from '@/components/empty-state'
 import { PageHeader } from '@/components/page-header'
 import { SlotIdentity } from '@/components/platform-chip'
 import { QueryGate } from '@/components/query-gate'
+import { SupplierFilterSelect } from '@/features/afo/supplier-filter'
+import {
+  matchesSupplierFilter,
+  type SupplierFilterValue,
+} from '@/features/afo/types'
 import { meQueryOptions } from '@/features/auth/queries'
 import {
   GeminiStartupStatus,
@@ -40,7 +47,6 @@ import {
   GEMINI_INVENTORY_KEY,
   geminiResource,
 } from '@/features/import/gemini-operations'
-import { usageQueryOptions } from '@/features/overview/queries'
 import { buildNodePoolsIndex } from '@/features/pools/node-pool-badges'
 import { schedulerPoolsQueryOptions } from '@/features/pools/queries'
 import { proxiesQueryOptions } from '@/features/proxies/queries'
@@ -64,10 +70,19 @@ import { MagpieSlotsDialog } from '@/features/vm/magpie-slots-dialog'
 import { vmsListQueryOptions } from '@/features/vm/queries'
 import { usePoolSeatStream } from '@/features/vm/use-pool-seat-stream'
 import { VmActionsProvider } from '@/features/vm/vm-actions-provider'
+import { VmBatchBar } from '@/features/vm/vm-batch-bar'
+import { VmBatchDialog } from '@/features/vm/vm-batch-dialog'
+import {
+  batchActionPermissions,
+  canUseVmBatch,
+  toggleRangeSelection,
+  type VmBatchAction,
+  type VmBatchSelection,
+} from '@/features/vm/vm-batch-model'
 import { vmPermsFor } from '@/features/vm/vm-perms'
 import { VmRack } from '@/features/vm/vm-rack'
 import type { RackSize } from '@/features/vm/vm-rack-blade'
-import type { VmZoneFilter } from '@/features/vm/vm-rack-model'
+import { buildRacks, type VmZoneFilter } from '@/features/vm/vm-rack-model'
 import {
   filterVms,
   KindFilterChips,
@@ -79,8 +94,10 @@ import {
 import { resetNotice } from './reset-start-copy'
 
 const SORT_CHIPS = [
+  ['slot', '编号顺序'],
   ['status', '状态'],
-  ['name', '名称'],
+  ['name', '邮箱 / 名称'],
+  ['expiry', '订阅到期'],
   ['remain', '5H 剩余'],
   ['today', '今日花费 · 北京时间'],
   ['cost7', '7 天窗口费用'],
@@ -97,8 +114,19 @@ const SIZES: [RackSize, string, string][] = [
 const LS_VIEW = 'vm-list-view'
 const LS_SIZE = 'vm-rack-size'
 const LS_ZOOM = 'vm-list-zoom'
+export const SHOW_SLOT_CODE_STORAGE_KEY = 'kin.vm.show-slot-code'
 const ZOOM_MIN = 100
 const ZOOM_MAX = 200
+
+function readBoolPref(key: string, fallback: boolean): boolean {
+  try {
+    const raw = localStorage.getItem(key)
+    if (raw == null) return fallback
+    return raw !== '0'
+  } catch {
+    return fallback
+  }
+}
 
 function readZoom(): number {
   try {
@@ -143,14 +171,12 @@ export function VmListPage() {
     retry: false,
   })
   usePoolSeatStream()
-  const usage = useQuery({
-    ...usageQueryOptions(5000),
-    enabled: me.data?.role !== 'user',
-  })
   const qc = useQueryClient()
   const [q, setQ] = useState('')
   const [filter, setFilter] = useState<VmZoneFilter>('all')
   const [kind, setKind] = useState<VmKindFilter>('all')
+  const [supplierFilter, setSupplierFilter] =
+    useState<SupplierFilterValue>('all')
   const [view, setViewState] = useState(() =>
     readPref(LS_VIEW, ['grid', 'list'] as const, 'grid')
   )
@@ -158,6 +184,13 @@ export function VmListPage() {
     readPref(LS_SIZE, ['s', 'm', 'l'] as const, 'l')
   )
   const [zoom, setZoomState] = useState(readZoom)
+  const [showSlotCode, setShowSlotCodeState] = useState(() =>
+    readBoolPref(SHOW_SLOT_CODE_STORAGE_KEY, true)
+  )
+  const setShowSlotCode = (next: boolean) => {
+    setShowSlotCodeState(next)
+    writePref(SHOW_SLOT_CODE_STORAGE_KEY, next ? '1' : '0')
+  }
   const setView = (next: 'grid' | 'list') => {
     setViewState(next)
     writePref(LS_VIEW, next)
@@ -175,7 +208,7 @@ export function VmListPage() {
       // 写不进去只影响下次打开。
     }
   }
-  const [sort, setSort] = useState<VmSortKey>('status')
+  const [sort, setSort] = useState<VmSortKey>('slot')
   const [dir, setDir] = useState<'asc' | 'desc'>('asc')
   const [resetTarget, setResetTarget] = useState<Vm | null>(null)
   const [resetMode, setResetMode] = useState<'keep' | 'traits'>('keep')
@@ -185,7 +218,10 @@ export function VmListPage() {
   const [forceDelete, setForceDelete] = useState(false)
   const nodeGone = useNodeGone(deleteTarget)
   const [createOpen, setCreateOpen] = useState(false)
-  const [magpieOpen, setMagpieOpen] = useState(false)
+  const [batchMode, setBatchMode] = useState(false)
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set())
+  const [selectAnchor, setSelectAnchor] = useState<string | null>(null)
+  const [batchAction, setBatchAction] = useState<VmBatchAction | null>(null)
   const resetVm = useMutation({
     mutationFn: ({ id, mode }: { id: string; mode: 'keep' | 'traits' }) =>
       api(`/api/panel/vms/${encodeURIComponent(id)}/reset`, {
@@ -244,7 +280,23 @@ export function VmListPage() {
     },
     onError: (error: Error) => toast.error(error.message),
   })
-  const vms: Vm[] = vmsQ.data?.items || []
+  // `stampVmBilling` 写入了今日/5h/7d/累计计费字段但未单独回传 `today_output_tokens`，
+  // 直接由 `today_tokens` 扣除输入与缓存反推，免去每 5s 冗余轮询 `/api/panel/usage`。
+  const vms: Vm[] = useMemo(
+    () =>
+      (vmsQ.data?.items || []).map((vm) => {
+        if (vm.today_output_tokens != null || vm.today_tokens == null) return vm
+        const derivedOut = Math.max(
+          0,
+          Number(vm.today_tokens) -
+            Number(vm.today_input_tokens || 0) -
+            Number(vm.today_cache_read_tokens || 0) -
+            Number(vm.today_cache_creation_tokens || 0)
+        )
+        return { ...vm, today_output_tokens: derivedOut }
+      }),
+    [vmsQ.data?.items]
+  )
   const geminiInventory = isAdmin ? gemini.data : undefined
   const geminiNeedsMaintenance =
     gemini.isError ||
@@ -270,13 +322,87 @@ export function VmListPage() {
       })
     : rawSlots
   const poolQueue = vmsQ.data?.pool_queue
-  const accounts = usage.data?.accounts
   const canCreate =
     me.data?.role === 'admin' ||
     (me.data?.role === 'user' && (me.data.vm_create_quota || 0) > 0)
   const perms = vmPermsFor(me.data?.role)
-  const scoped = filterVms(slots, '', 'all', kind)
-  const list = sortVms(filterVms(slots, q, filter, kind), sort, dir, accounts)
+  const batchPerms = batchActionPermissions(me.data?.role)
+  const canBatch = canUseVmBatch(me.data?.role)
+  const isAfoMode =
+    me.data?.backend_mode === 'afo' || me.data?.afo_mode?.enabled === true
+  const supplierScoped = slots.filter((vm) =>
+    matchesSupplierFilter(vm, supplierFilter)
+  )
+  const scoped = filterVms(supplierScoped, '', 'all', kind)
+  const list = sortVms(filterVms(supplierScoped, q, filter, kind), sort, dir)
+  const slotById = useMemo(
+    () => new Map(slots.map((vm) => [vm.id, vm])),
+    [slots]
+  )
+  const liveSelectedIds = useMemo(() => {
+    if (!selectedIds.size) return new Set<string>()
+    const next = new Set<string>()
+    for (const id of selectedIds) {
+      if (slotById.has(id)) next.add(id)
+    }
+    return next
+  }, [selectedIds, slotById])
+  const selectedVms = useMemo(() => {
+    const out: Vm[] = []
+    for (const id of liveSelectedIds) {
+      const vm = slotById.get(id)
+      if (vm) out.push(vm)
+    }
+    return out
+  }, [liveSelectedIds, slotById])
+  const visibleIdSet = useMemo(() => new Set(list.map((vm) => vm.id)), [list])
+  const hiddenSelectedCount = useMemo(() => {
+    let n = 0
+    for (const id of liveSelectedIds) {
+      if (!visibleIdSet.has(id)) n += 1
+    }
+    return n
+  }, [liveSelectedIds, visibleIdSet])
+  const orderedVisibleIds = useMemo(() => {
+    if (view !== 'grid') return list.map((vm) => vm.id)
+    return buildRacks(list, filter).flatMap((rack) =>
+      rack.zones.flatMap((z) => z.vms.map((vm) => vm.id))
+    )
+  }, [list, view, filter])
+  const exitBatchMode = () => {
+    setBatchMode(false)
+    setSelectedIds(new Set())
+    setSelectAnchor(null)
+    setBatchAction(null)
+  }
+  const batchSelection: VmBatchSelection | undefined =
+    canBatch && batchMode
+      ? {
+          selectedIds: liveSelectedIds,
+          onToggle: (id, shiftKey = false) => {
+            setSelectedIds((prev) =>
+              toggleRangeSelection(
+                orderedVisibleIds,
+                prev,
+                id,
+                selectAnchor,
+                shiftKey
+              )
+            )
+            setSelectAnchor(id)
+          },
+          onToggleMany: (ids, select) => {
+            setSelectedIds((prev) => {
+              const next = new Set(prev)
+              for (const id of ids) {
+                if (select) next.add(id)
+                else next.delete(id)
+              }
+              return next
+            })
+          },
+        }
+      : undefined
   const deletePlan = deleteTarget
     ? planDeleteActiveVm(deleteTarget, vms)
     : { kind: 'normal' as const }
@@ -346,7 +472,6 @@ export function VmListPage() {
         <FleetPulse
           className='mb-3'
           vms={scoped}
-          accounts={accounts}
           filter={filter}
           onFilter={setFilter}
         />
@@ -366,17 +491,66 @@ export function VmListPage() {
             data-1p-ignore
             data-lpignore='true'
             data-bwignore
-            placeholder='搜索名称 / 邮箱 / 代理'
+            placeholder='搜索编号 / 邮箱 / 名称 / 供应商 / 代理'
             value={q}
             onChange={(e) => setQ(e.target.value)}
           />
+          <SupplierFilterSelect
+            slots={slots}
+            value={supplierFilter}
+            onChange={setSupplierFilter}
+            forceShow={isAfoMode}
+          />
           <div className='ms-auto flex flex-wrap items-center gap-2'>
+            {canBatch ? (
+              <>
+                <Button
+                  type='button'
+                  size='sm'
+                  variant={batchMode ? 'default' : 'outline'}
+                  aria-pressed={batchMode}
+                  className='gap-1.5'
+                  onClick={() => {
+                    if (batchMode) exitBatchMode()
+                    else setBatchMode(true)
+                  }}
+                >
+                  <CheckSquare className='size-3.5' />
+                  批量操作
+                </Button>
+                <Separator orientation='vertical' className='mx-0.5 h-5' />
+              </>
+            ) : null}
+            <Button
+              type='button'
+              size='sm'
+              variant={showSlotCode ? 'default' : 'outline'}
+              aria-pressed={showSlotCode}
+              title={
+                showSlotCode
+                  ? '已显示槽位编号（如 vm-a-01 / g-01），点击隐藏'
+                  : '已隐藏槽位编号，点击显示'
+              }
+              className='gap-1.5'
+              onClick={() => setShowSlotCode(!showSlotCode)}
+            >
+              <Hash className='size-3.5' />
+              槽位编号
+            </Button>
+            <Separator orientation='vertical' className='mx-0.5 h-5' />
             <span className='text-xs text-muted-foreground'>排序</span>
             <Select
               value={sort}
               onValueChange={(next) => {
                 setSort(next as VmSortKey)
-                setDir(next === 'name' ? 'asc' : 'desc')
+                setDir(
+                  next === 'slot' ||
+                    next === 'name' ||
+                    next === 'status' ||
+                    next === 'expiry'
+                    ? 'asc'
+                    : 'desc'
+                )
               }}
             >
               <SelectTrigger size='sm' className='w-28' aria-label='排序字段'>
@@ -465,9 +639,39 @@ export function VmListPage() {
             </Button>
           </div>
         </div>
+        {canBatch && batchMode ? (
+          <VmBatchBar
+            visibleVms={list}
+            selectedVms={selectedVms}
+            hiddenSelectedCount={hiddenSelectedCount}
+            perms={batchPerms}
+            onSelectIds={(ids, mode) => {
+              if (mode === 'replace') {
+                setSelectedIds(new Set(ids))
+                setSelectAnchor(null)
+                return
+              }
+              const allIn =
+                ids.length > 0 && ids.every((id) => liveSelectedIds.has(id))
+              setSelectedIds((prev) => {
+                const next = new Set(prev)
+                for (const id of ids) {
+                  if (allIn) next.delete(id)
+                  else next.add(id)
+                }
+                return next
+              })
+            }}
+            onClear={() => {
+              setSelectedIds(new Set())
+              setSelectAnchor(null)
+            }}
+            onTrigger={(nextAction) => setBatchAction(nextAction)}
+            onExit={exitBatchMode}
+          />
+        ) : null}
         <VmActionsProvider
           slots={slots}
-          accounts={accounts}
           onReset={
             perms.admin
               ? (vm) => {
@@ -490,13 +694,19 @@ export function VmListPage() {
             view === 'grid' ? (
               <VmRack
                 vms={list}
-                accounts={accounts}
                 filter={filter}
                 size={size}
+                showSlotCode={showSlotCode}
+                selection={batchSelection}
                 onCreate={canCreate ? () => setCreateOpen(true) : undefined}
               />
             ) : (
-              <VmTable vms={list} accounts={accounts} zoom={zoom} />
+              <VmTable
+                vms={list}
+                zoom={zoom}
+                showSlotCode={showSlotCode}
+                selection={batchSelection}
+              />
             )
           ) : (
             <EmptyState
@@ -520,7 +730,11 @@ export function VmListPage() {
           resetTarget ? (
             <>
               <p className='flex min-w-0 items-center gap-1.5'>
-                <SlotIdentity vm={resetTarget} compact />
+                <SlotIdentity
+                  vm={resetTarget}
+                  compact
+                  showSlotCode={showSlotCode}
+                />
                 <span className='shrink-0 text-muted-foreground'>
                   · {resetTarget.id}
                 </span>
@@ -595,7 +809,11 @@ export function VmListPage() {
           deleteTarget ? (
             <>
               <p className='flex min-w-0 items-center gap-1.5'>
-                <SlotIdentity vm={deleteTarget} compact />
+                <SlotIdentity
+                  vm={deleteTarget}
+                  compact
+                  showSlotCode={showSlotCode}
+                />
                 <span className='shrink-0 text-muted-foreground'>
                   · {deleteTarget.id}
                 </span>
@@ -656,15 +874,26 @@ export function VmListPage() {
           }}
         />
       </ConfirmDialog>
-      <CreateVmDialog
-        open={createOpen}
-        onOpenChange={setCreateOpen}
-        onUseMagpie={() => {
-          setCreateOpen(false)
-          setMagpieOpen(true)
+      <VmBatchDialog
+        action={batchAction}
+        selectedVms={selectedVms}
+        allNormalVms={vms}
+        onOpenChange={(open) => {
+          if (!open) setBatchAction(null)
+        }}
+        onFinished={(succeededIds) => {
+          if (!succeededIds.length) return
+          const done = new Set(succeededIds)
+          setSelectedIds((prev) => {
+            const next = new Set<string>()
+            for (const id of prev) {
+              if (!done.has(id)) next.add(id)
+            }
+            return next
+          })
         }}
       />
-      <MagpieSlotsDialog open={magpieOpen} onOpenChange={setMagpieOpen} />
+      <CreateVmDialog open={createOpen} onOpenChange={setCreateOpen} />
     </PageHeader>
   )
 }
