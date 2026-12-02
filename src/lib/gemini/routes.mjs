@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process'
 import { TRANSIENT_HOST_CONNECT_CODES, withHostConnectRetry } from './host-client.mjs'
 import { summarizeGeminiQuota } from './quota-admission.mjs'
 import { resolveThinkingCommitGraceMs } from './scheduler.mjs'
@@ -1256,6 +1257,11 @@ function environmentView(
     schedulable: (slotPref ? slotPref.schedulable !== false : true) && !liveUnschedulable,
     schedule_level: Number.isSafeInteger(slotPref?.schedule_level) ? slotPref.schedule_level : 5,
     schedule_level_mode: slotPref?.schedule_level_mode === 'manual' ? 'manual' : 'auto',
+    inference_backend: slotPref?.inference_backend || 'native',
+    magpie_model: slotPref?.magpie_model || null,
+    ...(slotPref?.magpie_slot_id ? { magpie_slot_id: slotPref.magpie_slot_id } : {}),
+    ...(slotPref?.magpie_slot_status ? { magpie_slot_status: slotPref.magpie_slot_status } : {}),
+    ...(slotPref?.magpie_slot_action ? { magpie_slot_action: slotPref.magpie_slot_action } : {}),
     telemetry_enabled: telemetryOverride,
     effective_telemetry_enabled: effectiveTelemetry,
     ...(sanitizedComputerProfile ? { computer_profile: sanitizedComputerProfile } : {}),
@@ -2455,6 +2461,92 @@ export async function runGeminiLoopbackTestChat({
   }
 }
 
+const KERNEL_MODE_FILE = ['share', 'gemini', 'kernel-mode']
+
+function kernelModePath(projectRoot) {
+  return path.join(projectRoot, ...KERNEL_MODE_FILE)
+}
+
+function readKernelMode(projectRoot) {
+  if (!projectRoot) return 'official'
+  try {
+    return fs.readFileSync(kernelModePath(projectRoot), 'utf8').trim() === 'self' ? 'self' : 'official'
+  } catch {
+    return 'official'
+  }
+}
+
+function writeKernelMode(projectRoot, mode) {
+  const file = kernelModePath(projectRoot)
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true })
+    fs.writeFileSync(file, `${mode}\n`, { mode: 0o644 })
+  } catch {
+    // Preference is best-effort; the installed payload is already switched.
+  }
+}
+
+/**
+ * Install the reconstructed payload from `share/gemini/self`. Throws errors
+ * carrying a `code` so both the explicit route and the mode switch share it.
+ */
+async function installSelfKernel(projectRoot) {
+  const fail = (code, message) => {
+    const error = new Error(message)
+    error.code = code
+    return error
+  }
+  if (!projectRoot) throw fail('gemini_self_project_missing', '控制面未提供安装根目录')
+  const selfDir = path.join(projectRoot, 'share', 'gemini', 'self')
+  const currentDir = path.join(projectRoot, 'share', 'gemini', 'current')
+  const pinned = readPinnedCragGeminiPublicKeySha256(projectRoot)
+  if (!pinned) throw fail('gemini_self_authority_missing', '发行包缺少公钥指纹，无法校验自研内核')
+  const pem = fs.readFileSync(path.join(selfDir, 'crag-license-public.pem'))
+  if (crypto.createHash('sha256').update(pem).digest('hex') !== pinned)
+    throw fail('gemini_self_authority_mismatch', '自研内核公钥与发行包不一致')
+  const selfAgy = path.join(selfDir, 'agy')
+  if (!fs.existsSync(selfAgy)) {
+    const installedAgy = path.join(currentDir, 'agy')
+    if (!fs.existsSync(installedAgy))
+      throw fail('gemini_self_agy_missing', 'share/gemini/self/agy 缺失，且没有可复用的已安装 agy')
+    fs.copyFileSync(installedAgy, selfAgy)
+    fs.chmodSync(selfAgy, 0o755)
+  }
+  const patcher = path.join(projectRoot, 'scripts', 'gemini_agy_patch.py')
+  try {
+    execFileSync('python3', ['-I', patcher, 'patch', '--no-backup', '--path', selfAgy], {
+      stdio: 'ignore',
+      timeout: 120_000,
+    })
+  } catch {
+    throw fail('gemini_self_agy_patch_failed', 'agy eligibility 补丁应用失败')
+  }
+  const backup = `${currentDir}.prev-${Date.now()}`
+  const hadCurrent = fs.existsSync(currentDir)
+  if (hadCurrent) fs.renameSync(currentDir, backup)
+  let version
+  try {
+    version = await installGeminiPayload(selfDir, currentDir, pem)
+    // The payload installer only stages manifest files; carry the self marker
+    // so `isSelfKernel` keeps reporting the installed kernel as self-made.
+    const note = path.join(selfDir, 'unpack-note.md')
+    if (fs.existsSync(note)) fs.copyFileSync(note, path.join(currentDir, 'unpack-note.md'))
+  } catch (error) {
+    if (hadCurrent && !fs.existsSync(currentDir)) fs.renameSync(backup, currentDir)
+    throw error
+  }
+  if (hadCurrent) fs.rmSync(backup, { recursive: true, force: true })
+  return version
+}
+
+function optionalBoundProxy(proxyPool, environment, options) {
+  try {
+    return boundProxy(proxyPool, environment, options)
+  } catch {
+    return { proxy_id: environment.proxy_id, proxy_url: '' }
+  }
+}
+
 export function createGeminiPanelHandler({
   json,
   readBody,
@@ -2478,7 +2570,6 @@ export function createGeminiPanelHandler({
   projectRoot = null,
   publicBaseUrl = null,
   testChatLoopback = null,
-  projectRoot = null,
   computersDir = null,
   identityFactory = null,
   slotRegistry = null,
@@ -2731,6 +2822,30 @@ export function createGeminiPanelHandler({
   }
   const toEnvView = async (value, opts = {}) => {
     const runtimeState = restrictionFor(value?.id)
+    const pref = slotPrefs.resolved(value?.id)
+    const binding = await slotBindingFor(value?.id, pref)
+    if (binding.status && pref.magpie_slot_status !== binding.status) {
+      slotPrefs.patch(value?.id, {
+        magpie_slot_status: binding.status,
+        magpie_slot_action: binding.action,
+        schedulable: false,
+      })
+    }
+    // A self kernel is licensed by its own bypass: the host's per-env CRAG
+    // permit is intentionally absent, so present it as not required.
+    const normalized =
+      isSelfKernel(projectRoot) && value && typeof value === 'object' && value.auth_method !== 'api_key'
+        ? {
+            ...value,
+            crag_license: {
+              product: 'craggemini',
+              status: 'not_required',
+              valid: true,
+              seat_required: false,
+              vm_id: value.id,
+            },
+          }
+        : value
     const supplierTag =
       supplierTagStore != null
         ? Object.hasOwn(opts, 'supplierTag')
@@ -2745,7 +2860,7 @@ export function createGeminiPanelHandler({
       : lifecycleTracker
         ? (lifecycleTracker.getSlotLifecycleSummary?.(canonicalSlotId(value?.id, 'gemini')) ?? null)
         : undefined
-    return environmentView(value, {
+    return environmentView(normalized, {
       proxyPool,
       billingReady,
       ownerUserId: Object.hasOwn(opts, 'ownerUserId') ? opts.ownerUserId : envOwnerOf(value?.id),
@@ -2766,6 +2881,92 @@ export function createGeminiPanelHandler({
       ...opts,
     })
   }
+  const createGeminiEnvironment = async (slot, options = {}) => {
+    const id = slot?.id || options?.id
+    const reloadExisting = options.reload || options.repair
+    const proxyId = slot?.proxy_id || options?.proxy_id
+    const ownerUserId = normalizeOwnerId(slot?.owner_user_id || options?.owner_user_id)
+    const pool = typeof proxyPool === 'function' ? proxyPool() : proxyPool
+    const proxyUrl = proxyId ? proxyFor(pool, proxyId, { ownerUserId, forBinding: true }) : null
+    const egressOptions = proxyId ? proxyEgressOptionsFor(pool, proxyId, { ownerUserId }) : null
+    const createPayload = reloadExisting ? null : {
+      ...(id ? { id } : {}),
+      name: slot?.name || options?.name || id,
+      ...(proxyId ? { proxy_id: proxyId, proxy_url: proxyUrl } : {}),
+      ...(egressOptions ? { egress_options: egressOptions } : {}),
+      ...(Number.isSafeInteger(slot?.max_concurrency || options?.max_concurrency) ? { max_concurrency: slot?.max_concurrency || options.max_concurrency } : {}),
+    }
+    const created = reloadExisting ? await callHost('get', { id }) : await callHost('create', createPayload)
+    const envId = created?.id || id
+    if (reloadExisting) return created
+    try {
+      const backend = slot?.inference_backend || slot?.magpie_backend || slot?.magpie_provider || slot?.provider || slot?.backend || options?.inference_backend || options?.provider || options?.backend
+      const model = slot?.magpie_model || slot?.model || options?.magpie_model || options?.model
+      const magpieSlotId = slot?.magpie_slot_id || slot?.magpie_slot || options?.magpie_slot_id || options?.magpie_slot || slot?.id
+      if (backend && backend !== 'native' && model) {
+        const binding = await slotBindingFor(envId, {
+          inference_backend: backend,
+          magpie_model: model,
+          magpie_slot_id: magpieSlotId,
+        })
+        slotPrefs.patch(envId, {
+          inference_backend: backend,
+          magpie_model: model,
+          magpie_slot_id: magpieSlotId,
+          magpie_slot_status: binding.status,
+          magpie_slot_action: binding.action,
+          schedulable: binding.status ? false : true,
+        })
+      }
+      return options.reload || options.repair ? await callHost('get', { id }) : created
+    } catch (error) {
+      if (!reloadExisting && envId) {
+        try { await callHost('delete', { id: envId }) } catch {}
+        slotPrefs.remove(envId)
+      }
+      throw error
+    }
+  }
+  const createEnvironment = async (slot, options = {}) => {
+    if (options.managed && !options.internalOnly) {
+      const service = typeof getMagpieSlotsService === 'function' ? await getMagpieSlotsService() : getMagpieSlotsService
+      if (typeof service?.create !== 'function') throw Object.assign(new Error('Magpie slots service unavailable'), { code: 'magpie_service_unavailable', status: 503 })
+      return service.create({ ...slot, mode: 'managed', create_gemini_env: true })
+    }
+    return createGeminiEnvironment(slot, options)
+  }
+  const removeEnvironment = async (slot) => {
+    const id = typeof slot === 'string' ? slot : slot?.id
+    if (id) {
+      await callHost('delete', { id })
+      slotPrefs.remove(id)
+    }
+  }
+  const parkMagpieEnvironments = async (slot) => {
+    const listed = await callHost('list', {})
+    const envs = Array.isArray(listed?.environments) ? listed.environments : []
+    const slotId = slot?.magpie_slot || slot?.magpie_slot_id || slot?.id
+    const matching = envs.filter((env) => {
+      const pref = slotPrefs.resolved(env?.id)
+      return pref.magpie_slot_id === slotId || env?.id === slotId
+    })
+    for (const env of matching) {
+      slotPrefs.patch(env.id, {
+        schedulable: false,
+        magpie_slot_status: 'missing',
+        magpie_slot_action: 'repair_magpie_slot',
+      })
+    }
+    geminiScheduler?.invalidateCatalogCache?.()
+    return { slot_id: slotId, parked: matching.map((env) => env.id) }
+  }
+  const listAccounts = async () => {
+    const listed = await callHost('list', {})
+    return (Array.isArray(listed?.environments) ? listed.environments : [])
+      .map((env) => env?.account?.email)
+      .filter((email) => typeof email === 'string' && email.trim())
+  }
+  const magpieEnvironment = Object.assign(createEnvironment, { remove: removeEnvironment, park: parkMagpieEnvironments, listAccounts })
   const resolvedUsageProbeMonitor =
     usageProbeMonitor ||
     geminiScheduler?.usageProbeMonitor ||
@@ -2802,7 +3003,7 @@ export function createGeminiPanelHandler({
         rawEnv = null
       }
     }
-    const envView = rawEnv ? toEnvView(rawEnv) : null
+    const envView = rawEnv ? await toEnvView(rawEnv) : null
     const source = outcome?.data?.source || 'agy_usage'
     const hostProbe = outcome?.data?.probe && typeof outcome.data.probe === 'object' ? outcome.data.probe : null
     const probeSummary = {
@@ -2847,8 +3048,14 @@ export function createGeminiPanelHandler({
       if (environmentMutations.get(id) === pending) environmentMutations.delete(id)
     }
   }
-  handleGeminiPanel.usageProbeMonitor = resolvedUsageProbeMonitor
-  return handleGeminiPanel
+  return Object.assign(handleGeminiPanel, {
+    usageProbeMonitor: resolvedUsageProbeMonitor,
+    createEnvironment: magpieEnvironment,
+    magpieEnvironment,
+    removeEnvironment,
+    parkMagpieEnvironments,
+    listAccounts,
+  })
   async function handleGeminiPanelUnlocked(req, res, pathname) {
     const ok = (data) => json(res, 200, { ok: true, data })
     const fail = (status, code, message = code, extra = null) =>
@@ -3152,11 +3359,13 @@ export function createGeminiPanelHandler({
           release_activated: typeof view.release_activated === 'boolean' ? view.release_activated : null,
           oauth_runtime_issue: OAUTH_ISSUES.has(view.oauth_runtime_issue) ? view.oauth_runtime_issue : null,
           ...(subscription ? { crag_subscription: subscription } : {}),
-          environments: await Promise.all(visibleEnvs.map((value) =>
-            toEnvView(value, {
-              withProxyReady: true,
-              usage: geminiUsageView(billingByEnvId.get(value?.id)),
-            }),
+          environments: await Promise.all(
+            visibleEnvs.map((value) =>
+              toEnvView(value, {
+                withProxyReady: true,
+                usage: geminiUsageView(billingByEnvId.get(value?.id)),
+              }),
+            ),
           ),
         }
         lastGoodInventory.set(inventoryKeyOf(req), { at: now(), inventory })
@@ -3286,8 +3495,22 @@ export function createGeminiPanelHandler({
               : {},
           })
         }
+        const magpieSlots = inferenceBackend === 'native'
+          ? null
+          : (typeof getMagpieSlotsService === 'function' ? await getMagpieSlotsService() : getMagpieSlotsService)
+        const listedSlots = magpieSlots ? await magpieSlots.list() : []
+        const slots = Array.isArray(listedSlots) ? listedSlots : listedSlots?.slots || []
+        let magpieSlot = requestedMagpieSlotId ? slots.find((slot) => slot?.id === requestedMagpieSlotId) : null
+        if (magpieSlot && ((magpieSlot.backend || magpieSlot.provider) !== inferenceBackend || magpieSlot.model !== magpieModel)) {
+          return fail(400, 'magpie_slot_mismatch', '所选 Magpie 槽位的 provider 或 model 与请求不匹配')
+        }
+        if (requestedMagpieSlotId && !magpieSlot && !magpieSlots?.create) {
+          return fail(404, 'magpie_slot_missing', '指定的 Magpie 槽位不存在，请先创建该槽位')
+        }
         const oauthAccountPayload = formatOAuthAccountForHost(normalizedImport)
-        let created
+        let created = null
+        let createdMagpieSlot = false
+        let savedSupplier = null
         try {
           created = await callHost('create', {
             ...(preGeneratedId ? { id: preGeneratedId } : {}),
@@ -3308,43 +3531,58 @@ export function createGeminiPanelHandler({
               ? { telemetry_enabled: effectiveTelemetry }
               : {}),
           })
-        } catch (err) {
-          if (preGeneratedId && identityPayload) {
-            try {
-              fs.rmSync(computerDirFor(preGeneratedId), { recursive: true, force: true })
-            } catch {}
-          }
-          throw err
-        }
-        if (telemetryOverride !== null) {
-          slotPrefs.patch(created.id, { telemetry_enabled: telemetryOverride })
-        }
-        if (ownerUserId && geminiOwnersRepo?.setOwner) {
-          geminiOwnersRepo.setOwner(created.id, ownerUserId)
-        }
-        let savedSupplier = null
-        if (supplierTagStore?.applyFromBody) {
-          try {
-            savedSupplier = supplierTagStore.applyFromBody('gemini', created.id, body, {
-              fallbackOwnerId: ownerUserId,
-              afoMode: afoCfg.enabled,
-              defaultSource: afoCfg.enabled ? 'afo' : 'manual',
+          if (inferenceBackend !== 'native' && requestedMagpieSlotId) {
+            if (!magpieSlot && magpieSlots?.create) {
+              const createdSlot = await magpieSlots.create({
+                id: requestedMagpieSlotId || created.id,
+                provider: inferenceBackend,
+                model: magpieModel,
+                account: body?.magpie_account,
+                proxy_id: proxyId,
+                mode: 'external',
+              })
+              magpieSlot = createdSlot?.slot || createdSlot
+              if (createdSlot?.environment?.id) created = createdSlot.environment
+              createdMagpieSlot = true
+            }
+            const slotId = magpieSlot?.id || requestedMagpieSlotId
+            slotPrefs.patch(created.id, {
+              inference_backend: inferenceBackend,
+              magpie_model: magpieModel,
+              magpie_slot_id: slotId,
+              magpie_slot_status: null,
+              magpie_slot_action: null,
+              schedulable: true,
             })
-          } catch {}
-        }
-        if (method === 'oauth' && cragSubscription?.ensureEnvironmentSeat) {
-          const seat = await cragSubscription
-            .ensureEnvironmentSeat(created.id, { env: created })
-            .catch(() => ({ bound: false }))
-          if (seat.bound) {
-            created = await callHost('get', { id: created.id })
+          } else if (inferenceBackend !== 'native') {
+            slotPrefs.patch(created.id, {
+              inference_backend: inferenceBackend,
+              magpie_model: magpieModel,
+              magpie_slot_status: 'missing',
+              magpie_slot_action: 'bind_magpie_slot',
+              schedulable: false,
+            })
           }
-          if (ownerUserId && geminiOwnersRepo?.setOwner) geminiOwnersRepo.setOwner(created.id, ownerUserId)
+          if (telemetryOverride !== null) {
+            slotPrefs.patch(created.id, { telemetry_enabled: telemetryOverride })
+          }
+          if (ownerUserId && geminiOwnersRepo?.setOwner) {
+            geminiOwnersRepo.setOwner(created.id, ownerUserId)
+          }
           if (method === 'oauth' && cragSubscription?.ensureEnvironmentSeat) {
             const seat = await cragSubscription
               .ensureEnvironmentSeat(created.id, { env: created, payloadMode: seatPayloadMode })
               .catch(() => ({ bound: false }))
             if (seat.bound) created = await callHost('get', { id: created.id })
+          }
+          if (supplierTagStore?.applyFromBody) {
+            try {
+              savedSupplier = supplierTagStore.applyFromBody('gemini', created.id, body, {
+                fallbackOwnerId: ownerUserId,
+                afoMode: afoCfg.enabled,
+                defaultSource: afoCfg.enabled ? 'afo' : 'manual',
+              })
+            } catch {}
           }
         } catch (error) {
           if (created?.id) {
@@ -3355,6 +3593,11 @@ export function createGeminiPanelHandler({
           if (createdMagpieSlot) {
             try { await magpieSlots.remove?.(magpieSlot.id) } catch {}
           }
+          if (preGeneratedId && identityPayload) {
+            try {
+              fs.rmSync(computerDirFor(preGeneratedId), { recursive: true, force: true })
+            } catch {}
+          }
           throw error
         }
         syncGeminiSlotAndLifecycle(created, {
@@ -3364,7 +3607,7 @@ export function createGeminiPanelHandler({
             method === 'api_key' ? apiKey : normalizedImport?.refresh_token || normalizedImport?.access_token || null,
         })
         geminiScheduler?.invalidateCatalogCache?.()
-        return ok(toEnvView(created, { ownerUserId, ...(supplierTagStore ? { supplierTag: savedSupplier } : {}) }))
+        return ok(await toEnvView(created, { ownerUserId, ...(supplierTagStore ? { supplierTag: savedSupplier } : {}) }))
       }
       const match =
         /^\/api\/panel\/gemini\/environments\/([A-Za-z0-9_-]{1,64})(?:\/(authorization|concurrency|disable|refresh|usage|schedulable|prefs|recover|owner|supplier|import|terminal-ticket|fingerprint\/reset|proxy\/probe|proxy|models|test-chat|health|stats|crag-license(?:\/(?:bind|activate|release))?)(?:\/([^/]+))?)?$/.exec(
@@ -3380,7 +3623,7 @@ export function createGeminiPanelHandler({
           ? await lifecycleTracker.getSlotLifecycleDetailAsync?.(canonicalSlotId(id, 'gemini'))
           : null
         return ok(
-          toEnvView(hostEnv, {
+          await toEnvView(hostEnv, {
             id,
             withProxyReady: true,
             usage: geminiUsageView(billingByEnvId.get(id)),
@@ -3634,7 +3877,7 @@ export function createGeminiPanelHandler({
           } catch {}
         }
         geminiScheduler?.invalidateCatalogCache?.()
-        return ok(toEnvView(hostEnv, { id, ownerUserId: nextOwner }))
+        return ok(await toEnvView(hostEnv, { id, ownerUserId: nextOwner }))
       }
       if (action === 'supplier') {
         if (runId !== undefined || !['PATCH', 'PUT'].includes(req.method)) return fail(404, 'not_found')
@@ -3671,7 +3914,7 @@ export function createGeminiPanelHandler({
           if (nextOwner) geminiOwnersRepo?.setOwner?.(id, nextOwner)
           else geminiOwnersRepo?.remove?.(id)
         }
-        const view = toEnvView(existingEnv, { id, ownerUserId: nextOwner, supplierTag: savedTag })
+        const view = await toEnvView(existingEnv, { id, ownerUserId: nextOwner, supplierTag: savedTag })
         return ok({
           id,
           ...attachSupplierFields({}, savedTag),
@@ -3905,7 +4148,7 @@ export function createGeminiPanelHandler({
         }
         geminiScheduler?.invalidateCatalogCache?.()
         return ok({
-          ...toEnvView(created, { ownerUserId: prevOwner }),
+          ...(await toEnvView(created, { ownerUserId: prevOwner })),
           replaced_id: id,
         })
       }
@@ -3965,6 +4208,7 @@ export function createGeminiPanelHandler({
         }
         if (Object.hasOwn(body, 'inference_backend')) prefPatch.inference_backend = body.inference_backend
         if (Object.hasOwn(body, 'magpie_model')) prefPatch.magpie_model = body.magpie_model
+        if (Object.hasOwn(body, 'magpie_slot_id')) prefPatch.magpie_slot_id = body.magpie_slot_id
         if (Object.hasOwn(body, 'schedulable')) {
           if (typeof body.schedulable !== 'boolean') {
             return fail(400, 'invalid_request', 'schedulable 必须为布尔值')
@@ -4041,7 +4285,7 @@ export function createGeminiPanelHandler({
             } catch {}
           }
         }
-        return ok(toEnvView(hostEnv, { id }))
+        return ok(await toEnvView(hostEnv, { id }))
       }
       if (action === 'recover') {
         if (runId !== undefined || req.method !== 'POST') return fail(404, 'not_found')
@@ -4231,7 +4475,7 @@ export function createGeminiPanelHandler({
           telemetry_enabled: pref.effective_telemetry_enabled,
         })
         geminiScheduler?.invalidateCatalogCache?.()
-        return ok(toEnvView(updated, { id, ownerUserId: envOwner }))
+        return ok(await toEnvView(updated, { id, ownerUserId: envOwner }))
       }
       if (req.method === 'PUT' && action === 'proxy') {
         const body = await readBody(req, 4096)
@@ -4300,7 +4544,7 @@ export function createGeminiPanelHandler({
           }
         }
         syncGeminiSlotAndLifecycle(result, { loaded: false })
-        const view = toEnvView(result, { id, proxyId: environment.proxy_id })
+        const view = await toEnvView(result, { id, proxyId: environment.proxy_id })
         geminiScheduler?.invalidateCatalogCache?.()
         if (!view.models.length) throw hostError('gemini_models_empty')
         return ok(view)
@@ -4324,7 +4568,11 @@ export function createGeminiPanelHandler({
 
         const rawEnv = await callHost('get', { id })
         const environment = environmentView(rawEnv, { id })
-        const proxyTarget = boundProxy(proxyPool, environment, { ownerUserId: envOwnerOf(id) })
+        const slotPref = slotPrefs.resolved(id)
+        const magpie = slotPref.inference_backend !== 'native'
+        const proxyTarget = magpie
+          ? optionalBoundProxy(proxyPool, environment, { ownerUserId: envOwnerOf(id) })
+          : boundProxy(proxyPool, environment, { ownerUserId: envOwnerOf(id) })
         const rawEnvModels = items(
           Array.isArray(rawEnv?.models) && rawEnv.models.length
             ? rawEnv.models
@@ -4613,12 +4861,7 @@ export function createGeminiPanelHandler({
       if (error?.status === 400) return fail(400, 'invalid_json')
       return fail(503, FAILURE, '未检测到可用的 Gemini 宿主机服务')
     }
-  }, {
-    createEnvironment: magpieEnvironment,
-    removeEnvironment,
-    parkMagpieEnvironments,
-    listAccounts,
-  })
+  }
 }
 
 const PUBLIC_CLIENT_PASSTHROUGH_CODES = new Set([

@@ -3484,6 +3484,11 @@ async function readErrorPayload(response) {
  * `stickyBindings`, `localInflight`, and `pickCandidateWithPolicy` have been deleted.
  * Google/Gemini nodes strictly enforce `passthrough` (zero Anthropic system injection).
  */
+const MAGPIE_CONFIG_DRIFT_RETRY_MS = 5 * 60 * 1000
+const MAGPIE_LANE_COOLDOWN_MIN_MS = 60_000
+const MAGPIE_LANE_COOLDOWN_MAX_MS = 5 * 60_000
+const MAGPIE_SAME_SLOT_RETRY_CODES = new Set(['magpie_queue_full', 'magpie_account_resting'])
+
 export function createGeminiScheduler({
   callHost,
   callHostStream,
@@ -3516,6 +3521,7 @@ export function createGeminiScheduler({
   directClient = undefined,
   initialEnvironments = null,
   projectRoot = null,
+  getMagpieSlotsService = null,
   now = () => Date.now(),
 }) {
   let boundSchedulerRuntime = schedulerRuntime || null
@@ -4279,9 +4285,9 @@ export function createGeminiScheduler({
         const envOwner = envOwnerOf(environment.id)
         if (!geminiEnvMatchesOwnerScope(envOwner, ownerScope)) continue
         if (Array.isArray(allowedEnvIds) && !allowedEnvIds.includes(environment.id)) continue
-        const pref = slotPrefs?.resolved?.(environment.id) ?? null
         if (!includeUnschedulable && pref && (pref.schedulable === false || pref.unschedulable != null)) continue
-        if (resolveProxy) {
+        const cooling = magpieBackend && isMagpieLaneCooling(environment.id)
+        if (!magpieBackend && resolveProxy) {
           try {
             resolveProxy(environment.proxy_id, envOwner)
           } catch (error) {
@@ -4333,7 +4339,9 @@ export function createGeminiScheduler({
             ...(environment.computer_profile && typeof environment.computer_profile === 'object'
               ? { computer_profile: environment.computer_profile }
               : {}),
-          })
+          }
+          if (cooling) coolingAccounts.push(accountEntry)
+          else accounts.push(accountEntry)
         }
       }
       if (!accounts.length && coolingAccounts.length) accounts.push(...coolingAccounts)
@@ -5050,18 +5058,19 @@ export function createGeminiScheduler({
               if (listed?.auth_method === 'api_key') authMethod = 'api_key'
               else if (listed?.auth_method === 'oauth') authMethod = 'oauth'
             }
-            if (typeof proxyId !== 'string' || !ID.test(proxyId)) {
+            if (!useMagpie && (typeof proxyId !== 'string' || !ID.test(proxyId))) {
               const protoErr = fail(502, 'gemini_host_protocol_error')
               protoErr.localError = true
               throw protoErr
             }
-            const proxyUrl = resolveProxy ? resolveProxy(proxyId, envOwner) : undefined
-            const egressOptions = resolveProxyEgressOptions ? resolveProxyEgressOptions(proxyId, envOwner) : null
-            const boundRequestIp =
-              (typeof resolveProxyIp === 'function' ? resolveProxyIp(proxyId, envOwner) : null) ||
-              account?.computer_profile?.egress?.request_ip_address ||
-              account?.computer_profile?.egress?.bound_ip ||
-              null
+            const proxyUrl = useMagpie ? undefined : resolveProxy?.(proxyId, envOwner)
+            const egressOptions = useMagpie ? null : resolveProxyEgressOptions?.(proxyId, envOwner)
+            const boundRequestIp = useMagpie
+              ? null
+              : resolveProxyIp?.(proxyId, envOwner) ||
+                account?.computer_profile?.egress?.request_ip_address ||
+                account?.computer_profile?.egress?.bound_ip ||
+                null
             signal?.throwIfAborted()
             lastAuthMethod = authMethod
             const target = authMethod === 'api_key' ? 'gemini' : 'antigravity'
@@ -5494,7 +5503,7 @@ export function createGeminiScheduler({
 
             let streamResponse = null
             if (streamHost) {
-              if (directTarget) {
+              if (!useMagpie && directTarget) {
                 const directOutcome = await effectiveDirectClient.openDirectStream(directTarget, {
                   model: resolved.upstreamModel,
                   requestId: attemptRequestId,
@@ -5571,6 +5580,7 @@ export function createGeminiScheduler({
                 } else {
                   const errBody = await readErrorPayload(res)
                   if (
+                    !useMagpie &&
                     res.statusCode === 404 &&
                     (!errBody?.code || errBody.code === 'not_found' || errBody.code === 'gemini_host_protocol_error') &&
                     plainText != null
@@ -5847,6 +5857,7 @@ export function createGeminiScheduler({
               resolvedSessionId,
             )
             recordAccountUsage(apiKeyRecord, resolved.publicId, collected.usage || {})
+            if (useMagpie) clearMagpieLaneCooldown(id)
             poolScheduler?.lastUsed?.set?.(accountKey, finishedAt)
 
             // Commit and release lease in Rust `kin-scheduler`.
@@ -6057,6 +6068,79 @@ export function createGeminiScheduler({
 
             if (shouldInvalidateGeminiCatalog(failureCode)) {
               invalidateCatalogCache()
+            }
+
+            const willParkMagpieConfigDrift = Boolean(
+              isMagpieBackend &&
+                failureCode === 'magpie_slot_config_invalid' &&
+                typeof slotPrefs?.markUnschedulable === 'function',
+            )
+            const canRetryMagpieOnSameSlot =
+              !adminPinNodeKey &&
+              failedAt < budget.deadline &&
+              isMagpieBackend &&
+              !emittedOutput &&
+              MAGPIE_SAME_SLOT_RETRY_CODES.has(failureCode) &&
+              !magpieSameSlotRetried.has(accountKey) &&
+              attempts < maxAttempts &&
+              Number.isFinite(failure?.retryAfterMs) &&
+              failure.retryAfterMs > 0 &&
+              failure.retryAfterMs <= SHORT_RATE_LIMIT_MAX_MS
+
+            if (canRetryMagpieOnSameSlot) {
+              magpieSameSlotRetried.add(accountKey)
+              try {
+                attemptsRepoRef?.complete?.(requestId, attempts, {
+                  upstreamStatus: attemptUpstreamStatus,
+                  errorScope: 'request',
+                  action: 'retry_same_magpie_slot',
+                  cooldownUntil: null,
+                  downstreamCommitted: false,
+                  terminalState: 'failed_retryable',
+                  usage: error?.usage || null,
+                  ttftMs: error?.timing?.ttftMs ?? null,
+                  latencyMs: attemptLatencyMs,
+                })
+              } catch {}
+              attemptRecords.push({
+                attempt_no: attempts,
+                account_id: id,
+                vm_id: vmId,
+                upstream_model: resolved.upstreamModel,
+                ...(attemptConversationId ? { conversation_id: attemptConversationId } : {}),
+                selection_reason: selectionReason,
+                upstream_status: attemptUpstreamStatus,
+                error_code: failureCode,
+                action: 'retry_same_magpie_slot',
+                latency_ms: attemptLatencyMs,
+              })
+              lastError = attachAttemptMeta(failure)
+              try {
+                await sleep(failure.retryAfterMs, undefined, { signal })
+              } catch (sleepErr) {
+                await releaseActiveLeaseNow({ outcome: 'aborted' })
+                throw attachAttemptMeta(sleepErr)
+              }
+              continue
+            }
+
+            if (willParkMagpieConfigDrift) {
+              slotPrefs.markUnschedulable(id, 'magpie_config_invalid', failure?.message || 'Magpie slot config drift', {
+                upstream_status: attemptUpstreamStatus || 500,
+                error_code: 'magpie_slot_config_invalid',
+              })
+              poolScheduler?.unitCircuit?.reset?.(accountKey)
+              rt.enqueueTelemetry?.([
+                {
+                  node_key: formatNodeKey('gemini_env', id),
+                  schedulable: false,
+                  unschedulable_reason: 'magpie_config_invalid',
+                },
+              ])
+              invalidateCatalogCache()
+            }
+            if (isMagpieBackend && !willParkMagpieConfigDrift) {
+              coolMagpieLane(id, failureCode, attemptUpstreamStatus, failure?.retryAfterMs)
             }
 
             // Same-account pre-commit 429 retry keeps the active Rust lease & SessionGate intact.
@@ -6270,7 +6354,9 @@ export function createGeminiScheduler({
               )
 
             const willRetryOrFailover = canSwitchToOther || canSameAccountTransient
-            const errorScope = resolveGeminiErrorScope(failureCode, classifiedPolicy, { isLocalToolFailure, failure })
+            const errorScope = isMagpieBackend && typeof failureCode === 'string' && failureCode.startsWith('magpie_')
+              ? 'slot'
+              : resolveGeminiErrorScope(failureCode, classifiedPolicy, { isLocalToolFailure, failure })
             const action = canSwitchToOther ? 'failover' : canSameAccountTransient ? 'same_account_retry' : 'stop'
             const attemptResult = {
               upstreamStatus: attemptUpstreamStatus,

@@ -14,7 +14,18 @@ import { maxRequestBytes, readRoutingConfigFile, streamIdleTimeoutMs } from '../
 import { US_TIMEZONES, validTimezone } from '../core/timezone.mjs'
 import { runtimeKind, isKvmRuntime, RUNTIME_KVM } from './runtime-kind.mjs'
 import { isValidVmId, resolvePackagedBin } from './vm-file.mjs'
-import { isCodexVm } from './vm-kind.mjs'
+import { isCodexVm, isManagedMagpieVm } from './vm-kind.mjs'
+import {
+  waitManagedMagpie,
+  validateManagedMagpiePayload,
+  prepareManagedMagpie,
+  managedMagpieConfig,
+  validateManagedMagpieDependencies,
+  unregisterManagedMagpie,
+  managedKvmMagpieSharedStoreRoot,
+} from './magpie-managed.mjs'
+import { beginMagpieEgressCheck, finishMagpieEgressCheck, invalidateMagpieEgress } from './magpie-egress.mjs'
+import { prepareMagpieIdentity } from './magpie-identity.mjs'
 import { defaultSeedPolicy, isTelemetryEnabled } from '../protocol/seed-policy.mjs'
 import { kernelBinPath, writeKernelConfig } from '../transport/rust-kernel-supervisor.mjs'
 import {
@@ -1270,7 +1281,7 @@ function kvmEnvPairs(vm, { uid, gid, memMb, accel, hostName, machineId, shares, 
   return [
     `KIN_VM_ID=${vm.id}`,
     `KIN_VM_NAME=${slotName}`,
-    `KIN_VM_OS=${vm.kernel}`,
+    `KIN_VM_OS=${isManagedMagpieVm(vm) ? vm.os_kernel || 'ubuntu-24.04' : vm.kernel}`,
     `TZ=${vm.timezone || vm.fingerprint?.timezone || vm.machine_profile?.timezone || 'UTC'}`,
     `LANG=${vm.locale || vm.fingerprint?.locale || vm.machine_profile?.locale || STANDARD_LOCALE}`,
     `KIN_KVM_UID=${uid}`,
@@ -2416,7 +2427,7 @@ async function startVmRuntimeAdmitted(
         : ['--group-add', String(process.getgid())]),
       '--read-only',
       '--tmpfs',
-      `/tmp:rw,noexec,nosuid,size=${nativeMultisession ? '64m' : '32m'}`,
+      magpie ? '/tmp:rw,noexec,nosuid,nodev,size=128m' : `/tmp:rw,noexec,nosuid,size=${nativeMultisession ? '64m' : '32m'}`,
       ...cragDockerSandboxArgs(vm, resolvedRouting, { capabilities: activeCragCaps }),
       '--cap-drop',
       'ALL',
@@ -2467,7 +2478,7 @@ async function startVmRuntimeAdmitted(
       '-e',
       `KIN_VM_OS=${kernel}`,
       ...cragSlotProfileEnvArgs(vm, resolvedRouting, { capabilities: activeCragCaps }),
-      ...(process.env.KIN_VM_HOST_GATEWAY === '1' ? ['--add-host', 'host.docker.internal:host-gateway'] : []),
+      ...(!magpie && process.env.KIN_VM_HOST_GATEWAY === '1' ? ['--add-host', 'host.docker.internal:host-gateway'] : []),
       '--dns',
       '8.8.8.8',
       '--dns-opt',

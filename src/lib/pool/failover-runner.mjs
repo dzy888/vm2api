@@ -818,6 +818,30 @@ export class FailoverRunner {
 
   noteUnitHealth(selected, policy, result, { sessionKey = null } = {}) {
     const vmId = selected?.vmId
+    if (isManagedMagpieVm(selected?.vm)) {
+      const success = verifiedSuccess(result)
+      if (success || Number(result?.status) === 401 || policy?.reason === 'magpie_slot_not_configured') {
+        try {
+          const changed = recordManagedMagpieVerification(
+            this.scheduler?.projectRoot,
+            selected.vm,
+            success,
+            result?.attemptStartedAt,
+            { authFailed: Number(result?.status) === 401 },
+          )
+          if (changed)
+            void this.getSchedulerRuntime()
+              ?.pushTelemetryNow?.()
+              .catch(() => {})
+        } catch (error) {
+          console.warn('[magpie] could not persist account verification for', vmId, error.code || error.name)
+        }
+      }
+    }
+    if (selected?.vm?.magpie_slot && verifiedSuccess(result)) {
+      kernelFaults.delete(vmId)
+      vmTimeoutTracker.reset(vmId)
+    }
     if (vmId && result?.clusterDeliveryUnconfirmed !== true) {
       if (verifiedSuccess(result)) {
         vmTimeoutTracker.recordSuccess(vmId)

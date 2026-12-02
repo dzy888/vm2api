@@ -437,7 +437,7 @@ export function createUsageProbeMonitor(opts = {}) {
         }
         if (periodic && !config.enabled) continue
         const account = typeof opts.accountForVm === 'function' ? opts.accountForVm(vm) : null
-        if (typeof opts.reconcile === 'function') {
+        if (!isManagedMagpieVm(vm) && typeof opts.reconcile === 'function') {
           try {
             opts.reconcile(vm, account)
           } catch (err) {

@@ -218,6 +218,7 @@ export function VmListPage() {
   const [forceDelete, setForceDelete] = useState(false)
   const nodeGone = useNodeGone(deleteTarget)
   const [createOpen, setCreateOpen] = useState(false)
+  const [magpieOpen, setMagpieOpen] = useState(false)
   const [batchMode, setBatchMode] = useState(false)
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set())
   const [selectAnchor, setSelectAnchor] = useState<string | null>(null)
@@ -893,7 +894,15 @@ export function VmListPage() {
           })
         }}
       />
-      <CreateVmDialog open={createOpen} onOpenChange={setCreateOpen} />
+      <CreateVmDialog
+        open={createOpen}
+        onOpenChange={setCreateOpen}
+        onUseMagpie={() => {
+          setCreateOpen(false)
+          setMagpieOpen(true)
+        }}
+      />
+      <MagpieSlotsDialog open={magpieOpen} onOpenChange={setMagpieOpen} />
     </PageHeader>
   )
 }

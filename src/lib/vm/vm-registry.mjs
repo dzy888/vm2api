@@ -42,7 +42,8 @@ import { listQuotaFromHeaders } from '../pool/quota-window.mjs'
 import { normalizeOwnerId, vmOriginOf, vmOwnerId, VM_ORIGIN } from '../admin/resource-owner.mjs'
 import { fingerprintDir, syncSlotIdentityTimezoneAndPreset } from '../identity/slot-computer.mjs'
 import { toPublicSlotMachineProfile } from '../identity/slot-machine-profile.mjs'
-import { isCodexVm, normalizeVmKind } from './vm-kind.mjs'
+import { invalidateMagpieEgress, magpieEgressReady, magpieProxyFingerprint } from './magpie-egress.mjs'
+import { isCodexVm, isManagedMagpieVm, normalizeVmKind } from './vm-kind.mjs'
 import { normalizeSlotProvider, resolveMigratedVmName } from './slot-code.mjs'
 import { slotSupportsMachineProfileKernel } from './slot-engine.mjs'
 import { canClaudeResetCredits } from '../oauth/credential-mode.mjs'
@@ -1071,8 +1072,9 @@ export function clearKernelRestartPending(project, id) {
   })
 }
 
-export function bindVmProxy(projectRoot, id, proxyInfo) {
+export function bindVmProxy(projectRoot, id, proxyInfo, { acceptMagpieProxyChange = false } = {}) {
   const vm = patchVmRecord(projectRoot, id, (rec) => {
+    const oldProxyId = rec.proxy?.id
     rec.proxy = proxyInfo
       ? {
           id: proxyInfo.id,
@@ -1084,6 +1086,13 @@ export function bindVmProxy(projectRoot, id, proxyInfo) {
           password: proxyInfo.password == null ? null : proxyInfo.password,
         }
       : null
+    if (isManagedMagpieVm(rec)) {
+      const nextPin = magpieProxyFingerprint(rec.proxy)
+      if (oldProxyId !== rec.proxy?.id || nextPin !== rec.proxy_sha256) {
+        invalidateMagpieEgress(rec)
+        if (acceptMagpieProxyChange || !rec.proxy_sha256) rec.proxy_sha256 = nextPin
+      }
+    }
     // Eligibility (`slotHasBoundProxy`) and CLI egress both require this flag.
     // It is not an operator toggle — it follows whether an exit is bound.
     rec.proxy_cli_enabled = hasBoundExit(rec.proxy)

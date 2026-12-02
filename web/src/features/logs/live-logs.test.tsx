@@ -993,8 +993,9 @@ describe('request log detail parallel fetch, log stats key, and batch-only reset
       />
     )
 
-    expect(html).toContain('<span class="ml-auto">0</span>')
-    expect(html).toContain('<span class="ml-auto">1.5K</span>')
-    expect(html).not.toContain('<span class="ml-auto">-</span>')
+    const cacheWriteValues = [
+      ...html.matchAll(/<span class="ml-auto"><span[^>]*>写<\/span>([^<]+)<\/span>/g),
+    ].map((match) => match[1])
+    expect(cacheWriteValues).toEqual(['0', '1.5K'])
   })
 })

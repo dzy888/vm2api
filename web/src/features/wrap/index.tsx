@@ -45,6 +45,7 @@ import {
   cragHostStatusQueryOptions,
   vmsListQueryOptions,
 } from '@/features/vm/queries'
+import { MagpieSlotsDialog } from '@/features/vm/magpie-slots-dialog'
 import { CragGeminiKernelRow } from './craggemini-row'
 import { KernelLicenseDialog } from './license-dialog'
 import {
@@ -633,83 +634,111 @@ export function WrapSamplePage() {
                         }))
                       }
                     >
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value='latest'>最新版本</SelectItem>
-                      {Array.from(
-                        new Set([
-                          ...(versions.data?.[product.id] || []),
-                          ...(product.release_options?.map(({ tag }) => tag) ||
-                            []),
-                          ...(selectedTags[product.id] !== 'latest'
-                            ? [selectedTags[product.id]]
-                            : []),
-                        ])
-                      ).map((tag) => (
-                        <SelectItem key={tag} value={tag}>
-                          {product.id === 'crag' ? cragReleaseLabel(tag) : tag}
-                        </SelectItem>
-                      ))}
-                      {versions.isFetching ? (
-                        <div
-                          role='status'
-                          className='px-2 py-1.5 text-sm text-muted-foreground'
-                        >
-                          正在读取历史版本…
-                        </div>
-                      ) : null}
-                      {versions.isError ? (
-                        <div
-                          role='status'
-                          className='px-2 py-1.5 text-sm text-muted-foreground'
-                        >
-                          历史版本暂不可用，重开菜单可重试
-                        </div>
-                      ) : null}
-                      {versions.isSuccess &&
-                      !versions.data[product.id].length &&
-                      !product.release_options?.length ? (
-                        <div className='px-2 py-1.5 text-sm text-muted-foreground'>
-                          暂无可选版本
-                        </div>
-                      ) : null}
-                    </SelectContent>
-                  </Select>
-                  <Button
-                    variant='outline'
-                    className='h-11'
-                    aria-label={`拉取 ${KERNEL_NAMES[product.id]} ${selectedTags[product.id] === 'latest' ? '最新版本' : selectedTags[product.id]}`}
-                    disabled={!canEdit || busy}
-                    loading={
-                      pull.isPending && pull.variables?.kernel === product.id
-                    }
-                    onClick={() =>
-                      pull.mutate({
-                        kernel: product.id,
-                        tag:
-                          selectedTags[product.id] === 'latest'
-                            ? undefined
-                            : selectedTags[product.id],
-                      })
-                    }
-                  >
-                    <Download aria-hidden='true' />
-                    {selectedTags[product.id] === 'latest'
-                      ? '拉取最新'
-                      : '拉取版本'}
-                  </Button>
-                  <Button
-                    variant='outline'
-                    className='h-11'
-                    aria-label={`把 ${KERNEL_NAMES[product.id]} 更新到全部槽位`}
-                    disabled={
-                      !canEdit || busy || !product.ready || !eligible.length
-                    }
-                    onClick={() => requestInstall(slotTargets(product.id))}
-                  >
-                    应用缓存到全部槽位
-                  </Button>
+                      <SelectTrigger
+                        aria-label={`${KERNEL_NAMES[product.id]} 下载版本`}
+                        className='min-h-11 min-w-32'
+                      >
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value='latest'>最新版本</SelectItem>
+                        {Array.from(
+                          new Set([
+                            ...(versions.data?.[product.id] || []),
+                            ...(product.release_options?.map(
+                              ({ tag }) => tag
+                            ) || []),
+                            ...(selectedTags[product.id] !== 'latest'
+                              ? [selectedTags[product.id]]
+                              : []),
+                          ])
+                        ).map((tag) => (
+                          <SelectItem key={tag} value={tag}>
+                            {product.id === 'crag' ? cragReleaseLabel(tag) : tag}
+                          </SelectItem>
+                        ))}
+                        {versions.isFetching ? (
+                          <div
+                            role='status'
+                            className='px-2 py-1.5 text-sm text-muted-foreground'
+                          >
+                            正在读取历史版本…
+                          </div>
+                        ) : null}
+                        {versions.isError ? (
+                          <div
+                            role='status'
+                            className='px-2 py-1.5 text-sm text-muted-foreground'
+                          >
+                            历史版本暂不可用，重开菜单可重试
+                          </div>
+                        ) : null}
+                        {versions.isSuccess &&
+                        !versions.data[product.id].length &&
+                        !product.release_options?.length ? (
+                          <div className='px-2 py-1.5 text-sm text-muted-foreground'>
+                            暂无可选版本
+                          </div>
+                        ) : null}
+                      </SelectContent>
+                    </Select>
+                  )}
+                  {product.self ? (
+                    product.id === 'gemini-self' ? (
+                      <Button
+                        className='h-11'
+                        aria-label='安装自研 Gemini 内核'
+                        disabled={!canEdit || busy}
+                        loading={installSelf.isPending}
+                        onClick={() => installSelf.mutate()}
+                      >
+                        <Download aria-hidden='true' />
+                        安装自研内核
+                      </Button>
+                    ) : (
+                      <span className='inline-flex h-11 items-center rounded-md border border-dashed px-3 text-base text-muted-foreground sm:text-sm'>
+                        随宿主部署 · 在槽位详情切换
+                      </span>
+                    )
+                  ) : (
+                    <>
+                      <Button
+                        variant='outline'
+                        className='h-11'
+                        aria-label={`拉取 ${KERNEL_NAMES[product.id]} ${selectedTags[product.id] === 'latest' ? '最新版本' : selectedTags[product.id]}`}
+                        disabled={!canEdit || busy}
+                        loading={
+                          pull.isPending &&
+                          pull.variables?.kernel === product.id
+                        }
+                        onClick={() =>
+                          pull.mutate({
+                            kernel: product.id,
+                            tag:
+                              selectedTags[product.id] === 'latest'
+                                ? undefined
+                                : selectedTags[product.id],
+                          })
+                        }
+                      >
+                        <Download aria-hidden='true' />
+                        {selectedTags[product.id] === 'latest'
+                          ? '拉取最新'
+                          : '拉取版本'}
+                      </Button>
+                      <Button
+                        variant='outline'
+                        className='h-11'
+                        aria-label={`把 ${KERNEL_NAMES[product.id]} 更新到全部槽位`}
+                        disabled={
+                          !canEdit || busy || !product.ready || !eligible.length
+                        }
+                        onClick={() => requestInstall(slotTargets(product.id))}
+                      >
+                        应用缓存到全部槽位
+                      </Button>
+                    </>
+                  )}
                   {product.id === 'crag' && catalog.data?.crag_pin ? (
                     <Button
                       className='h-11'

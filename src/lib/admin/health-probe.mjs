@@ -1051,7 +1051,7 @@ export function formatHealthSse(protocol, inbound, snapshot, cfg = DEFAULT_HEALT
 const HARD_UNAVAILABLE = new Set(['stopped', 'dead', 'error', 'disabled'])
 const AUTH_PARK_REASON_RE = /authentication_failed|invalid_grant|oauth_invalid_grant|oauth_revoked/i
 
-function isHealthProbeTarget(vm, now = Date.now()) {
+export function isHealthProbeTarget(vm, now = Date.now()) {
   if (!vm) return false
   const effective = mergeVmRuntime(vm)
   if (effective.schedulable === false) return false
@@ -1076,6 +1076,7 @@ function isHealthProbeTarget(vm, now = Date.now()) {
   }
   // Off-shift slots take no real traffic, probes included (a probe is a pinned real chat).
   if (!evaluateActiveHours(activeHoursOf(effective), now, effective.timezone).active) return false
+  if (effective.magpie_slot && effective.magpie_model) return true
   if (effective.claude) return vmHasClaudeCredential(effective)
   return !!(effective.has_token || effective.has_refresh)
 }

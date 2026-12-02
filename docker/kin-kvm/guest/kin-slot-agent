@@ -641,7 +641,10 @@ class SlotAgentService:
 
     def _op_sync_file(self, params: dict[str, Any]) -> dict[str, Any]:
         target = params.get("target")
-        if target not in ("credentials", "kernel_config", "worker_config", "managed_preset", "claude_profile"):
+        if target not in (
+            "credentials", "kernel_config", "worker_config", "managed_preset", "claude_profile",
+            "adapter_gateway_key", "adapter_admin_key", "adapter_web_key", "agy_home_credentials",
+        ):
             raise RpcError("invalid_params", f"unsupported sync_file target: {target!r}")
         raw, sha256_hex = decode_and_verify_payload(params.get("content_b64"), params.get("sha256"))
 
@@ -685,7 +688,36 @@ class SlotAgentService:
                 "bytes": len(raw),
             }
 
-        if target == "credentials":
+        if target in ("adapter_gateway_key", "adapter_admin_key", "adapter_web_key"):
+            key_value = raw[:-1] if raw.endswith(b"\n") else raw
+            if len(key_value) == 0 or len(key_value) > MAX_ADAPTER_KEY_BYTES or any(byte < 0x21 or byte > 0x7e for byte in key_value):
+                raise RpcError("invalid_params", "adapter key must be 1..4096 printable ASCII bytes")
+            adapter_name = {
+                "adapter_gateway_key": "gateway.key",
+                "adapter_admin_key": "admin.key",
+                "adapter_web_key": "web.key",
+            }[target]
+            dir_fd = open_dir_nofollow(self.cfg.run_dir, ("adapter",), create_sub=True, mode=0o700)
+            filename = adapter_name
+            dest_path = self.cfg.run_dir / "adapter" / filename
+            mode, uid, gid = 0o600, self.cfg.kincli_uid, self.cfg.kincli_gid
+        elif target == "agy_home_credentials":
+            if len(raw) == 0 or len(raw) > MAX_AGY_HOME_CREDENTIALS_BYTES or b"\x00" in raw:
+                raise RpcError("invalid_params", "AgY home credentials must be 1..262144 bytes without NUL")
+            if self.cfg.claude_dir is not None:
+                try:
+                    home_dir = self.cfg.claude_dir.parent.relative_to(self.cfg.state_dir).parts
+                except ValueError as exc:
+                    raise RpcError("unsafe_path", "AgY home credential target is outside slot state") from exc
+            else:
+                home_dir = ("home",)
+            dir_fd = open_dir_nofollow(
+                self.cfg.state_dir, (*home_dir, ".gemini", "antigravity-cli"), create_sub=True, mode=0o700
+            )
+            filename = "antigravity-oauth-token"
+            dest_path = self.cfg.state_dir.joinpath(*home_dir, ".gemini", "antigravity-cli", filename)
+            mode, uid, gid = 0o600, self.cfg.kincli_uid, self.cfg.kincli_gid
+        elif target == "credentials":
             if self.cfg.claude_dir is not None:
                 claude_dir = self.cfg.claude_dir
                 dir_fd = self._open_state_subdir(claude_dir, mode=0o700)

@@ -11636,12 +11636,6 @@ class Host:
         if not isinstance(identifier, str) or identifier not in self.environments:
             raise Failure(404)
         env = self.environments[identifier]
-        if body.get("proxy_id") != env["proxy_id"]:
-            raise Failure(409)
-        proxy_url = body.get("proxy_url")
-        proxy_config(proxy_url)
-        verify_proxy_sha256(body, proxy_url)
-        self._observe_egress_ip(env, body)
         model = body.get("model")
         request_id = body.get("request_id")
         infer_body = body.get("body")
@@ -11669,6 +11663,7 @@ class Host:
             proxy_url = body.get("proxy_url")
             proxy_config(proxy_url)
             verify_proxy_sha256(body, proxy_url)
+            self._observe_egress_ip(env, body)
             egress_options = normalize_egress_options(body.get("egress_options"))
         if (
             not isinstance(model, str)
@@ -12723,6 +12718,12 @@ class ControlHandler(BaseHTTPRequestHandler):
                 payload["message"] = error.message
             if error.stage in AUTH_FAILURE_STAGES:
                 payload["stage"] = error.stage
+            if error.retry_after_ms is not None:
+                payload["retry_after_ms"] = error.retry_after_ms
+            if error.upstream_reason:
+                payload["upstream_reason"] = error.upstream_reason
+            if error.content_rejected:
+                payload["content_rejected"] = True
             if operation == "usage-probe":
                 payload["ok"] = False
                 payload["error"] = error.message or error.code or "usage_probe_failed"

@@ -25,8 +25,17 @@ const SHA256_RE = /^[a-f0-9]{64}$/
 const SAFE_PRESET_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.json$/
 const SAFE_REL_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
 const RESERVED_PUBLISH_NAMES = new Set(['sync-pending', 'managed', 'lock'])
-const SYNC_TARGETS = new Set(['credentials', 'kernel_config', 'worker_config', 'managed_preset', 'claude_profile'])
-const DEFAULT_SLOT_SYNC_TARGETS = Object.freeze(['kernel_config', 'worker_config', 'credentials', 'managed_preset'])
+const DEFAULT_SLOT_SYNC_TARGETS = Object.freeze([
+  'adapter_gateway_key',
+  'adapter_admin_key',
+  'adapter_web_key',
+  'agy_home_credentials',
+  'kernel_config',
+  'worker_config',
+  'credentials',
+  'managed_preset',
+])
+const SYNC_TARGETS = new Set([...DEFAULT_SLOT_SYNC_TARGETS, 'claude_profile'])
 const PUBLISH_SCOPES = new Set(['license', 'host'])
 const MUTATE_SCOPES = new Set(['license', 'host', 'all'])
 

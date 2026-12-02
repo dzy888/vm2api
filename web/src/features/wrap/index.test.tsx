@@ -30,6 +30,7 @@ const state = vi.hoisted(() => ({
   hostError: false,
   hostEnabled: false,
   hostInterval: undefined as number | false | undefined,
+  cragSelf: false,
   cragPin: undefined as { tag: string; label?: string } | null | undefined,
   versions: undefined as
     { 'cli-node': string[]; crag: string[]; craggemini?: string[] } | undefined,
@@ -203,6 +204,7 @@ beforeEach(() => {
   state.hostError = false
   state.hostEnabled = false
   state.hostInterval = undefined
+  state.cragSelf = false
   state.cragPin = { tag: 'payload-2026.11.21-crag-3.1.12' }
   state.versions = undefined
   state.values = []
@@ -666,6 +668,14 @@ describe('CRAG runtime on the kernel page', () => {
 })
 
 describe('one-click CRAG upgrade to the pinned payload', () => {
+  it('names the local Claude self kernel and hides remote pull controls', () => {
+    state.cragSelf = true
+    const html = render(cragVm)
+    expect(html).toContain('自研 Claude 内核')
+    expect(html).toContain('随宿主部署')
+    expect(html).not.toContain('undefined')
+  })
+
   const cragVm = {
     id: 'slot-a',
     resolved_dataplane: 'crag',

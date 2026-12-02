@@ -555,6 +555,18 @@ function classifyUpstreamResultRaw(
   const reset = resetFromHeaders(result.headers, now)
 
   const hay = `${code} ${message} ${workerCode}`
+  if (result.magpie_slot && status === 401) {
+    const cooldownMs = magpieAuthFailureTracker.record(result.magpie_slot, now)
+    return {
+      scope: 'slot',
+      action: 'continue-and-cooldown',
+      reason: 'magpie_auth_failed',
+      detail: { upstream_code: code || workerCode || null },
+      cooldownUntil: now + cooldownMs,
+      retrySameAccount: false,
+      circuit: false,
+    }
+  }
   // Both are host-capacity answers given before any upstream execution. usage_unverified is the
   // transient one (an entitlement republish or a slot sync racing this admission), so stopping the
   // whole request on it turned a sub-second window into a client-visible 403. Another slot answers.

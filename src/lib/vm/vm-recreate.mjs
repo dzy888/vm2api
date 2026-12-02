@@ -372,7 +372,7 @@ export function recreateVmFiles(projectRoot, prev, { mode = 'traits', ...runtime
     ? null
     : assignComputerFingerprint(projectRoot, prev, {
         taken: takenFingerprintKeys(listVms(projectRoot), { exceptId: prev.id }),
-        computerId: isManagedMagpieVm(prev) ? 'magpie-' + randomUUID() : undefined,
+        computerId: isManagedMagpieVm(prev) ? 'magpie-' + crypto.randomUUID() : undefined,
       })
   const vm = buildRecreatedVmRecord(prev, generated, { mode: keep ? 'keep' : 'traits' })
   if (!keep) {

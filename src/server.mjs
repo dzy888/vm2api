@@ -92,7 +92,7 @@ import {
 } from './lib/vm/crag-zombie-guard.mjs'
 import { kernelFaults, rustKernelHealth, triggerRustKernelSlotReset } from './lib/transport/rust-kernel-client.mjs'
 import { recycleStaleCodexKernels } from './lib/transport/codex-kernel-supervisor.mjs'
-import { slotExec } from './lib/vm/slot-runtime.mjs'
+import { slotExec, startSlotReady, stopSlot, reloadSlotReady } from './lib/vm/slot-runtime.mjs'
 import { fillVmTimezoneFromExit } from './lib/vm/proxy-timezone.mjs'
 import { releaseKernelInstallSafetyHold, resumePendingKernelInstalls } from './lib/vm/kernel-install.mjs'
 import { createUsageProbeMonitor, normalizeUsageProbeConfig } from './lib/oauth/usage-probe-monitor.mjs'
@@ -153,7 +153,8 @@ import {
 } from './lib/vm/vm-registry.mjs'
 import { createCragSubscription } from './lib/vm/crag-subscription.mjs'
 import { configureManagedMagpieEgress } from './lib/vm/magpie-egress.mjs'
-import { reloadManagedMagpie } from './lib/vm/magpie-managed.mjs'
+import { managedMagpieLoginPlan, managedMagpieLoginPin } from './lib/vm/magpie-managed-login.mjs'
+import { reloadManagedMagpie, readManagedMagpieWebURL } from './lib/vm/magpie-managed.mjs'
 import { startMagpieEgressMonitor, stopMagpieEgressMonitor } from './lib/vm/magpie-egress-monitor.mjs'
 import { isManagedMagpieVm } from './lib/vm/vm-kind.mjs'
 import { probeManagedMagpieEgress } from './lib/vm/magpie-egress.mjs'
@@ -246,7 +247,7 @@ import { countTokensEnabled, handleUserCountTokens, handleUserUsage } from './li
 import { createKeySelfHandler, KEY_SELF_PATHS } from './lib/protocol/key-self.mjs'
 import { createPanelHandler, syncInstalledKernels } from './lib/admin/panel-routes.mjs'
 import { IntegrationTokenStore } from './lib/admin/integration-tokens.mjs'
-import { createIntegrationHandler } from './lib/admin/integration-routes.mjs'
+import { createIntegrationHandler, INTEGRATION_DELEGATED } from './lib/admin/integration-routes.mjs'
 import { AfoBackendModeStore } from './lib/afo/backend-mode.mjs'
 import { SupplierTagStore } from './lib/afo/supplier-tags.mjs'
 import {
@@ -2001,6 +2002,8 @@ const geminiScheduler = createGeminiScheduler({
   groupsRepo: { rateMultiplier: (id) => groupsRepo.rateMultiplier(id) },
   geminiOwnersRepo: geminiOwnersProxy,
   slotPrefs: geminiSlotPrefs,
+  getMagpieSlotsService: () => magpieSlotsService,
+  projectRoot: cfg.paths.project,
   inferenceEvidence: createGeminiInferenceEvidence({
     settingsRepo: {
       get: (key, fallback) => new SettingsRepo().get(key, fallback),
@@ -2131,8 +2134,30 @@ apiScheduler?.setSchedulerRuntime?.(schedulerRuntime)
 const integrationTokenStore = new IntegrationTokenStore()
 const afoBackendModeStore = new AfoBackendModeStore()
 const supplierTagStore = new SupplierTagStore()
+async function runManagedVmRecordAction(vm, action, body = {}) {
+  const pathname = `/api/panel/vms/${encodeURIComponent(vm.id)}${action === 'remove' ? '' : '/reset'}`
+  const req = Readable.from(action === 'remove' ? [] : [Buffer.from(JSON.stringify(body))])
+  req.method = action === 'remove' ? 'DELETE' : 'POST'
+  req.url = pathname
+  req.headers = {}
+  req[INTEGRATION_DELEGATED] = true
+  let result
+  const res = {
+    req,
+    statusCode: 200,
+    writeHead(status) { this.statusCode = status },
+    end(data) { result = JSON.parse(String(data)) },
+  }
+  await handlePanel(req, res, new URL(pathname, 'http://127.0.0.1'))
+  if (!result || res.statusCode >= 400 || result.ok === false) {
+    throw Object.assign(new Error(result?.error?.message || '托管 VM 操作失败'), {
+      code: result?.error?.code || 'managed_magpie_action_failed',
+      status: res.statusCode >= 400 ? res.statusCode : 503,
+    })
+  }
+  return result
+}
 const handlePanel = createPanelHandler({
-  getMagpieSlotsService: () => magpieSlotsService,
   removeManagedMagpieVm: async (vm) => {
     if (!vm?.id || !(vm.managed === true || vm.magpie_managed === true)) {
       throw Object.assign(new Error('托管 Magpie VM 不存在'), { code: 'managed_magpie_vm_not_found', status: 404 })

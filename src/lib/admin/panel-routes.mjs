@@ -990,10 +990,8 @@ export function createPanelHandler(ctx) {
     terminal: ctx.geminiTerminal,
     cragSubscription: ctx.geminiCragSubscription,
     geminiOwnersRepo: ctx.geminiOwnersRepo || null,
-    projectRoot: ctx.paths?.project || process.cwd(),
     geminiSlotPrefs: ctx.geminiSlotPrefs || null,
     getMagpieSlotsService: ctx.getMagpieSlotsService || (() => ctx.magpieSlotsService),
-    onMagpieGeminiEnvironmentReady: ctx.onMagpieGeminiEnvironmentReady,
     geminiScheduler: ctx.geminiScheduler || null,
     panelUsers: ctx.panelUsers || null,
     requestLog: ctx.requestLog || null,
@@ -1005,7 +1003,7 @@ export function createPanelHandler(ctx) {
     lifecycleTracker,
     ...(typeof ctx.callGeminiHost === 'function' ? { callHost: ctx.callGeminiHost } : {}),
     billingReady: Boolean(ctx.requestLog),
-    projectRoot: ctx.cfg?.paths?.project || undefined,
+    projectRoot: ctx.cfg?.paths?.project || ctx.paths?.project || process.cwd(),
     publicBaseUrl: ctx.cfg?.base_url || null,
     testChatLoopback: () =>
       ctx.cfg?.api_key
@@ -2438,6 +2436,732 @@ export function createPanelHandler(ctx) {
     }
     notifySchedulerTelemetry()
     return { ok: true, applied, publicEngineRuntime }
+  }
+
+  async function createMagpieVmFromBody(body, identity, options = {}) {
+    const existing = listVms(cfg.paths.project)
+    // Usage, billing and account rows stay keyed by a deleted VM's id; handing that
+    // id to a new slot makes it show the old account and spend. Auto-numbering skips them.
+    const historic = (accountQuota?.snapshot?.().accounts || []).flatMap((a) => [
+      { id: a.vm_id },
+      { id: a.account_id },
+    ])
+    const idx = nextNumericIndex([...existing, ...historic])
+    const rawId = body.id || 'vm-' + padVm(idx)
+    const id = String(rawId).replace(/[^a-zA-Z0-9_-]/g, '')
+    if (!isValidVmId(id)) throw Object.assign(new Error({ ok: false, error: { message: 'invalid id' } }.error?.message || 'VM 创建失败'), { status: 400, body: { ok: false, error: { message: 'invalid id' } } })
+    const vmsDir = path.join(cfg.paths.project, 'vms')
+    fs.mkdirSync(vmsDir, { recursive: true })
+    const vmPath = path.join(vmsDir, id + '.json')
+    if (fs.existsSync(vmPath)) {
+      throw Object.assign(new Error({ ok: false, error: { message: 'vm id exists' } }.error?.message || 'VM 创建失败'), { status: 409, body: { ok: false, error: { message: 'vm id exists' } } })
+    }
+    const ident = identity
+    if (ident.role === 'user') {
+      const ownerId = normalizeOwnerId(options.panelUserId)
+      const quota = clampVmCreateQuota(panelUsers.getById(ownerId)?.vm_create_quota, 0)
+      const used = countUserCreatedVms(existing, ownerId)
+      if (!ownerId || quota <= 0 || used >= quota) {
+        throw Object.assign(new Error({
+          ok: false,
+          error: { code: 'vm_create_quota_exceeded', message: '自建虚拟机数量已达上限' },
+        }.error?.message || 'VM 创建失败'), { status: 403, body: {
+          ok: false,
+          error: { code: 'vm_create_quota_exceeded', message: '自建虚拟机数量已达上限' },
+        } })
+      }
+    }
+    const startNow = body.start !== false && body.status !== 'stopped'
+    const magpieIntent = body.kernel === 'magpie' && [true, false].includes(body.managed)
+    const managedMagpieIntent = magpieIntent && body.managed === true
+    const managedKvmCreate = managedMagpieIntent && body.runtime_type === 'kvm'
+    const wantKernel = magpieIntent ? 'magpie' : normalizeOsKernel(body.os_kernel || body.kernel) || kernelForIndex(idx)
+    const cragDebian13Create = !managedKvmCreate && isCragDebian13Kernel(wantKernel)
+    let nodeId = body.node_id ? String(body.node_id) : null
+    const kindProbe = {}
+    stampVmKind(kindProbe, body)
+    const codexCreate = isCodexVm(kindProbe)
+    if (codexCreate && cragDebian13Create) {
+      throw Object.assign(new Error({
+        ok: false,
+        error: { code: 'invalid_create_dataplane', message: 'crag-debian13 仅支持 Anthropic CRAG 槽位' },
+      }.error?.message || 'VM 创建失败'), { status: 400, body: {
+        ok: false,
+        error: { code: 'invalid_create_dataplane', message: 'crag-debian13 仅支持 Anthropic CRAG 槽位' },
+      } })
+    }
+    if (Object.hasOwn(body, 'dataplane') && (codexCreate || !['wrap', 'crag'].includes(body.dataplane))) {
+      throw Object.assign(new Error({
+        ok: false,
+        error: { code: 'invalid_create_dataplane', message: '仅 Anthropic 支持选择 cli-node 或 CRAG 推理内核' },
+      }.error?.message || 'VM 创建失败'), { status: 400, body: {
+        ok: false,
+        error: { code: 'invalid_create_dataplane', message: '仅 Anthropic 支持选择 cli-node 或 CRAG 推理内核' },
+      } })
+    }
+    const effectiveDataplane = !codexCreate ? (cragDebian13Create ? 'crag' : (body.dataplane ?? 'wrap')) : undefined
+    const selectedCrag = !codexCreate && effectiveDataplane === 'crag'
+    const unsupportedCrag = () => {
+      throw Object.assign(new Error('此机器不支持 CRAG，只安装标准内核'), { status: 409, body: { ok: false, error: { code: 'crag_v2_unsupported_placement', message: '此机器不支持 CRAG，只安装标准内核' } } })
+    }
+    const vmDefaults = normalizeVmConfig(ctx.routingConfig?.vm)
+    const requestedRuntime =
+      typeof body.runtime_type === 'string' ? body.runtime_type.trim().toLowerCase() : body.runtime_type
+    const magpieCreate = body.kernel === 'magpie' && [true, false].includes(body.managed) && ['docker', 'kvm'].includes(requestedRuntime)
+    const managedMagpieCreate = magpieCreate && body.managed === true
+    const magpieAccount = String(body.magpie_account || body.account || '').trim()
+    const magpieBackend = String(body.magpie_backend || body.backend || body.magpie_provider || body.provider || 'claude').trim()
+    const magpieProvider = String(body.magpie_provider || body.provider || body.magpie_backend || body.backend || 'claude').trim()
+    const magpieModel = String(body.magpie_model || body.model || '').trim()
+    if (magpieIntent && (!magpieCreate || ident.role !== 'admin')) {
+      throw Object.assign(new Error({
+        ok: false,
+        error: { code: 'invalid_magpie_runtime', message: 'Magpie 槽仅允许管理员创建，并须使用标准 runtime_type 和 managed 布尔值' },
+      }.error?.message || 'VM 创建失败'), { status: 400, body: {
+        ok: false,
+        error: { code: 'invalid_magpie_runtime', message: 'Magpie 槽仅允许管理员创建，并须使用标准 runtime_type 和 managed 布尔值' },
+      } })
+    }
+    const magpieModelPrefix = magpieBackend === 'agy-cli' ? 'agy-cli' : 'claude'
+    if (
+      magpieCreate &&
+      (!['claude', 'agy-cli'].includes(magpieBackend) ||
+        !/^[!-~]{1,256}$/.test(magpieAccount) ||
+        !new RegExp(`^${magpieModelPrefix}\\/[A-Za-z0-9._-]+$`).test(magpieModel) ||
+        magpieModel.length > 135 ||
+        id.length > 64 ||
+        MAGPIE_RESERVED_SLOT_IDS.has(id))
+    ) {
+      throw Object.assign(new Error({
+        ok: false,
+        error: { code: 'invalid_magpie_slot', message: `托管槽需要 magpie_account 和 ${magpieModelPrefix}/ 模型` },
+      }.error?.message || 'VM 创建失败'), { status: 400, body: {
+        ok: false,
+        error: { code: 'invalid_magpie_slot', message: `托管槽需要 magpie_account 和 ${magpieModelPrefix}/ 模型` },
+      } })
+    }
+    if (managedMagpieCreate && (nodeId || codexCreate || selectedCrag || body.placement === 'auto')) {
+      throw Object.assign(new Error({
+        ok: false,
+        error: { code: 'magpie_placement_unsupported', message: '托管 Magpie 槽需要显式本机放置' },
+      }.error?.message || 'VM 创建失败'), { status: 400, body: {
+        ok: false,
+        error: { code: 'magpie_placement_unsupported', message: '托管 Magpie 槽需要显式本机放置' },
+      } })
+    }
+    let runtime
+    if (magpieCreate) {
+      if (body.hypervisor != null && !['docker', 'kvm'].includes(body.hypervisor)) {
+        throw Object.assign(new Error('Magpie hypervisor 必须是 docker 或 kvm'), { status: 400, code: 'invalid_magpie_hypervisor' })
+      }
+      if (body.hypervisor && body.hypervisor !== requestedRuntime) {
+        throw Object.assign(new Error('runtime_type 必须与 hypervisor 一致'), { status: 400, code: 'invalid_magpie_hypervisor' })
+      }
+      runtime = requestedRuntime
+    } else if (requestedRuntime == null || requestedRuntime === '') {
+      runtime = vmDefaults.default_runtime
+    } else {
+      const kind = String(requestedRuntime).trim().toLowerCase()
+      if (kind !== 'docker' && kind !== 'kvm') {
+        throw Object.assign(new Error({
+          ok: false,
+          error: {
+            type: 'invalid_request_error',
+            code: 'invalid_runtime_type',
+            message: 'runtime_type 必须是 docker 或 kvm',
+          },
+        }.error?.message || 'VM 创建失败'), { status: 400, body: {
+          ok: false,
+          error: {
+            type: 'invalid_request_error',
+            code: 'invalid_runtime_type',
+            message: 'runtime_type 必须是 docker 或 kvm',
+          },
+        } })
+      }
+      runtime = kind
+    }
+    let machine
+    try {
+      machine = resolveMachineSpec({ config: vmDefaults, overrides: body.machine, runtime })
+    } catch (error) {
+      if (error?.status === 400 || error?.code === 'invalid_machine') {
+        throw Object.assign(new Error({
+          ok: false,
+          error: { type: 'invalid_request_error', code: 'invalid_machine', message: error.message },
+        }.error?.message || 'VM 创建失败'), { status: 400, body: {
+          ok: false,
+          error: { type: 'invalid_request_error', code: 'invalid_machine', message: error.message },
+        } })
+      }
+      throw error
+    }
+    // No node named: auto placement may still pick one by memory/load headroom.
+    // Only for admin Docker creates whose exit is not pinned to this host.
+    let placement = null
+    let releasePlacement = () => {}
+    const placementPolicy = normalizeAutoPlacement(ctx.routingConfig?.cluster?.auto_placement)
+    const wanted = requestedPlacement(body, placementPolicy)
+    const exitPinsHost = typeof body.proxy_id === 'string' && isLocalEgressId(body.proxy_id.trim())
+    const localCragSupported = process.platform === 'linux' && cragTargetArch(cfg.paths.project) === 'amd64'
+    const cragCapableNodes = new Set()
+    if (
+      !managedMagpieCreate &&
+      wanted.mode === 'auto' &&
+      ident.role === 'admin' &&
+      runtime !== RUNTIME_KVM &&
+      !exitPinsHost
+    ) {
+      const picked = await (ctx.pickPlacement || pickPlacement)({
+        vm: { ...kindProbe, machine },
+        vms: existing,
+        routing: ctx.routingConfig,
+        policy:
+          selectedCrag && !localCragSupported ? { ...placementPolicy, include_local: false } : placementPolicy,
+        nodes: clusterNodesOf(ctx),
+        localHost: (ctx.readLocalHost || readLocalHost)(),
+        preflight: async (id) => {
+          const checked = await preflightNode(id, { kernel: wantKernel, runtime })
+          const supported =
+            !isNativeNodeVm({ node_id: id }) && checked.checks.some((check) => check.id === 'arch' && check.ok)
+          if (checked.ok && supported) cragCapableNodes.add(id)
+          if (selectedCrag && checked.ok && !supported) {
+            return {
+              ...checked,
+              ok: false,
+              checks: [...checked.checks, { id: 'crag', ok: false, level: 'error', message: '此机器不支持 CRAG' }],
+            }
+          }
+          return checked
+        },
+      })
+      if (picked.error) {
+        throw Object.assign(new Error(picked.error.message || 'placement failed'), { status: picked.error.status, body: {
+          ok: false,
+          error: { code: picked.error.code, message: picked.error.message, placement: picked.error.report },
+        } })
+      }
+      placement = picked.report
+      releasePlacement = picked.release || releasePlacement
+      nodeId = picked.node_id || null
+    }
+    if (nodeId && !placement) {
+      if (ident.role !== 'admin') {
+        throw Object.assign(new Error({
+          ok: false,
+          error: { code: 'placement_forbidden', message: '只有管理员可以把虚拟机放到集群节点' },
+        }.error?.message || 'VM 创建失败'), { status: 403, body: {
+          ok: false,
+          error: { code: 'placement_forbidden', message: '只有管理员可以把虚拟机放到集群节点' },
+        } })
+      }
+      const native = isNativeNodeVm({ node_id: nodeId })
+      if (selectedCrag && native) return unsupportedCrag()
+      if (codexCreate && !slotHost({ ...kindProbe, node_id: nodeId }).supports('codex')) {
+        throw Object.assign(new Error({
+          ok: false,
+          error: { code: 'remote_unsupported', message: '集群节点上的虚拟机暂不支持此操作' },
+        }.error?.message || 'VM 创建失败'), { status: 400, body: {
+          ok: false,
+          error: { code: 'remote_unsupported', message: '集群节点上的虚拟机暂不支持此操作' },
+        } })
+      }
+      let preflight
+      try {
+        preflight = await preflightNode(nodeId, { kernel: wantKernel, runtime })
+      } catch (e) {
+        throw Object.assign(new Error(String(e?.message || e)), { status: e?.status || 500, body: {
+          ok: false,
+          error: { code: e?.code || 'placement_failed', message: String(e?.message || e) },
+        } })
+      }
+      const arch = preflight.checks.find((check) => check.id === 'arch')
+      if (selectedCrag && arch && !arch.ok) return unsupportedCrag()
+      if (!native && arch?.ok) cragCapableNodes.add(nodeId)
+      if (!preflight.ok) {
+        throw Object.assign(new Error({
+          ok: false,
+          error: {
+            code: 'placement_preflight_failed',
+            message: '目标节点预检未通过',
+            checks: preflight.checks,
+          },
+        }.error?.message || 'VM 创建失败'), { status: 409, body: {
+          ok: false,
+          error: {
+            code: 'placement_preflight_failed',
+            message: '目标节点预检未通过',
+            checks: preflight.checks,
+          },
+        } })
+      }
+    }
+    const cragSupported = nodeId ? cragCapableNodes.has(nodeId) : localCragSupported
+    if (selectedCrag && !cragSupported) {
+      releasePlacement()
+      return unsupportedCrag()
+    }
+    const preinstallBoth = !managedMagpieCreate && !codexCreate && cragSupported
+    // An explicit exit (e.g. local egress for a node: that VPS's own route) replaces auto-allocation.
+    let pickedProxyId = typeof body.proxy_id === 'string' ? body.proxy_id.trim() : ''
+    if (managedMagpieCreate && (!pickedProxyId || isLocalEgressId(pickedProxyId))) {
+      throw Object.assign(new Error({
+        ok: false,
+        error: { code: 'proxy_required', message: '托管 Magpie 槽需要独立 SOCKS5 出口' },
+      }.error?.message || 'VM 创建失败'), { status: 409, body: {
+        ok: false,
+        error: { code: 'proxy_required', message: '托管 Magpie 槽需要独立 SOCKS5 出口' },
+      } })
+    }
+    if (pickedProxyId && isLocalEgressId(pickedProxyId)) {
+      // Local egress is per VPS: a generic pick resolves to the target machine's own row.
+      const resolved = proxyPool.resolveLocalTarget(pickedProxyId, nodeId || null)
+      if (!resolved.ok) {
+        throw Object.assign(new Error({
+          ok: false,
+          error: { code: resolved.error, message: LOCAL_PROXY_MISMATCH_MESSAGE },
+        }.error?.message || 'VM 创建失败'), { status: 409, body: {
+          ok: false,
+          error: { code: resolved.error, message: LOCAL_PROXY_MISMATCH_MESSAGE },
+        } })
+      }
+      pickedProxyId = resolved.id
+    }
+    if (pickedProxyId) {
+      const row = proxyPool.snapshot().proxies.find((proxy) => proxy.id === pickedProxyId)
+      const owner = ident.role === 'user' ? normalizeOwnerId(options.panelUserId) : null
+      if (!row || !canBindProxyToVm(row, { owner_user_id: owner }, { role: ident.role })) {
+        throw Object.assign(new Error({
+          ok: false,
+          error: { code: 'proxy_not_found', message: '所选出口不存在或不能绑到此槽位' },
+        }.error?.message || 'VM 创建失败'), { status: 404, body: {
+          ok: false,
+          error: { code: 'proxy_not_found', message: '所选出口不存在或不能绑到此槽位' },
+        } })
+      }
+      if (managedMagpieCreate && (row.scheme === 'http' || row.kind === 'http')) {
+        throw Object.assign(new Error({
+          ok: false,
+          error: { code: 'proxy_required', message: '托管 Magpie 槽需要独立 SOCKS5 出口' },
+        }.error?.message || 'VM 创建失败'), { status: 409, body: {
+          ok: false,
+          error: { code: 'proxy_required', message: '托管 Magpie 槽需要独立 SOCKS5 出口' },
+        } })
+      }
+      const used = Array.isArray(row.bound_vm_ids) ? row.bound_vm_ids.length : 0
+      if (!row.enabled || row.status === 'dead' || row.blocked_reason || used >= (row.bind_limit || 5)) {
+        throw Object.assign(new Error({
+          ok: false,
+          error: { code: 'proxy_unavailable', message: '所选出口已失效或已绑满' },
+        }.error?.message || 'VM 创建失败'), { status: 409, body: {
+          ok: false,
+          error: { code: 'proxy_unavailable', message: '所选出口已失效或已绑满' },
+        } })
+      }
+    }
+    if (runtime === RUNTIME_KVM && !nodeId) {
+      const probe = typeof ctx.probeLocalKvm === 'function' ? ctx.probeLocalKvm : probeLocalKvm
+      const kvm = await probe({ routing: ctx.routingConfig })
+      if (!kvm?.ok) {
+        throw Object.assign(new Error({
+          ok: false,
+          error: { code: 'kvm_unavailable', message: kvm?.error || '本机 KVM 不可用' },
+        }.error?.message || 'VM 创建失败'), { status: 409, body: {
+          ok: false,
+          error: { code: 'kvm_unavailable', message: kvm?.error || '本机 KVM 不可用' },
+        } })
+      }
+    }
+    const requestedTimezone = managedMagpieCreate ? null : validTimezone(body.timezone)
+    const requestedLocale = body.locale == null || body.locale === '' ? STANDARD_LOCALE : String(body.locale)
+    if (!SLOT_LOCALES.includes(requestedLocale)) {
+      throw Object.assign(new Error({
+        ok: false,
+        error: { code: 'invalid_locale', message: `语言必须是 ${SLOT_LOCALES.join('、')}` },
+      }.error?.message || 'VM 创建失败'), { status: 400, body: {
+        ok: false,
+        error: { code: 'invalid_locale', message: `语言必须是 ${SLOT_LOCALES.join('、')}` },
+      } })
+    }
+    let displayLabel = padVm(idx)
+    if (body.name != null && String(body.name).trim() !== '') {
+      const parsedName = parseVmDisplayName(body.name)
+      if (!parsedName.ok) {
+        throw Object.assign(new Error({
+          ok: false,
+          error: {
+            type: 'invalid_request_error',
+            code: 'invalid_name',
+            message: parsedName.error,
+            param: 'name',
+          },
+        }.error?.message || 'VM 创建失败'), { status: 400, body: {
+          ok: false,
+          error: {
+            type: 'invalid_request_error',
+            code: 'invalid_name',
+            message: parsedName.error,
+            param: 'name',
+          },
+        } })
+      }
+      displayLabel = parsedName.value
+    }
+    let generated
+    try {
+      generated = assignComputerFingerprint(
+        cfg.paths.project,
+        {
+          id,
+          kernel: wantKernel,
+          timezone: requestedTimezone,
+          locale: requestedLocale,
+          runtime: { type: runtime },
+        },
+        { taken: takenFingerprintKeys(existing) },
+      )
+    } catch (e) {
+      throw Object.assign(new Error({
+        ok: false,
+        error: {
+          code: e.code || 'computer_create_failed',
+          message: String(e.message || e),
+        },
+      }.error?.message || 'VM 创建失败'), { status: 400, body: {
+        ok: false,
+        error: {
+          code: e.code || 'computer_create_failed',
+          message: String(e.message || e),
+        },
+      } })
+    }
+    const vm = {
+      id,
+      name: displayLabel,
+      status: startNow ? 'running' : body.status || 'stopped',
+      kernel: wantKernel,
+      timezone: requestedTimezone || null,
+      // Only an explicit zone is a pin. An empty zone stays unset so the
+      // next SOCKS5 bind can write the exit node's detected timezone.
+      timezone_source: requestedTimezone ? 'manual' : 'auto',
+      locale: generated.locale || STANDARD_LOCALE,
+      region: body.region || body.zone || null,
+      note: body.note || `${(OS_CATALOG[wantKernel] || {}).pretty || wantKernel} · Go slot worker`,
+      proxy: null,
+      policy: {
+        maxConcurrency: 0,
+        concurrencyOverride: false,
+        maxRpm: 0,
+        rpmOverride: false,
+        maxSessions: 0,
+        sessionsOverride: false,
+        weight: Math.max(1, Math.min(100, Number(body.weight ?? 1))),
+        inflight: 0,
+      },
+      claude: {},
+      fingerprint: applyGeneratedFingerprint({}, generated),
+      stats: {},
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+      schedulable: false,
+      schedule_disabled_reason: 'no_credential',
+      unschedulable: { reason: 'no_credential', detail: null, at: new Date().toISOString() },
+      proxy_cli_enabled: managedMagpieCreate || body.proxy_cli_enabled === true,
+      // Desktop companion: admin-only (the toggle routes are admin-only too) and docker-only.
+      ...(!managedMagpieCreate &&
+      !codexCreate &&
+      runtime !== RUNTIME_KVM &&
+      ident.role === 'admin' &&
+      body.desktop === true
+        ? { desktop: { enabled: true } }
+        : {}),
+      proxy_required: false,
+      seed_policy: standardSeedPolicy({}, { defaultEnabled: telemetryDefaultEnabled(ctx.routingConfig) }),
+      runtime: { type: runtime },
+      ...(magpieCreate
+        ? {
+            runtime_type: runtime,
+            kernel: 'magpie',
+            ...(body.os_kernel
+              ? { os_kernel: String(body.os_kernel).trim() === 'debian-13' ? 'debian-13' : normalizeOsKernel(body.os_kernel) || body.os_kernel }
+              : {}),
+            managed: managedMagpieCreate,
+            magpie_slot: id,
+            magpie_backend: magpieBackend,
+            magpie_provider: magpieProvider,
+            magpie_account: magpieAccount,
+            magpie_model: magpieModel,
+            magpie: { backend: magpieBackend, model: magpieModel, account: magpieAccount },
+            email: magpieAccount,
+            account_uuid: `magpie:${magpieAccount.toLowerCase()}`,
+            claude: { account_uuid: `magpie:${magpieAccount.toLowerCase()}` },
+            inference_engine: 'rust',
+            dataplane: 'wrap',
+            proxy_required: managedMagpieCreate,
+            ...(managedMagpieCreate ? { runtime: { ...managedMagpiePaths(cfg.paths.project, id).runtime, type: runtime } } : {}),
+          }
+        : {}),
+      machine,
+    }
+    if (ident.role === 'user') {
+      vm.owner_user_id = normalizeOwnerId(options.panelUserId)
+      vm.origin = VM_ORIGIN.userCreated
+    } else {
+      const explicitOwner = normalizeOwnerId(body.owner_user_id)
+      vm.owner_user_id = explicitOwner
+      vm.origin = explicitOwner ? VM_ORIGIN.userCreated : VM_ORIGIN.platform
+    }
+    if (nodeId) vm.node_id = nodeId
+    stampVmKind(vm, body)
+    if (!codexCreate) vm.dataplane = effectiveDataplane
+    if (selectedCrag) {
+      vm.crag_kernel_version = 'v2'
+      // Do not publish a running record before the selected CRAG has passed licensing.
+      vm.status = 'stopped'
+    }
+    const openaiPolicy = normalizeOpenAIQuotaPolicy(ctx.routingConfig?.codex?.quota)
+    const explicitConcurrency =
+      Object.prototype.hasOwnProperty.call(body, 'max_concurrency') ||
+      Object.prototype.hasOwnProperty.call(body, 'maxConcurrency')
+    const explicitRpm =
+      Object.prototype.hasOwnProperty.call(body, 'max_rpm') || Object.prototype.hasOwnProperty.call(body, 'maxRpm')
+    const explicitSessions = Object.prototype.hasOwnProperty.call(body, 'max_sessions')
+    const readField = (snake, camel) =>
+      Object.prototype.hasOwnProperty.call(body, snake) ? body[snake] : body[camel]
+    const hasField = (snake, camel) =>
+      Object.prototype.hasOwnProperty.call(body, snake) || Object.prototype.hasOwnProperty.call(body, camel)
+    const rawConcurrency = readField('max_concurrency', 'maxConcurrency')
+    const rawRpm = readField('max_rpm', 'maxRpm')
+    const rawSessions = body.max_sessions
+    const validInteger = (value, min, max) =>
+      typeof value === 'number' && Number.isFinite(value) && Number.isInteger(value) && value >= min && value <= max
+    const invalidCreate = (value, min, max) => value !== null && !validInteger(value, min, max)
+    if (isCodexVm(vm)) {
+      if (
+        (explicitConcurrency && invalidCreate(rawConcurrency, 1, 256)) ||
+        (explicitRpm && invalidCreate(rawRpm, 0, 1e6)) ||
+        (explicitSessions && invalidCreate(rawSessions, 0, 256))
+      ) {
+        throw Object.assign(new Error({
+          ok: false,
+          error: {
+            code: 'invalid_create_schedule',
+            message: 'OpenAI scheduling values must be finite integers in range',
+          },
+        }.error?.message || 'VM 创建失败'), { status: 400, body: {
+          ok: false,
+          error: {
+            code: 'invalid_create_schedule',
+            message: 'OpenAI scheduling values must be finite integers in range',
+          },
+        } })
+      }
+      vm.policy.maxConcurrency =
+        explicitConcurrency && rawConcurrency !== null ? rawConcurrency : openaiPolicy.max_concurrency
+      vm.policy.concurrencyOverride = explicitConcurrency && rawConcurrency !== null
+      vm.policy.maxRpm = explicitRpm && rawRpm !== null ? rawRpm : openaiPolicy.max_rpm
+      vm.policy.rpmOverride = explicitRpm && rawRpm !== null
+      vm.policy.maxSessions = explicitSessions && rawSessions !== null ? rawSessions : openaiPolicy.max_sessions
+      vm.policy.sessionsOverride = explicitSessions && rawSessions !== null
+    } else {
+      if (
+        (explicitConcurrency && invalidCreate(rawConcurrency, 0, 256)) ||
+        (explicitRpm && invalidCreate(rawRpm, 0, 1e6)) ||
+        explicitSessions
+      ) {
+        throw Object.assign(new Error({
+          ok: false,
+          error: {
+            code: 'invalid_create_schedule',
+            message: 'Claude scheduling values are invalid or unsupported',
+          },
+        }.error?.message || 'VM 创建失败'), { status: 400, body: {
+          ok: false,
+          error: {
+            code: 'invalid_create_schedule',
+            message: 'Claude scheduling values are invalid or unsupported',
+          },
+        } })
+      }
+      vm.policy.maxConcurrency = explicitConcurrency
+        ? rawConcurrency
+        : Number(ctx.routingConfig?.concurrency?.default_max_per_account ?? 2)
+      vm.policy.concurrencyOverride = explicitConcurrency
+      vm.policy.maxRpm = explicitRpm ? rawRpm : Number(ctx.routingConfig?.concurrency?.default_max_rpm ?? 0)
+      vm.policy.rpmOverride = explicitRpm
+    }
+    if (preinstallBoth) {
+      const project = cfg.paths.project
+      const missing = '请在「内核」页拉取可信内核包后重试。'
+      try {
+        preflightFreshClaudeKernels(project, vm)
+        if (nodeId) cragSlotPayload(project, { required: true })
+      } catch (error) {
+        releasePlacement()
+        throw Object.assign(new Error({
+          ok: false,
+          error: { code: error.code || 'kernel_package_missing', message: missing },
+        }.error?.message || 'VM 创建失败'), { status: 409, body: {
+          ok: false,
+          error: { code: error.code || 'kernel_package_missing', message: missing },
+        } })
+      }
+    }
+    if (magpieCreate) {
+      delete vm.seed_policy
+      vm.policy.allowed_models = [magpieModel]
+      vm.policy.maxConcurrency = explicitConcurrency ? vm.policy.maxConcurrency : 2
+      vm.policy.maxRpm = explicitRpm ? vm.policy.maxRpm : 15
+      if (managedMagpieCreate) {
+        try {
+          prepareMagpieIdentity(cfg.paths.project, vm, ensureSlotComputer(cfg.paths.project, vm))
+        } catch (error) {
+          releasePlacement()
+          throw Object.assign(new Error(String(error?.message || error)), {
+            status: 409,
+            body: { ok: false, error: { code: error?.code || 'magpie_identity_prepare_failed', message: String(error?.message || error) } },
+          })
+        }
+      }
+      const reserved = managedMagpieCreate ? await withVmLock(path.join(cfg.paths.project, 'vms', '.magpie-manifest-sync'), () => {
+        const owner = listVms(cfg.paths.project)
+          .map((item) => getVm(cfg.paths.project, item.id) || item)
+          .find((item) => magpieAccountOwner(item, magpieAccount))
+        if (owner) return { code: 'duplicate_magpie_account', message: `账号已绑定到槽位 ${owner.id}` }
+        if (fs.existsSync(vmPath)) return { code: 'magpie_slot_id_conflict', message: 'vm id exists' }
+        const { duplicates } = checkMagpieIdentity(cfg.paths.project, vm)
+        if (duplicates.length)
+          return { code: 'magpie_identity_conflict', message: '托管槽设备身份重复', duplicates }
+        const row = proxyPool.snapshot().proxies.find((proxy) => proxy.id === pickedProxyId)
+        if (!row || row.bound_vm_ids?.length) return { code: 'proxy_unavailable', message: '出口已被其他槽位绑定' }
+        const binding = proxyPool.bind(pickedProxyId, id, { exclusive: true })
+        if (!binding.ok) return { code: binding.error || 'proxy_bind_failed', message: '无法绑定出口' }
+        vm.proxy = proxyPool.getProxyForVm(id)
+        vm.proxy_sha256 = magpieProxyFingerprint(vm.proxy)
+        vm.egress_verified = false
+        try {
+          atomicWriteJson(vmPath, vm, { mode: 0o600 })
+        } catch (error) {
+          proxyPool.unbindVm(id)
+          throw error
+        }
+        return null
+      }) : null
+      if (reserved) throw Object.assign(new Error({ ok: false, error: reserved }.error?.message || 'VM 创建失败'), { status: 409, body: { ok: false, error: reserved } })
+      if (!managedMagpieCreate) atomicWriteJson(vmPath, vm, { mode: 0o600 })
+    } else {
+      atomicWriteJson(vmPath, vm, { mode: 0o600 })
+    }
+    // The record now books this slot's memory itself.
+    releasePlacement()
+    writeGuestMachineIdFile(cfg.paths.project, id, generated.guest_machine_id)
+    let allocated = null
+    let proxyError = null
+    const wantProxy = managedMagpieCreate || (!magpieCreate && (body.auto_allocate_proxy === true || startNow || !!pickedProxyId))
+    // px-local 没有 SOCKS URL，但它是合法出口；不要把它当成"未绑定"。
+    const hasExit = (v) => !!(v?.proxy?.url || isLocalEgressProxy(v?.proxy))
+    if (wantProxy && !hasExit(vm)) {
+      if (pickedProxyId) {
+        const bound = proxyPool.bind(pickedProxyId, id)
+        if (bound.ok) allocated = bound.proxy
+        else proxyError = bound.error || 'proxy_bind_failed'
+      } else {
+        try {
+          allocated = proxyPool.allocateForVm(id, {
+            ownerUserId: vm.owner_user_id || null,
+            role: ident.role,
+          })
+        } catch (e) {}
+      }
+      if (allocated) {
+        bindVmProxy(cfg.paths.project, id, proxyPool.getProxyForVm(id))
+        adoptVmProxyBinding(vm, getVm(cfg.paths.project, id))
+      }
+    }
+    // vm is written again below; carry the exit's zone so that write keeps it.
+    const zoned = await fillTimezoneFromExit(id)
+    if (zoned?.applied) {
+      vm.timezone = zoned.timezone
+      vm.timezone_source = 'proxy_geo'
+      if (vm.fingerprint && typeof vm.fingerprint === 'object') vm.fingerprint.timezone = zoned.timezone
+    }
+    let startError = null
+    try {
+      if (magpieCreate && !managedMagpieCreate) {
+        const savedExternal = patchVmRecord(cfg.paths.project, id, { runtime: { ...vm.runtime, type: runtime, worker_socket: body.runtime?.worker_socket || ctx.routingConfig?.magpie?.worker_socket, kernel_socket: body.runtime?.kernel_socket || ctx.routingConfig?.magpie?.worker_socket, worker_token_file: body.runtime?.worker_token_file || ctx.routingConfig?.magpie?.worker_token_file } })
+        if (!savedExternal?.runtime?.worker_socket || !savedExternal?.runtime?.worker_token_file) throw Object.assign(new Error('external Magpie worker socket and token file are required'), { code: 'magpie_runtime_config_missing', status: 400 })
+        Object.assign(vm, savedExternal)
+      }
+      seedFreshCliHome(cfg.paths.project, vm, {
+        routing: ctx.routingConfig,
+        preinstallBoth: preinstallBoth && !nodeId,
+      })
+      if (preinstallBoth && nodeId) await stageFreshClaudeKernels(vm, cfg.paths.project)
+    } catch (error) {
+      const code = /^[a-z0-9_]+$/i.test(error.code || '') ? error.code : 'vm_init_failed'
+      startError = `虚拟机初始化失败（${code}）`
+      patchVmRecord(cfg.paths.project, id, { status: 'error' })
+      markUnschedulable(cfg.paths.project, id, 'runtime_start_failed', { message: startError })
+    }
+    if (!startError && body.activate === true) {
+      try {
+        activateVmSlot(id)
+      } catch (e) {}
+    }
+    const createBindSubscription =
+      !options.apiKeyKind && ident.role === 'admin' && !!ident.user && options.bindSubscription === true
+    if (!startError && startNow && hasExit(vm)) {
+      let boot
+      try {
+        boot = await (ctx.startSlotReady || startSlotReady)(vm, cfg.paths.project, {
+          routing: ctx.routingConfig,
+          bindSubscription: createBindSubscription,
+        })
+      } catch (e) {
+        boot = { ok: false, error: String(e?.message || e) }
+      }
+      if (!boot.ok) {
+        const deferredCrag =
+          selectedCrag &&
+          (/^license_/.test(boot.code || '') ||
+            [
+              'slot_limit_reached',
+              'crag_subscription_unavailable',
+              'crag_subscription_authority_unavailable',
+            ].includes(boot.code || ''))
+        if (deferredCrag) {
+          patchVmRecord(cfg.paths.project, id, { status: 'stopped' })
+          startError = boot.error || '已创建 CRAG 槽位，当前暂未启动'
+        } else {
+          // Slot JSON is already on disk. 500 here makes the console treat
+          // create as a no-op, so the new row never refetches into the list.
+          patchVmRecord(cfg.paths.project, id, { status: 'error' })
+          markUnschedulable(cfg.paths.project, id, 'runtime_start_failed', {
+            message: String(boot.error || 'runtime start failed').slice(0, 240),
+          })
+          startError = boot.error || 'runtime start failed'
+        }
+      } else {
+        patchVmRecord(cfg.paths.project, id, {
+          status: 'running',
+          ...(managedMagpieCreate && boot.docker?.runtime ? { runtime: boot.docker.runtime } : {}),
+        })
+      }
+    } else if (!startError && startNow) {
+      patchVmRecord(cfg.paths.project, id, { status: 'stopped' })
+    }
+    const saved = getVm(cfg.paths.project, id) || vm
+    return {
+      vm: saved,
+      allocated_proxy: panel.publicAllocatedProxy(proxyPool, allocated, {
+        nodeId: saved.node_id || nodeId || null,
+        role: ident.role,
+        nodes: clusterNodesOf(ctx),
+      }),
+      ...(placement ? { placement } : {}),
+      ...(startError ? { start_error: startError } : {}),
+      ...(proxyError ? { proxy_error: proxyError } : {}),
+    }
   }
 
   async function handlePanelInner(req, res, url) {
@@ -8014,6 +8738,22 @@ export function createPanelHandler(ctx) {
       // POST /api/panel/vms/create — configurable seed VM + pure Claude Code home
       if (req.method === 'POST' && p === '/api/panel/vms/create') {
         const body = await readBody(req, 32 * 1024)
+        if (body?.kernel === 'magpie') {
+          const identity = panelIdentity(req)
+          try {
+            const result = await createMagpieVmFromBody(body, identity, {
+              panelUserId: req.panelUserId,
+              apiKeyKind: req.apiKeyKind,
+              bindSubscription: !req.apiKeyKind && identity.role === 'admin' && !!identity.user && sameOriginPost(req, cfg.base_url),
+            })
+            return json(res, 200, panel.ok({
+              ...result,
+              vm: panel.publicVmBootView(summarizeVm(result.vm, cfg.paths.project, ctx.routingConfig)),
+            }))
+          } catch (error) {
+            return json(res, error.status || 500, error.body || { ok: false, error: { code: error.code || 'vm_create_failed', message: error.message || String(error) } })
+          }
+        }
         const existing = listVms(cfg.paths.project)
         // Usage, billing and account rows stay keyed by a deleted VM's id; handing that
         // id to a new slot makes it show the old account and spend. Auto-numbering skips them.
@@ -8119,19 +8859,6 @@ export function createPanelHandler(ctx) {
           runtime = kind
         }
         let machine
-        try {
-          const result = await createVmFromBody(body, identity, {
-            panelUserId: req.panelUserId,
-            apiKeyKind: req.apiKeyKind,
-            bindSubscription: !req.apiKeyKind && identity.role === 'admin' && !!identity.user && sameOriginPost(req, cfg.base_url),
-          })
-          return json(res, 200, panel.ok({
-            ...result,
-            vm: panel.publicVmBootView(summarizeVm(result.vm, cfg.paths.project, ctx.routingConfig)),
-          }))
-        } catch (error) {
-          return json(res, error.status || 500, error.body || { ok: false, error: { code: error.code || 'vm_create_failed', message: error.message || String(error) } })
-        }
         // No node named: auto placement may still pick one by memory/load headroom.
         // Only for admin Docker creates whose exit is not pinned to this host.
         let placement = null
@@ -10837,7 +11564,7 @@ export function createPanelHandler(ctx) {
   handlePanel.removeEnvironment = geminiPanel.removeEnvironment
   handlePanel.createSlotVm = async (intent) => {
     const managed = intent.managed === true
-    const result = await createVmFromBody({ ...intent, kernel: 'magpie', runtime_type: intent.runtime_type || intent.hypervisor || 'docker', managed }, { role: 'admin', user: null }, { panelUserId: null, apiKeyKind: null, bindSubscription: false })
+    const result = await createMagpieVmFromBody({ ...intent, kernel: 'magpie', runtime_type: intent.runtime_type || intent.hypervisor || 'docker', managed }, { role: 'admin', user: null }, { panelUserId: null, apiKeyKind: null, bindSubscription: false })
     return { ...result, vm: result.vm }
   }
   handlePanel.createManagedSlot = handlePanel.createSlotVm

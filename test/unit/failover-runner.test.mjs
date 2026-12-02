@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { FailoverRunner as RawFailoverRunner, opaque429Tracker } from '../../src/lib/pool/failover-runner.mjs'
+import { FailoverRunner as RawFailoverRunner, opaque429Tracker, vmTimeoutTracker } from '../../src/lib/pool/failover-runner.mjs'
 import { SchedulerApiError } from '../../src/lib/transport/scheduler-client.mjs'
 import { kernelFaults } from '../../src/lib/transport/rust-kernel-client.mjs'
 import fs from 'node:fs'

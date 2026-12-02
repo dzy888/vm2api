@@ -702,7 +702,7 @@ export async function handleUserCountTokens(req, res, deps) {
         preserveSystem: preserveCountTokensSystem,
       })
   const caps = slotCapabilitiesForCountTokens(peeked, deps)
-  if (caps.includes('count_tokens_v1')) {
+  if (caps.includes('count_tokens_v1') || peeked.vm?.magpie_slot) {
     const strictCountTokensPassthrough =
       officialTraffic === true &&
       allowOfficialPassthrough === true &&
@@ -741,8 +741,12 @@ export async function handleUserCountTokens(req, res, deps) {
       const beta = req?.headers?.['anthropic-beta']
       if (typeof beta === 'string' && beta.trim()) kernelHeaders['anthropic-beta'] = beta.trim()
     }
+    const exec = peeked.vm?.magpie_slot
+      ? { ...peeked.exec, magpieQuery: new URL(req.url || '/', 'http://localhost').search.slice(1) }
+      : peeked.exec
+    if (peeked.vm?.magpie_slot) Object.assign(kernelHeaders, magpieCallerHeaders(req.headers))
     const callCountTokens = () =>
-      (deps.countTokensViaKernel || countTokensViaKernel)(peeked.exec, {
+      (deps.countTokensViaKernel || countTokensViaKernel)(exec, {
         body: rectifyCrag321Request(forwardBody, {
           strictPassthrough: officialTraffic === true,
           countTokens: true,

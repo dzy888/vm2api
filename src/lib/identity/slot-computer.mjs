@@ -825,7 +825,7 @@ export function ensureSlotComputer(projectRoot, vm, opts = {}) {
   const kvm = isKvmRuntime(vm)
   return ensureComputerDir({
     projectRoot,
-    seedId: vm.id,
+    seedId: opts.computerId || vm.id,
     outDir: fingerprintDir(projectRoot, vm.id),
     runtime: kvm ? 'kvm' : 'docker',
     os: 'linux',
