@@ -107,11 +107,22 @@ not split out yet.
   `/internal/mcp/events` replays buffered events for `?since=` using SSE `id:`
   and then streams live events.
 
+## Increment 4 — verified ring kind gate
+
+`FUN_005261b0` gates ring frame kinds with `kind - 1 <= 14` and the bitmask
+`0x7e07`, then maps them through `DAT_00193038` (file offset `0x93038`):
+tags `1,2,3,0…0,10,11,15,13,15,15`. Accepted kinds are
+`1,2,3,10,11,12,13,14,15`; kinds 12/14 alias tag 15. `shm.rs` now encodes the
+table (`KIND_TAGS`, `frame_kind_supported`, `frame_kind_tag`) and the strict
+reader rejects unknown kinds. The same function supplied the exact bounds and
+cursor error strings.
+
 ## Verification
 
 - `cargo check --offline` on `rustc 1.100.0`: passes.
-- `cargo test --lib`: 26 passed (obfuscate, ACP client/rotation/lifecycle,
-  MCP defer-ack/LRU, SHM chunks/strict read, agent rules, identity env).
+- `cargo test --lib`: 27 passed (obfuscate, ACP client/rotation/lifecycle,
+  MCP defer-ack/LRU, SHM chunks/strict read/kind gate, agent rules, identity
+  env).
 - The 0.6.7 license-free path is unchanged in principle: same payload key and
   AES-256-GCM envelope, v1–v3 entitlements accepted under `legacy_until`, so
   the 0.5.x `CRAGGEMINI_LICENSE_BYPASS` short-circuit still applies.
@@ -125,9 +136,10 @@ not split out yet.
 2. Route `/internal/mcp/{tools,listed,call,cancel,events}` through
    `SessionMcpRegistry` as well as the global coordinator; the global path and
    replay/LRU surfaces are done.
-3. Decode the v3 bridge frame kinds (`native_tool_shm|inline`,
-   `provider_sse_shm`, `subagent_start|sse|end`, `control_result`) in
-   `bridge.rs`; the ring/chunk integrity checks are done.
+3. Map the v3 frame kinds to their payload decoders in `bridge.rs`
+   (11 `native_tool_shm`, 12 `native_tool_inline` / alias 15, 13
+   `provider_sse_shm`, 14 `control_result` / alias 15); subagent events arrive
+   as JSON over the native socket, not as ring kinds.
 4. Recover the 186 large functions that Ghidra could not decompile; the 0.6.7
    serde dispatcher at `0x2cea30` is 24/32 cases recovered (see
    `../decompiled-0.6.7/cases-2cea30/`).

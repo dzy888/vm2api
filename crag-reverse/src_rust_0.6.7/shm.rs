@@ -20,13 +20,17 @@ pub const MAX_FRAME: usize = 0xffff_ffff;
 pub const KIND_SUBMIT: u16 = 1;
 pub const KIND_PROVIDER_SSE: u16 = 0x0a;
 pub const KIND_PROVIDER_START: u16 = 0x0f;
-pub const KIND_NATIVE_TOOL_SHM: u16 = 0x10;
-pub const KIND_NATIVE_TOOL_INLINE: u16 = 0x11;
-pub const KIND_PROVIDER_SSE_SHM: u16 = 0x12;
-pub const KIND_SUBAGENT_START: u16 = 0x20;
-pub const KIND_SUBAGENT_SSE: u16 = 0x21;
-pub const KIND_SUBAGENT_END: u16 = 0x22;
-pub const KIND_CONTROL_RESULT: u16 = 0x30;
+// 0.6.7 kind gate: `kind - 1 <= 14` and bitmask `0x7e07`, i.e. kinds
+// 1,2,3,10,11,12,13,14,15 (FUN_005261b0 @ 0x5261b0).
+pub const KIND_NATIVE_TOOL_SHM: u16 = 11;
+pub const KIND_NATIVE_TOOL_INLINE: u16 = 12;
+pub const KIND_PROVIDER_SSE_SHM: u16 = 13;
+pub const KIND_CONTROL_RESULT: u16 = 14;
+
+/// `DAT_00193038` handler-tag table indexed by `kind - 1`; zero = rejected.
+pub const KIND_TAGS: [u16; 15] = [
+    1, 2, 3, 0, 0, 0, 0, 0, 0, 10, 11, 15, 13, 15, 15,
+];
 
 /// v3 response chunks: start / continuation / end flags.
 pub const CHUNK_START: u8 = 0x01;
@@ -274,6 +278,9 @@ impl ShmRingOwner {
             }
             let magic = u16::from_le_bytes([hdr[0], hdr[1]]);
             let kind = u16::from_le_bytes([hdr[2], hdr[3]]);
+            if !frame_kind_supported(kind) {
+                return Err(invalid_data("unknown ring frame kind"));
+            }
             let seq = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
             let len = u32::from_le_bytes([hdr[0x10], hdr[0x11], hdr[0x12], hdr[0x13]]) as usize;
             let crc = u32::from_le_bytes([hdr[0x14], hdr[0x15], hdr[0x16], hdr[0x17]]);
@@ -332,6 +339,9 @@ impl ShmRingOwner {
                 return Err(invalid_data("ring frame magic mismatch"));
             }
             let kind = u16::from_le_bytes([hdr[2], hdr[3]]);
+            if !frame_kind_supported(kind) {
+                return Err(invalid_data("unknown ring frame kind"));
+            }
             let seq = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
             let len = u32::from_le_bytes([hdr[0x10], hdr[0x11], hdr[0x12], hdr[0x13]]) as usize;
             let crc = u32::from_le_bytes([hdr[0x14], hdr[0x15], hdr[0x16], hdr[0x17]]);
@@ -392,6 +402,22 @@ impl ShmOwner {
 
 pub fn ring_header_bytes() -> usize {
     PREFIX
+}
+
+/// Accepted ring frame kind (`0x7e07 >> (kind-1)` bit or the tag table).
+pub fn frame_kind_supported(kind: u16) -> bool {
+    if kind == 0 || kind as usize > KIND_TAGS.len() {
+        return false;
+    }
+    KIND_TAGS[(kind - 1) as usize] != 0
+}
+
+/// Canonical handler tag for a frame kind (v1/v2 aliases fold onto 15).
+pub fn frame_kind_tag(kind: u16) -> Option<u16> {
+    if !frame_kind_supported(kind) {
+        return None;
+    }
+    Some(KIND_TAGS[(kind - 1) as usize])
 }
 
 fn invalid_data(msg: &'static str) -> io::Error {
@@ -503,6 +529,18 @@ mod tests {
             a.push(id, CHUNK_START, b"x").unwrap();
         }
         assert!(a.push(99, CHUNK_START, b"x").is_err());
+    }
+
+    #[test]
+    fn frame_kind_gate_matches_0_6_7() {
+        for kind in [1u16, 2, 3, 10, 11, 12, 13, 14, 15] {
+            assert!(frame_kind_supported(kind), "kind {kind}");
+        }
+        for kind in [0u16, 4, 5, 6, 7, 8, 9, 16] {
+            assert!(!frame_kind_supported(kind), "kind {kind}");
+        }
+        assert_eq!(frame_kind_tag(12), Some(15));
+        assert_eq!(frame_kind_tag(13), Some(13));
     }
 
     #[test]

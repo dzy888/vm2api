@@ -82,3 +82,23 @@ aborted on.
 
 IDA Free (`out7.hex-rays.com`) returns an empty 200/403 behind bot protection and
 Binary Ninja's Python index does not resolve from this host, so neither was usable.
+
+## Ring frame-kind gate (`FUN_005261b0` @ 0x5261b0)
+
+`kind` is accepted when `kind - 1 <= 14` and bit `kind - 1` of `0x7e07` is
+set. The handler tag table `DAT_00193038` (file offset `0x93038`, 15 × u16)
+holds the canonical tag:
+
+| kind | 1 | 2 | 3 | 4–9 | 10 | 11 | 12 | 13 | 14 | 15 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| tag | 1 | 2 | 3 | 0 | 10 | 11 | 15 | 13 | 15 | 15 |
+
+Accepted kinds are therefore `1,2,3,10,11,12,13,14,15`; `0` and `4–9` (and
+`>=16`) produce `unknown ring frame kind`. Kinds 12 and 14 fold onto tag 15,
+which is why the v1/v2 aliases still route through the provider-start handler.
+The same function confirms the exact error strings used by the strict reader:
+`ring frame exceeds total ring capacity`, `corrupted SPSC ring cursors`,
+`ring frame payload length overflow`, `ring frame magic mismatch`,
+`ring frame exceeds available bounds`, `unknown ring frame kind`, and
+`invalid SPSC ring available byte count`, with frame length
+`(payload + 0x18 + 7) & ~7`.
