@@ -24,7 +24,12 @@ export function signedCode(authority, claims) {
 }
 export function issueFixtureCode(root, challenge, overrides = {}) {
   const authority = fixtureAuthority(root)
-  const c = typeof challenge === 'string' ? JSON.parse(Buffer.from(challenge.split('.')[1], 'base64url')) : challenge
+  const c = typeof challenge === 'string' && challenge.startsWith('CRAGM1.')
+    ? JSON.parse(Buffer.from(challenge.split('.')[1], 'base64url'))
+    : challenge
+  if (!c || typeof c !== 'object' || !c.vm_id || !c.machine_id_hash || !c.device_public_key) {
+    throw new Error('CRAG fixture requires a valid machine-code challenge')
+  }
   const issued = overrides.issued_at ?? Math.floor(Date.now() / 1000) - 60
   const term = overrides.term || '1m'
   const keyId = sha(authority.payloadKey)
@@ -159,6 +164,9 @@ export function activateFixture(root, vm = { id: 'vm-13' }) {
   const machine = path.join(root, 'vms', vm.id, 'machine-id')
   if (!fs.existsSync(machine)) fs.writeFileSync(machine, crypto.randomBytes(16).toString('hex') + '\n')
   const current = getCragLicense(root, vm, { initialize: true })
-  if (!current.license.valid) activateCragLicense(root, vm, issueFixtureCode(root, current.machine_code).code)
+  if (!current.license.valid) {
+    if (!current.machine_code) throw new Error('CRAG fixture activation requires Linux machine identity support')
+    activateCragLicense(root, vm, issueFixtureCode(root, current.machine_code).code)
+  }
   return getCragLicense(root, vm)
 }

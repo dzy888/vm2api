@@ -5925,7 +5925,8 @@ export function createPanelHandler(ctx) {
       }
       if (req.method === 'GET' && p === '/api/panel/kernels/magpie/releases') {
         try {
-          return json(res, 200, panel.ok(await managedMagpieReleaseCatalog()))
+          const installedVersions = managedMagpieStoreStatus(cfg.paths.project).versions
+          return json(res, 200, panel.ok(await managedMagpieReleaseCatalog({ installedVersions })))
         } catch (error) {
           return json(res, 502, {
             ok: false,

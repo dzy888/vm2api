@@ -212,6 +212,37 @@ describe('P2-11 & P3-05: TelemetryPane card separation, retroactive warning, and
 })
 
 describe('P2-12: NotifyPane console placeholder and email SMTP channel', () => {
+  it('keeps a masked Telegram authentication proxy hidden and exposes explicit clearing', () => {
+    const html = renderWithClient(
+      <NotifyPane
+        value={{
+          enabled: true,
+          interval_sec: 60,
+          cooldown_sec: 300,
+          digest_sec: 21600,
+          min_available: 1,
+          run_on_start: true,
+          console_url: '',
+          events: {} as never,
+          telegram: {
+            enabled: true,
+            bot_token: '',
+            chat_id: '123',
+            proxy_url: 'http://***:***@proxy.example:8080/',
+            proxy_url_set: true,
+            proxy_url_has_auth: true,
+          },
+          wecom: { enabled: false, webhook: '', mention_all: false },
+          feishu: { enabled: false, webhook: '', secret: '' },
+        }}
+        onChange={() => {}}
+      />
+    )
+    expect(html).not.toContain('value="http://***:***@proxy.example:8080/"')
+    expect(html).toContain('placeholder="已保存认证代理，留空保留原值"')
+    expect(html).toContain('aria-label="清除 Telegram 代理"')
+  })
+
   it('renders /cc placeholder, 4th email status pill, and SMTP config card', () => {
     const html = renderWithClient(
       <NotifyPane value={undefined} onChange={() => {}} />,

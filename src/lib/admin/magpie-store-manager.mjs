@@ -149,47 +149,65 @@ async function fetchClaudeReleaseVersions() {
   if (!publishedVersions.length || !stable || !latest) {
     throw managerError('magpie_release_invalid', 'Claude Code 官方版本目录无效')
   }
-  const versions = [...new Set([latest, stable, ...publishedVersions])]
-    .sort(compareVersionsDescending)
-    .slice(0, 102)
+  const versions = [...new Set([latest, stable, ...publishedVersions])].sort(compareVersionsDescending).slice(0, 102)
   return { versions, stable, latest }
 }
 
-export async function managedMagpieReleaseCatalog({ forceRefresh = false } = {}) {
-  if (!forceRefresh && releaseCatalogCache && releaseCatalogCache.expiresAt > Date.now()) {
-    return releaseCatalogCache.value
+function withInstalledMagpieVersions(catalog, installedVersions = {}) {
+  const versions = { ...catalog.versions }
+  const recommended = { ...catalog.recommended }
+  for (const component of ['magpie', 'agy', 'claude']) {
+    const installed = installedVersions[component]
+    if (typeof installed !== 'string' || !VERSION_PATTERN.test(installed)) continue
+    if (!versions[component].includes(installed)) versions[component] = [...versions[component], installed]
+    if (!recommended[component]) recommended[component] = installed
   }
-  if (releaseCatalogRequest) return releaseCatalogRequest
+  return { ...catalog, versions, recommended }
+}
 
-  releaseCatalogRequest = Promise.all([
-    fetchGitHubReleaseVersions('yetone/magpie-releases'),
-    fetchGitHubReleaseVersions('google-antigravity/antigravity-cli'),
-    fetchClaudeReleaseVersions(),
-  ])
-    .then(([magpie, agy, claude]) => {
-      const value = {
-        versions: { magpie, agy, claude: claude.versions },
-        stable: { claude: claude.stable },
-        recommended: {
-          magpie: magpie[0],
-          agy: agy[0],
-          claude: claude.latest,
-        },
-        fetched_at: new Date().toISOString(),
-      }
-      releaseCatalogCache = { value, expiresAt: Date.now() + RELEASE_CATALOG_TTL_MS }
-      return value
-    })
-    .catch((error) => {
-      if (releaseCatalogCache) {
-        return { ...releaseCatalogCache.value, stale: true }
-      }
-      throw error
-    })
-    .finally(() => {
-      releaseCatalogRequest = null
-    })
-  return releaseCatalogRequest
+export async function managedMagpieReleaseCatalog({ forceRefresh = false, installedVersions } = {}) {
+  if (!forceRefresh && releaseCatalogCache && releaseCatalogCache.expiresAt > Date.now()) {
+    return withInstalledMagpieVersions(releaseCatalogCache.value, installedVersions)
+  }
+  if (!releaseCatalogRequest) {
+    releaseCatalogRequest = Promise.allSettled([
+      fetchGitHubReleaseVersions('yetone/magpie-releases'),
+      fetchGitHubReleaseVersions('google-antigravity/antigravity-cli'),
+      fetchClaudeReleaseVersions(),
+    ])
+      .then((results) => {
+        const previous = releaseCatalogCache?.value
+        const [magpieResult, agyResult, claudeResult] = results
+        const magpie = magpieResult.status === 'fulfilled' ? magpieResult.value : previous?.versions.magpie || []
+        const agy = agyResult.status === 'fulfilled' ? agyResult.value : previous?.versions.agy || []
+        const claude = claudeResult.status === 'fulfilled' ? claudeResult.value : null
+        const failed = results.some((result) => result.status === 'rejected')
+        const value = {
+          versions: {
+            magpie,
+            agy,
+            claude: claude?.versions || previous?.versions.claude || [],
+          },
+          stable: {
+            claude: claude?.stable || previous?.stable.claude || '',
+          },
+          recommended: {
+            magpie:
+              magpieResult.status === 'fulfilled' ? magpie[0] || '' : previous?.recommended.magpie || magpie[0] || '',
+            agy: agyResult.status === 'fulfilled' ? agy[0] || '' : previous?.recommended.agy || agy[0] || '',
+            claude: claude?.latest || previous?.recommended.claude || '',
+          },
+          fetched_at: failed ? previous?.fetched_at || new Date().toISOString() : new Date().toISOString(),
+          ...(failed ? { stale: true } : {}),
+        }
+        releaseCatalogCache = { value, expiresAt: Date.now() + RELEASE_CATALOG_TTL_MS }
+        return value
+      })
+      .finally(() => {
+        releaseCatalogRequest = null
+      })
+  }
+  return withInstalledMagpieVersions(await releaseCatalogRequest, installedVersions)
 }
 
 async function downloadFile(url, destination, { maxBytes, sha256, exactSize } = {}) {
@@ -232,6 +250,28 @@ async function downloadFile(url, destination, { maxBytes, sha256, exactSize } = 
   return { size, digest: actualDigest }
 }
 
+async function assertExecutableVersion(file, { label, expected, commands, env }) {
+  let reported = ''
+  for (const args of commands) {
+    try {
+      const result = await execFile(file, args, {
+        timeout: 15_000,
+        maxBuffer: 128 * 1024,
+        env: env || { PATH: process.env.PATH || '/usr/bin:/bin' },
+      })
+      const output = `${result.stdout || ''}\n${result.stderr || ''}`
+      const versions = [...output.matchAll(/\bv?(\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?)(?![A-Za-z0-9.-])/g)].map(
+        (match) => match[1],
+      )
+      if (versions.includes(expected)) return
+      reported = versions[0] || output.trim().split(/\r?\n/)[0] || '无法识别'
+    } catch (error) {
+      reported = error.message || '探测失败'
+    }
+  }
+  throw managerError('magpie_version_mismatch', `${label} 版本不符，选择 ${expected}，发行包报告 ${reported}`)
+}
+
 async function downloadMagpie(version, destination, architecture) {
   const tag = `v${version}`
   const base = `https://github.com/yetone/magpie-releases/releases/download/${tag}`
@@ -245,6 +285,11 @@ async function downloadMagpie(version, destination, architecture) {
     sha256: digest,
   })
   fs.chmodSync(destination, 0o755)
+  await assertExecutableVersion(destination, {
+    label: 'Magpie',
+    expected: version,
+    commands: [['version'], ['--version']],
+  })
   return { asset, digest }
 }
 
@@ -278,21 +323,15 @@ async function extractAgy(archive, destination, version) {
     timeout: 60_000,
   })
   fs.chmodSync(destination, 0o755)
-  const result = await execFile(destination, ['--version'], {
-    timeout: 15_000,
-    maxBuffer: 128 * 1024,
+  await assertExecutableVersion(destination, {
+    label: 'AgY',
+    expected: version,
+    commands: [['--version']],
     env: {
       PATH: process.env.PATH || '/usr/bin:/bin',
       AGY_CLI_DISABLE_AUTO_UPDATE: 'true',
     },
   })
-  const actual = String(result.stdout || '')
-    .trim()
-    .split(/\r?\n/)[0]
-    .trim()
-    .replace(/^v/i, '')
-  if (actual !== version)
-    throw managerError('magpie_version_mismatch', `AgY 版本不符，发行包报告 ${actual || '未知版本'}`)
   return sha256File(destination)
 }
 
@@ -333,6 +372,11 @@ async function downloadClaude(version, destination, architecture) {
     sha256: release.checksum,
   })
   fs.chmodSync(destination, 0o755)
+  await assertExecutableVersion(destination, {
+    label: 'Claude Code',
+    expected: version,
+    commands: [['--version']],
+  })
   return { asset: platform, digest: result.digest }
 }
 

@@ -34,7 +34,7 @@ async function waitForJob(id, projectRoot) {
   throw new Error('托管 Magpie 版本发布任务超时')
 }
 
-function setup(t, { dockerPlatform } = {}) {
+function setup(t, { dockerPlatform, magpieReportedVersion, claudeReportedVersion = '2.1.335' } = {}) {
   const projectRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'magpie-store-manager-'))
   const store = path.join(projectRoot, 'store')
   const previousStore = process.env.KIN_SHARED_STORE_DIR
@@ -60,8 +60,7 @@ function setup(t, { dockerPlatform } = {}) {
   const agyArchive = path.join(work, 'agy.tar.gz')
   execFileSync('tar', ['-czf', agyArchive, '-C', agyDirectory, 'antigravity'])
   const agyArchiveBytes = fs.readFileSync(agyArchive)
-  const magpieBinary = Buffer.from('fake magpie cli')
-  const claudeBinary = Buffer.from('fake claude code')
+  const claudeBinary = Buffer.from(`#!/bin/sh\nprintf "${claudeReportedVersion} (Claude Code)\\n"\n`)
   const configuredArch = String(process.env.DOCKER_DEFAULT_PLATFORM || '')
     .trim()
     .toLowerCase()
@@ -82,8 +81,16 @@ function setup(t, { dockerPlatform } = {}) {
   globalThis.fetch = async (input) => {
     const url = String(input)
     calls.push(url)
-    if (url.endsWith('/SHA256SUMS')) return response(`${digest(magpieBinary)}  ${asset}\n`, url)
-    if (url.endsWith(`/${asset}`)) return response(magpieBinary, url)
+    const magpieReleaseVersion = /\/download\/v([^/]+)\//.exec(url)?.[1]
+    if (url.endsWith('/SHA256SUMS')) {
+      const reportedVersion = magpieReportedVersion || magpieReleaseVersion
+      const binary = Buffer.from(`#!/bin/sh\nprintf "magpie v${reportedVersion}\\n"\n`)
+      return response(`${digest(binary)}  ${asset}\n`, url)
+    }
+    if (url.endsWith(`/${asset}`)) {
+      const reportedVersion = magpieReportedVersion || magpieReleaseVersion
+      return response(Buffer.from(`#!/bin/sh\nprintf "magpie v${reportedVersion}\\n"\n`), url)
+    }
     if (url.endsWith('/agy_cli_linux_x64.tar.gz') || url.endsWith('/agy_cli_linux_arm64.tar.gz'))
       return response(agyArchiveBytes, url)
     if (url.endsWith('/manifest.json')) {
@@ -169,6 +176,42 @@ test('托管 Magpie 版本目录仅展示官方稳定版本并标识 Claude Stab
   const staleCatalog = await managedMagpieReleaseCatalog({ forceRefresh: true })
   assert.equal(staleCatalog.stale, true)
   assert.deepEqual(staleCatalog.versions, catalog.versions)
+})
+
+test('托管 Magpie 版本目录允许单个源失败并回退到已安装版本', async (t) => {
+  const previousFetch = globalThis.fetch
+  t.after(() => {
+    globalThis.fetch = previousFetch
+  })
+  globalThis.fetch = async (input) => {
+    const url = String(input)
+    if (url.endsWith('/yetone/magpie-releases/releases.atom')) {
+      throw new Error('GitHub 暂时不可用')
+    }
+    if (url.endsWith('/google-antigravity/antigravity-cli/releases.atom')) {
+      return new Response('<feed><entry><id>tag:github.com/repo/1.5.30</id></entry></feed>', { status: 200 })
+    }
+    if (url.startsWith('https://registry.npmjs.org/')) {
+      return new Response(
+        JSON.stringify({
+          versions: { '2.1.9': {} },
+          'dist-tags': { stable: '2.1.9', latest: '2.1.9' },
+        }),
+        { status: 200 },
+      )
+    }
+    throw new Error(`未预期的官方版本目录请求: ${url}`)
+  }
+
+  const catalog = await managedMagpieReleaseCatalog({
+    forceRefresh: true,
+    installedVersions: { magpie: '0.1.100', agy: '1.5.22', claude: '2.1.335' },
+  })
+  assert.equal(catalog.stale, true)
+  assert.deepEqual(catalog.versions.magpie, ['0.1.102', '0.1.100'])
+  assert.deepEqual(catalog.versions.agy, ['1.5.30', '1.5.22'])
+  assert.deepEqual(catalog.versions.claude, ['2.1.9', '2.1.335'])
+  assert.equal(catalog.recommended.magpie, '0.1.102')
 })
 
 test('空 store 和损坏的已发布资源均不会显示为就绪', (t) => {
@@ -265,6 +308,24 @@ test('托管 Magpie 版本发布校验资源并仅切换 Magpie current', async 
   )
   assert.equal(fs.existsSync(path.join(store, 'magpie', completed.result.store_version, 'magpie')), true)
   assert.ok(calls.length > originalRequestCount)
+})
+
+test('托管 Magpie 发布会拒绝与所选版本不一致的 CLI', async (t) => {
+  const { projectRoot, store } = setup(t, { magpieReportedVersion: '0.1.101' })
+  const receipt = startManagedMagpieInstall(projectRoot, {
+    magpie: '0.1.100',
+    agy: '1.5.22',
+    claude: '2.1.335',
+  })
+  const job = await waitForJob(receipt.job_id, projectRoot)
+  assert.equal(job.state, 'failed')
+  assert.match(job.error, /Magpie 版本不符/)
+  assert.equal(managedMagpieStoreStatus(projectRoot).ready, false)
+  assert.equal(fs.existsSync(path.join(store, 'magpie', 'current')), false)
+  assert.equal(
+    fs.readdirSync(store).some((name) => name.startsWith('.magpie-stage-')),
+    false,
+  )
 })
 
 test('托管 Magpie 发布下载失败时保留当前版本且清理临时目录', async (t) => {

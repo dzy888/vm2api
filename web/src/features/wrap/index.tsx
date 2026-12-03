@@ -21,6 +21,7 @@ import { cn } from '@/lib/utils'
 import { isCodexVm } from '@/lib/vm-kind'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
+import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Progress } from '@/components/ui/progress'
 import {
@@ -94,6 +95,7 @@ const DEFAULT_MANAGED_MAGPIE_VERSIONS = {
   agy_version: '1.5.22',
   claude_version: '2.1.335',
 }
+const MANAGED_VERSION_PATTERN = /^v?\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?$/i
 
 const MAGPIE_INSTALL_STAGES: Record<string, string> = {
   starting: '准备发布资源',
@@ -197,7 +199,7 @@ export function WrapSamplePage() {
       preferred: string,
       recommended: string,
       available: string[]
-    ) => (available.includes(preferred) ? preferred : recommended)
+    ) => (available.includes(preferred) ? preferred : recommended || preferred)
     if (managedMagpieStore.data.ready) {
       setManagedVersions({
         magpie_version:
@@ -689,102 +691,175 @@ export function WrapSamplePage() {
             <div className='grid gap-3 sm:grid-cols-3'>
               <div className='space-y-1.5'>
                 <Label htmlFor='managed-magpie-version'>Magpie CLI</Label>
-                <Select
-                  value={managedVersions.magpie_version}
-                  onValueChange={(value) => {
-                    setManagedVersionsInitialized(true)
-                    setManagedVersions((previous) => ({
-                      ...previous,
-                      magpie_version: value,
-                    }))
-                  }}
-                  disabled={
-                    !canEdit ||
-                    installManagedMagpie.isPending ||
-                    !managedMagpieReleases.data
-                  }
-                >
-                  <SelectTrigger id='managed-magpie-version'>
-                    <SelectValue placeholder='选择版本' />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {managedVersionOptions('magpie').map((version) => (
-                      <SelectItem key={version} value={version}>
-                        {version}
-                        {managedMagpieStore.data?.versions.magpie === version
-                          ? '（当前已安装）'
-                          : ''}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
+                {managedMagpieReleases.data &&
+                !managedMagpieReleases.data.stale ? (
+                  <Select
+                    value={managedVersions.magpie_version}
+                    onValueChange={(value) => {
+                      setManagedVersionsInitialized(true)
+                      setManagedVersions((previous) => ({
+                        ...previous,
+                        magpie_version: value,
+                      }))
+                    }}
+                    disabled={!canEdit || installManagedMagpie.isPending}
+                  >
+                    <SelectTrigger id='managed-magpie-version'>
+                      <SelectValue placeholder='选择版本' />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {managedVersionOptions('magpie').map((version) => (
+                        <SelectItem key={version} value={version}>
+                          {version}
+                          {managedMagpieStore.data?.versions.magpie === version
+                            ? '（当前已安装）'
+                            : ''}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                ) : (
+                  <>
+                    <Input
+                      id='managed-magpie-version'
+                      list='managed-magpie-version-options'
+                      value={managedVersions.magpie_version}
+                      disabled={!canEdit || installManagedMagpie.isPending}
+                      onChange={(event) => {
+                        setManagedVersionsInitialized(true)
+                        setManagedVersions((previous) => ({
+                          ...previous,
+                          magpie_version: event.target.value,
+                        }))
+                      }}
+                      aria-label='Magpie CLI 版本'
+                      placeholder='例如 0.1.5478'
+                      autoComplete='off'
+                    />
+                    <datalist id='managed-magpie-version-options'>
+                      {managedVersionOptions('magpie').map((version) => (
+                        <option key={version} value={version} />
+                      ))}
+                    </datalist>
+                  </>
+                )}
               </div>
               <div className='space-y-1.5'>
                 <Label htmlFor='managed-agy-version'>AgY CLI（Gemini）</Label>
-                <Select
-                  value={managedVersions.agy_version}
-                  onValueChange={(value) => {
-                    setManagedVersionsInitialized(true)
-                    setManagedVersions((previous) => ({
-                      ...previous,
-                      agy_version: value,
-                    }))
-                  }}
-                  disabled={
-                    !canEdit ||
-                    installManagedMagpie.isPending ||
-                    !managedMagpieReleases.data
-                  }
-                >
-                  <SelectTrigger id='managed-agy-version'>
-                    <SelectValue placeholder='选择版本' />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {managedVersionOptions('agy').map((version) => (
-                      <SelectItem key={version} value={version}>
-                        {version}
-                        {managedMagpieStore.data?.versions.agy === version
-                          ? '（当前已安装）'
-                          : ''}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
+                {managedMagpieReleases.data &&
+                !managedMagpieReleases.data.stale ? (
+                  <Select
+                    value={managedVersions.agy_version}
+                    onValueChange={(value) => {
+                      setManagedVersionsInitialized(true)
+                      setManagedVersions((previous) => ({
+                        ...previous,
+                        agy_version: value,
+                      }))
+                    }}
+                    disabled={!canEdit || installManagedMagpie.isPending}
+                  >
+                    <SelectTrigger id='managed-agy-version'>
+                      <SelectValue placeholder='选择版本' />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {managedVersionOptions('agy').map((version) => (
+                        <SelectItem key={version} value={version}>
+                          {version}
+                          {managedMagpieStore.data?.versions.agy === version
+                            ? '（当前已安装）'
+                            : ''}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                ) : (
+                  <>
+                    <Input
+                      id='managed-agy-version'
+                      list='managed-agy-version-options'
+                      value={managedVersions.agy_version}
+                      disabled={!canEdit || installManagedMagpie.isPending}
+                      onChange={(event) => {
+                        setManagedVersionsInitialized(true)
+                        setManagedVersions((previous) => ({
+                          ...previous,
+                          agy_version: event.target.value,
+                        }))
+                      }}
+                      aria-label='AgY CLI 版本'
+                      placeholder='例如 1.5.22'
+                      autoComplete='off'
+                    />
+                    <datalist id='managed-agy-version-options'>
+                      {managedVersionOptions('agy').map((version) => (
+                        <option key={version} value={version} />
+                      ))}
+                    </datalist>
+                  </>
+                )}
               </div>
               <div className='space-y-1.5'>
                 <Label htmlFor='managed-claude-version'>Claude Code</Label>
-                <Select
-                  value={managedVersions.claude_version}
-                  onValueChange={(value) => {
-                    setManagedVersionsInitialized(true)
-                    setManagedVersions((previous) => ({
-                      ...previous,
-                      claude_version: value,
-                    }))
-                  }}
-                  disabled={
-                    !canEdit ||
-                    installManagedMagpie.isPending ||
-                    !managedMagpieReleases.data
-                  }
-                >
-                  <SelectTrigger id='managed-claude-version'>
-                    <SelectValue placeholder='选择版本' />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {managedVersionOptions('claude').map((version) => (
-                      <SelectItem key={version} value={version}>
-                        {version}
-                        {managedMagpieStore.data?.versions.claude === version
-                          ? '（当前已安装）'
-                          : ''}
-                        {managedMagpieReleases.data?.stable.claude === version
-                          ? '（官方 Stable）'
-                          : ''}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
+                {managedMagpieReleases.data &&
+                !managedMagpieReleases.data.stale ? (
+                  <Select
+                    value={managedVersions.claude_version}
+                    onValueChange={(value) => {
+                      setManagedVersionsInitialized(true)
+                      setManagedVersions((previous) => ({
+                        ...previous,
+                        claude_version: value,
+                      }))
+                    }}
+                    disabled={!canEdit || installManagedMagpie.isPending}
+                  >
+                    <SelectTrigger id='managed-claude-version'>
+                      <SelectValue placeholder='选择版本' />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {managedVersionOptions('claude').map((version) => (
+                        <SelectItem key={version} value={version}>
+                          {version}
+                          {managedMagpieReleases.data?.stable.claude === version
+                            ? '（官方 Stable）'
+                            : ''}
+                          {managedMagpieStore.data?.versions.claude === version
+                            ? '（当前已安装）'
+                            : ''}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                ) : (
+                  <>
+                    <Input
+                      id='managed-claude-version'
+                      list='managed-claude-version-options'
+                      value={managedVersions.claude_version}
+                      disabled={!canEdit || installManagedMagpie.isPending}
+                      onChange={(event) => {
+                        setManagedVersionsInitialized(true)
+                        setManagedVersions((previous) => ({
+                          ...previous,
+                          claude_version: event.target.value,
+                        }))
+                      }}
+                      aria-label='Claude Code 版本'
+                      placeholder='例如 2.1.335'
+                      autoComplete='off'
+                    />
+                    <datalist id='managed-claude-version-options'>
+                      {managedVersionOptions('claude').map((version) => (
+                        <option key={version} value={version}>
+                          {managedMagpieReleases.data?.stable.claude === version
+                            ? '官方 Stable'
+                            : ''}
+                        </option>
+                      ))}
+                    </datalist>
+                  </>
+                )}
               </div>
             </div>
 
@@ -795,7 +870,7 @@ export function WrapSamplePage() {
             ) : null}
             {managedMagpieReleases.data?.stale ? (
               <p className='text-sm text-muted-foreground'>
-                上游暂时不可用，当前显示上次成功获取的官方版本列表
+                部分上游暂时不可用，使用缓存或已安装版本；也可手动输入版本
               </p>
             ) : null}
             {managedMagpieReleases.error && canEdit ? (
@@ -808,7 +883,15 @@ export function WrapSamplePage() {
               <Button
                 disabled={
                   !canEdit ||
-                  !managedMagpieReleases.data ||
+                  !MANAGED_VERSION_PATTERN.test(
+                    managedVersions.magpie_version.trim()
+                  ) ||
+                  !MANAGED_VERSION_PATTERN.test(
+                    managedVersions.agy_version.trim()
+                  ) ||
+                  !MANAGED_VERSION_PATTERN.test(
+                    managedVersions.claude_version.trim()
+                  ) ||
                   installManagedMagpie.isPending
                 }
                 onClick={() =>

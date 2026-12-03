@@ -49,7 +49,7 @@ function quotas(directory, mount, version, quota, period, row, fields, file) {
     if (quota ~ /^[0-9]+$/ && period ~ /^[0-9]+$/ && period + 0 > 0)
       lower(quota / period)
     if (directory == mount) break
-    sub(/\/[^/]+$/, "", directory)
+    sub(/\/[^\/]+$/, "", directory)
     if (directory == "") directory = "/"
   }
 }

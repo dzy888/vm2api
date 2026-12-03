@@ -14,6 +14,7 @@ const MESSAGE = {
   max_tokens: 32,
   messages: [{ role: 'user', content: 'hello from the queue' }],
 }
+const linuxTest = process.platform === 'linux' ? test : test.skip
 
 function overloaded() {
   return {
@@ -576,7 +577,7 @@ test('a non-stream Claude request does not emit queue pings', async () => {
   }
 })
 
-test('an incomplete native handoff never becomes a successful output-limit terminal', async () => {
+linuxTest('an incomplete native handoff never becomes a successful output-limit terminal', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-native-terminal-'))
   const socketPath = path.join(root, 'kernel.sock')
   const tokenPath = path.join(root, 'internal.token')

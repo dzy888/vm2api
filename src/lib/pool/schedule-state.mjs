@@ -30,6 +30,7 @@ const UNSCHEDULABLE_REASONS = Object.freeze({
   maintenance_failed: '自动维护失败',
   magpie_slot_removed: 'Magpie 清单已移除',
   magpie_restore_invalid: 'Magpie 备份校验失败',
+  magpie_provider_limits_reload_failed: '并发限制同步失败',
   circuit_escalated: '熔断升级',
   legacy_unknown: '待确认',
   vm_stopped: '已关机',

@@ -391,6 +391,11 @@ export function mergeNotifyConfig(previous = {}, patch = {}) {
   if (tgPatch.clear_proxy_url === true) merged.telegram.proxy_url = ''
   else if (isSecretKeep(tgPatch.proxy_url) && tgPatch.proxy_url !== '')
     merged.telegram.proxy_url = prev.telegram.proxy_url
+  else if (
+    /:\/\/\*\*\*:\*\*\*@/.test(String(tgPatch.proxy_url || '')) &&
+    proxyUrlHasCredentials(prev.telegram.proxy_url)
+  )
+    merged.telegram.proxy_url = prev.telegram.proxy_url
   else if (tgPatch.proxy_url === undefined) merged.telegram.proxy_url = prev.telegram.proxy_url
   else if (tgPatch.proxy_url === '' && proxyUrlHasCredentials(prev.telegram.proxy_url)) {
     // Empty string on an authenticated proxy keeps existing value unless clear_proxy_url is set

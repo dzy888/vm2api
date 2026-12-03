@@ -150,6 +150,7 @@ import {
   getVm,
   getActiveVmId,
   markUnschedulable,
+  clearUnschedulable,
   migrateHistoricalVmRecords,
   reconcileProxyScheduleHold,
   isCodexVm,
@@ -2429,6 +2430,36 @@ magpieSlotsService = createMagpieSlotsService({
         })
         void reportManagedMagpieLoginEgress(cfg.paths.project, latest, outcome.ok)
         const accepted = outcome.ok === true
+        if (accepted) {
+          try {
+            await reloadManagedMagpie(cfg.paths.project, getVm(cfg.paths.project, latest.id), {
+              getVm,
+              reload: (target) =>
+                reloadSlotReady(target, cfg.paths.project, { routing: routingConfig }),
+            })
+            if (getVm(cfg.paths.project, latest.id)?.unschedulable?.reason === 'magpie_provider_limits_reload_failed') {
+              clearUnschedulable(cfg.paths.project, latest.id, { by: 'runtime_recovered' })
+            }
+          } catch (error) {
+            markUnschedulable(
+              cfg.paths.project,
+              latest.id,
+              'magpie_provider_limits_reload_failed',
+              error.message,
+            )
+            return {
+              ok: false,
+              backend: plan.backend,
+              authenticated: true,
+              verified: true,
+              schedulable: false,
+              code: 'magpie_provider_limits_reload_failed',
+              reason: 'magpie_provider_limits_reload_failed',
+              message: '账号已验证，但账号级并发限制未同步，槽位已暂停调度。请重载槽位后重试。',
+              method: plan.method,
+            }
+          }
+        }
         return {
           ok: accepted,
           backend: plan.backend,

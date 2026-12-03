@@ -143,9 +143,9 @@ export function MagpieSlotsDialog({
             if (verb === 'login') {
               try {
                 const completeLogin = async () => {
-                  const status = await api<{ message?: string; reason?: string; code?: string; verified?: boolean }>(`/api/panel/magpie/slots/${encodeURIComponent(slot.id)}/login`, { method: 'POST', body: JSON.stringify({ complete: true }) })
+                  const status = await api<{ ok?: boolean; message?: string; reason?: string; code?: string; verified?: boolean; schedulable?: boolean }>(`/api/panel/magpie/slots/${encodeURIComponent(slot.id)}/login`, { method: 'POST', body: JSON.stringify({ complete: true }) })
                   setLoginConfirmation((current) => ({ ...current, [slot.id]: false }))
-                  if (status.verified) {
+                  if (status.verified && status.ok !== false && status.schedulable !== false) {
                     toast.success(status.message || '账号已绑定并通过出口校验')
                     await invalidate()
                     await refreshSlots()

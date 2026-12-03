@@ -63,6 +63,26 @@ test('merge keeps secrets when the panel sends empty or mask', () => {
   assert.equal(pub.telegram.bot_token_set, true)
 })
 
+test('Telegram proxy credential mask is preserved and can be explicitly cleared', () => {
+  const previous = normalizeNotifyConfig({
+    telegram: { proxy_url: 'http://proxy-user:proxy-pass@proxy.example:8080' },
+  })
+  const masked = publicNotifyConfig(previous).telegram.proxy_url
+  assert.equal(masked, 'http://***:***@proxy.example:8080/')
+  assert.equal(
+    mergeNotifyConfig(previous, { telegram: { proxy_url: masked } }).telegram.proxy_url,
+    previous.telegram.proxy_url,
+  )
+  assert.equal(
+    mergeNotifyConfig(previous, { telegram: { proxy_url: SECRET_KEEP } }).telegram.proxy_url,
+    previous.telegram.proxy_url,
+  )
+  assert.equal(
+    mergeNotifyConfig(previous, { telegram: { proxy_url: '', clear_proxy_url: true } }).telegram.proxy_url,
+    '',
+  )
+})
+
 test('publicRoutingConfig redacts notify secrets and keeps routing fields', () => {
   const pub = publicRoutingConfig({
     concurrency: 4,

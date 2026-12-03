@@ -117,7 +117,15 @@ export function findManagedMagpieAccountOwner(vms, { account, pin, excludeId } =
       if (vm.unschedulable?.reason === 'magpie_slot_removed') return false
       return Boolean(accountKey && String(vm.magpie_account || '').trim().toLowerCase() === accountKey)
     }
-    if (isCodexVm(vm) || ['disabled', 'dead'].includes(vm.status) || !vmHasClaudeCredential(vm)) return false
+    if (
+      isCodexVm(vm) ||
+      vm.status !== 'running' ||
+      vm.schedulable === false ||
+      vm.schedule_off === true ||
+      vm.unschedulable?.reason ||
+      vm.schedule_hold ||
+      !vmHasClaudeCredential(vm)
+    ) return false
     return [vm.claude?.email, vm.email]
       .some((value) => Boolean(accountKey && String(value || '').trim().toLowerCase() === accountKey))
   }) || null

@@ -12,7 +12,7 @@ import type {
   NotifyThresholdsConfig,
   NotifyWecomConfig,
 } from '@/types/panel-routing'
-import { Play, RefreshCw, Send } from 'lucide-react'
+import { Play, RefreshCw, Send, Trash2 } from 'lucide-react'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
 import { fmtExpiresAt } from '@/lib/format'
@@ -42,6 +42,8 @@ const TABS: { key: NotifyTabKey; label: string }[] = [
   { key: 'rules', label: '告警阈值与防噪' },
   { key: 'channels', label: '通道与审计日志' },
 ]
+
+const SECRET_KEEP = '__KEEP__'
 
 const DEFAULT_EVENTS: NotifyEvents = {
   pool_empty: true,
@@ -445,12 +447,35 @@ export function NotifyPane({
     onError: (error: Error) => toast.error(error.message),
   })
 
-  const patch = (next: Partial<NotifyConfig>) =>
-    onChange({ ...config, ...next })
+  const patch = (
+    next: Partial<NotifyConfig>,
+    { telegramProxyEdited = false }: { telegramProxyEdited?: boolean } = {}
+  ) => {
+    const telegramNext = { ...telegram, ...(next.telegram || {}) }
+    if (
+      telegram.proxy_url_has_auth &&
+      !telegram.clear_proxy_url &&
+      !telegramProxyEdited
+    ) {
+      telegramNext.proxy_url = SECRET_KEEP
+    }
+    onChange({ ...config, ...next, telegram: telegramNext })
+  }
   const patchEmail = (next: Partial<NotifyEmailConfig>) =>
     patch({ email: { ...email, ...next } })
-  const patchTelegram = (next: Partial<NotifyTelegramConfig>) =>
-    patch({ telegram: { ...telegram, ...next } })
+  const patchTelegram = (next: Partial<NotifyTelegramConfig>) => {
+    const proxyEdited =
+      Object.prototype.hasOwnProperty.call(next, 'proxy_url') ||
+      Object.prototype.hasOwnProperty.call(next, 'clear_proxy_url')
+    const telegramNext = { ...telegram, ...next }
+    if (
+      Object.prototype.hasOwnProperty.call(next, 'proxy_url') &&
+      !Object.prototype.hasOwnProperty.call(next, 'proxy_url_has_auth')
+    ) {
+      telegramNext.proxy_url_has_auth = false
+    }
+    patch({ telegram: telegramNext }, { telegramProxyEdited: proxyEdited })
+  }
   const patchWecom = (next: Partial<NotifyWecomConfig>) =>
     patch({ wecom: { ...wecom, ...next } })
   const patchFeishu = (next: Partial<NotifyFeishuConfig>) =>
@@ -1216,8 +1241,18 @@ export function NotifyPane({
                 aria-label='Telegram 代理地址'
                 className='w-full min-w-56 font-mono text-xs sm:w-80'
                 maxLength={500}
-                placeholder='socks5h://127.0.0.1:1080'
-                value={telegram.proxy_url || ''}
+                value={
+                  telegram.proxy_url_has_auth &&
+                  (telegram.proxy_url === SECRET_KEEP ||
+                    telegram.proxy_url?.includes('***:***@'))
+                    ? ''
+                    : telegram.proxy_url || ''
+                }
+                placeholder={
+                  telegram.proxy_url_has_auth
+                    ? '已保存认证代理，留空保留原值'
+                    : 'socks5h://127.0.0.1:1080'
+                }
                 onChange={(event) =>
                   patchTelegram({
                     proxy_url: event.target.value,
@@ -1225,6 +1260,25 @@ export function NotifyPane({
                   })
                 }
               />
+              {telegram.proxy_url_set ? (
+                <Button
+                  type='button'
+                  variant='ghost'
+                  size='icon'
+                  aria-label='清除 Telegram 代理'
+                  title='清除 Telegram 代理'
+                  onClick={() =>
+                    patchTelegram({
+                      proxy_url: '',
+                      clear_proxy_url: true,
+                      proxy_url_has_auth: false,
+                      proxy_url_set: false,
+                    })
+                  }
+                >
+                  <Trash2 aria-hidden='true' />
+                </Button>
+              ) : null}
             </SettingRow>
             <SettingRow
               label='低优消息静音推送'

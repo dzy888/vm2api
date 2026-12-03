@@ -37,17 +37,35 @@ test('Claude credentials require live access, refresh, inference scope and unexp
     expires_at: Math.floor((now + 60_000) / 1000),
   })
   assert.equal(inspectManagedMagpieCredential('claude', credential, { now: now + 60_000 }).authenticated, false)
-  assert.equal(inspectManagedMagpieCredential('claude', { claudeAiOauth: { ...credential.claudeAiOauth, scopes: [] } }, { now }).authenticated, false)
+  assert.equal(
+    inspectManagedMagpieCredential('claude', { claudeAiOauth: { ...credential.claudeAiOauth, scopes: [] } }, { now })
+      .authenticated,
+    false,
+  )
 })
 
 test('AgY credentials require the provider token object and a live expiry', () => {
-  const credential = { email: 'agy@example.test', token: { access_token: 'access-secret', refresh_token: 'refresh-secret', expiry: new Date(now + 60_000).toISOString() } }
+  const credential = {
+    email: 'agy@example.test',
+    token: {
+      access_token: 'access-secret',
+      refresh_token: 'refresh-secret',
+      expiry: new Date(now + 60_000).toISOString(),
+    },
+  }
   assert.deepEqual(inspectManagedMagpieCredential('agy-cli', credential, { now }), {
     authenticated: true,
     identity: 'agy@example.test',
     expires_at: Math.floor((now + 60_000) / 1000),
   })
-  assert.equal(inspectManagedMagpieCredential('agy-cli', { token: { access_token: 'x', refresh_token: 'y', expiry: 'invalid' } }, { now }).authenticated, false)
+  assert.equal(
+    inspectManagedMagpieCredential(
+      'agy-cli',
+      { token: { access_token: 'x', refresh_token: 'y', expiry: 'invalid' } },
+      { now },
+    ).authenticated,
+    false,
+  )
 })
 
 test('login plan distinguishes Claude Web auth and deployment-provided AgY auth', () => {
@@ -59,7 +77,9 @@ test('login plan distinguishes Claude Web auth and deployment-provided AgY auth'
     credential_source: 'magpie-container-home',
     completion: '通过 Magpie Web 登录后，确认槽内 Claude CLI 凭据并执行账号探测',
   })
-  assert.throws(() => managedMagpieLoginPlan('/project', managedVm('agy-cli'), { agyAuthFile: '' }), { code: 'magpie_agy_auth_missing' })
+  assert.throws(() => managedMagpieLoginPlan('/project', managedVm('agy-cli'), { agyAuthFile: '' }), {
+    code: 'magpie_agy_auth_missing',
+  })
   const agy = managedMagpieLoginPlan('/project', managedVm('agy-cli'), { agyAuthFile: '/deployment/agy.json' })
   assert.equal(agy.method, 'deployment-credential')
   assert.equal(agy.credential_path, '/config/home/.gemini/antigravity-cli/antigravity-oauth-token')
@@ -76,10 +96,17 @@ test('credential reader is required and state never returns credential values', 
     readCredential: async ({ backend, agyAuthFile }) => {
       assert.equal(backend, 'agy-cli')
       assert.equal(agyAuthFile, '/deployment/agy.json')
-      return { token: { access_token: 'never-return-this', refresh_token: 'never-return-this-either', expiry: now + 60_000 } }
+      return {
+        token: { access_token: 'never-return-this', refresh_token: 'never-return-this-either', expiry: now + 60_000 },
+      }
     },
   })
-  assert.deepEqual(state, { backend: 'agy-cli', authenticated: true, reason: null, expires_at: Math.floor((now + 60_000) / 1000) })
+  assert.deepEqual(state, {
+    backend: 'agy-cli',
+    authenticated: true,
+    reason: null,
+    expires_at: Math.floor((now + 60_000) / 1000),
+  })
   assert.equal(JSON.stringify(state).includes('never-return'), false)
 })
 
@@ -89,17 +116,66 @@ test('account pin must come from verified Magpie account state', () => {
   assert.throws(() => managedMagpieLoginPin(vm, 'claude@example.test'), { code: 'magpie_account_pin_invalid' })
   assert.throws(() => managedMagpieLoginPin(vm, null), { code: 'magpie_account_unverified' })
   assert.equal(managedMagpieLoginPin(managedVm('agy-cli'), 'agy-cli/account-stable-id'), 'agy-cli/account-stable-id')
-  assert.throws(() => managedMagpieLoginPin(managedVm('agy-cli'), 'claude/account-stable-id'), { code: 'magpie_account_pin_invalid' })
+  assert.throws(() => managedMagpieLoginPin(managedVm('agy-cli'), 'claude/account-stable-id'), {
+    code: 'magpie_account_pin_invalid',
+  })
 })
 
 test('login account binding rejects an account or pin already owned by another slot', () => {
   const slots = [
-    { id: 'managed-one', managed: true, kernel: 'magpie', runtime_type: 'docker', magpie_account: 'Person@example.test', magpie_account_pin: 'agy-cli/account-1' },
+    {
+      id: 'managed-one',
+      managed: true,
+      kernel: 'magpie',
+      runtime_type: 'docker',
+      magpie_account: 'Person@example.test',
+      magpie_account_pin: 'agy-cli/account-1',
+    },
     { id: 'managed-empty', managed: true, kernel: 'magpie', runtime_type: 'docker', magpie_account: null },
-    { id: 'removed', magpie_slot: 'removed', magpie_account: 'old@example.test', unschedulable: { reason: 'magpie_slot_removed' } },
+    {
+      id: 'removed',
+      magpie_slot: 'removed',
+      magpie_account: 'old@example.test',
+      unschedulable: { reason: 'magpie_slot_removed' },
+    },
   ]
-  assert.equal(findManagedMagpieAccountOwner(slots, { account: 'person@EXAMPLE.test', pin: 'agy-cli/other' })?.id, 'managed-one')
-  assert.equal(findManagedMagpieAccountOwner(slots, { account: 'different@example.test', pin: 'AGY-CLI/ACCOUNT-1' })?.id, 'managed-one')
+  assert.equal(
+    findManagedMagpieAccountOwner(slots, { account: 'person@EXAMPLE.test', pin: 'agy-cli/other' })?.id,
+    'managed-one',
+  )
+  assert.equal(
+    findManagedMagpieAccountOwner(slots, { account: 'different@example.test', pin: 'AGY-CLI/ACCOUNT-1' })?.id,
+    'managed-one',
+  )
   assert.equal(findManagedMagpieAccountOwner(slots, { account: 'old@example.test', pin: 'claude/old' }), null)
-  assert.equal(findManagedMagpieAccountOwner(slots, { account: 'person@example.test', pin: 'agy-cli/account-1', excludeId: 'managed-one' }), null)
+  assert.equal(
+    findManagedMagpieAccountOwner(slots, {
+      account: 'person@example.test',
+      pin: 'agy-cli/account-1',
+      excludeId: 'managed-one',
+    }),
+    null,
+  )
+})
+
+test('native Claude account ownership only blocks running schedulable slots', () => {
+  const slots = [
+    { id: 'native-stopped', status: 'stopped', email: 'same@example.test', claude: { access_token: 'token' } },
+    {
+      id: 'native-paused',
+      status: 'running',
+      schedulable: false,
+      email: 'same@example.test',
+      claude: { access_token: 'token' },
+    },
+    {
+      id: 'native-active',
+      status: 'running',
+      schedulable: true,
+      email: 'active@example.test',
+      claude: { access_token: 'token' },
+    },
+  ]
+  assert.equal(findManagedMagpieAccountOwner(slots, { account: 'same@example.test' }), null)
+  assert.equal(findManagedMagpieAccountOwner(slots, { account: 'active@example.test' })?.id, 'native-active')
 })

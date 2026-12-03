@@ -1060,7 +1060,11 @@ test('catalog prefers manifest software_version, clears chained historical recom
   assert.equal(crag.ready, true)
   assert.equal(crag.version, '5.0.1')
 
-  const legacyPkg = path.join(root, 'share/crag/kernels/v2/packages/amd64-00000000-0000-0000-0000-000000000001')
+  const legacyPkg = path.join(
+    root,
+    'share/crag/kernels/v2/packages',
+    cragV2Arch() + '-00000000-0000-0000-0000-000000000001',
+  )
   fs.cpSync(pkg, legacyPkg, { recursive: true })
   const legacySha = createHash('sha256').update(updatedBytes).digest('hex')
   CRAG_PINNED_RELEASES.push({
