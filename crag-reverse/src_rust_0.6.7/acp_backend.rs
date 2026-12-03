@@ -30,6 +30,50 @@ pub const METHOD_SESSION_CANCEL: &str = "session/cancel";
 pub const METHOD_SESSION_CLOSE: &str = "session/close";
 pub const METHOD_SET_CONFIG_OPTION: &str = "session/set_config_option";
 
+impl AcpWorkerConfig {
+    /// Project a kernel `Config` (plus optional account binding) onto the ACP
+    /// worker settings used by 0.6.7.
+    pub fn from_config(config: &crate::Config, account: Option<&crate::ConfigAccount>) -> Self {
+        let acp_home = account
+            .and_then(|a| {
+                let path = PathBuf::from(&a.agy_home);
+                (!path.as_os_str().is_empty()).then_some(path)
+            })
+            .unwrap_or_else(|| PathBuf::from(&config.run_dir).join("acp"));
+        let work_dir = account
+            .and_then(|a| {
+                let path = PathBuf::from(&a.work_dir);
+                (!path.as_os_str().is_empty()).then_some(path)
+            })
+            .unwrap_or_else(|| acp_home.join("workspace"));
+        let mut identity = crate::identity_env::IdentityEnv::new(
+            account
+                .map(|a| a.env_id.clone())
+                .filter(|id| !id.is_empty())
+                .unwrap_or_default(),
+        );
+        identity.installation_id_prefix = config.installation_id_prefix.clone();
+        identity.locale = config.locale.clone();
+        identity.timezone = config.timezone.clone();
+        identity.computer_profile_path = config.computer_profile_path.clone();
+        identity.computer_system_dir = config.computer_system_dir.clone();
+        Self {
+            agy_bin: config.agy_bin.clone(),
+            acp_home,
+            work_dir,
+            include_default_customizations: config.acp_include_default_customizations,
+            startup_timeout_ms: config.acp_startup_timeout_ms,
+            max_sessions: config.acp_max_sessions_per_worker,
+            memory_limit_bytes: config.memory_limit_bytes,
+            slot_rss_soft_limit_bytes: config.slot_rss_soft_limit_bytes,
+            acp_worker_base_rss_mib: 96,
+            rules_mode: config.rules_mode,
+            rules_text: config.rules_text.clone(),
+            identity: Some(identity),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AcpWorkerConfig {
     pub agy_bin: PathBuf,

@@ -201,6 +201,68 @@ pub enum SystemPromptMode {
 /// Extract the prompt text the core appends after the meta JSON: Gemini
 /// `contents[].parts[].text`, Anthropic `messages[].content`, or OpenAI
 /// `messages[].content`. Multiple text parts are separated by a blank line.
+/// Inline images from Gemini/Anthropic/OpenAI bodies, normalised for ACP.
+pub fn images_from_body(body: &Value) -> Vec<Value> {
+    let mut out = Vec::new();
+    let mut push = |mime: &str, data: &str| {
+        if !data.is_empty() {
+            out.push(serde_json::json!({ "mimeType": mime, "data": data }));
+        }
+    };
+    if let Some(items) = body.get("contents").and_then(Value::as_array) {
+        for item in items {
+            for part in item.get("parts").and_then(Value::as_array).into_iter().flatten() {
+                if let Some(inline) = part.get("inline_data").or_else(|| part.get("inlineData")) {
+                    let mime = inline
+                        .get("mime_type")
+                        .or_else(|| inline.get("mimeType"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("image/png");
+                    if let Some(data) = inline.get("data").and_then(Value::as_str) {
+                        push(mime, data);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(items) = body.get("messages").and_then(Value::as_array) {
+        for item in items {
+            match item.get("content") {
+                Some(Value::Array(blocks)) => {
+                    for block in blocks {
+                        if let Some(source) = block.get("source") {
+                            let mime = source
+                                .get("media_type")
+                                .and_then(Value::as_str)
+                                .unwrap_or("image/png");
+                            if let Some(data) = source.get("data").and_then(Value::as_str) {
+                                push(mime, data);
+                            }
+                        }
+                        if let Some(url) = block
+                            .get("image_url")
+                            .and_then(|v| v.get("url"))
+                            .and_then(Value::as_str)
+                        {
+                            if let Some((mime, data)) = parse_data_url(url) {
+                                push(mime, data);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+fn parse_data_url(url: &str) -> Option<(&str, &str)> {
+    let rest = url.strip_prefix("data:")?;
+    let (mime, data) = rest.split_once(";base64,")?;
+    Some((mime, data))
+}
+
 pub fn prompt_from_body(body: &Value) -> Vec<u8> {
     let mut parts: Vec<String> = Vec::new();
     if let Some(items) = body.get("contents").and_then(Value::as_array) {
@@ -415,6 +477,38 @@ pub fn ring_decode(bytes: &[u8]) -> Result<FromBridge, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn images_normalise_across_protocols() {
+        let gemini = serde_json::json!({
+            "contents": [{ "parts": [
+                { "text": "hi" },
+                { "inline_data": { "mime_type": "image/png", "data": "AAA" } }
+            ]}]
+        });
+        assert_eq!(images_from_body(&gemini).len(), 1);
+
+        let anthropic = serde_json::json!({
+            "messages": [{ "content": [
+                { "type": "image", "source": { "type": "base64", "media_type": "image/jpeg", "data": "BBB" } }
+            ]}]
+        });
+        let out = images_from_body(&anthropic);
+        assert_eq!(out[0]["mimeType"], "image/jpeg");
+
+        let openai = serde_json::json!({
+            "messages": [{ "content": [
+                { "type": "image_url", "image_url": { "url": "data:image/webp;base64=CCC" } }
+            ]}]
+        });
+        assert!(images_from_body(&openai).is_empty());
+        let openai = serde_json::json!({
+            "messages": [{ "content": [
+                { "type": "image_url", "image_url": { "url": "data:image/webp;base64,CCC" } }
+            ]}]
+        });
+        assert_eq!(images_from_body(&openai)[0]["data"], "CCC");
+    }
 
     #[test]
     fn provider_start_captured_shape_decodes() {

@@ -187,22 +187,34 @@ text / thought / tool call / usage / stop events, and
 counters, `finishReason`). `AcpAccountWorker::drain_updates_to_sse` flushes
 the buffered notifications after a turn.
 
+## Increment 10 — ACP dispatch path
+
+`AcpWorkerConfig::from_config` projects the kernel config (and optional
+account binding) onto worker settings. `AcpWorkerSlot::run_json_turn` turns a
+request envelope into a prompt plus normalised images, runs the ACP turn and
+folds buffered updates into a `JsonTurnResult`. `server::dispatch_acp_turn`
+keeps one worker per runtime, opens a session per request, enforces the live
+cap and closes the session afterwards. It is selected for non-streaming turns
+when `CRAGGEMINI_ACP_HEADLESS` is set or `x-craggemini-acp: 1` is sent and
+`agy_bin` exists; otherwise the bridge/pool path is unchanged. Image
+extraction handles Gemini `inline_data`, Anthropic base64 `source` and OpenAI
+`data:` URLs.
+
 ## Verification
 
 - `cargo check --offline` on `rustc 1.100.0`: passes.
-- `cargo test --lib`: 37 passed (obfuscate, config validation, protocol
-  shapes, ACP client/rotation/lifecycle/reactor/update mapping, MCP
-  defer-ack/LRU, SHM chunks/strict read/kind gate, bridge envelope decode,
-  agent rules, identity env).
+- `cargo test --lib`: 38 passed (obfuscate, config validation, protocol
+  shapes/images, ACP client/rotation/lifecycle/reactor/update mapping/turn,
+  MCP defer-ack/LRU, SHM chunks/strict read/kind gate, bridge envelope
+  decode, agent rules, identity env).
 - The 0.6.7 license-free path is unchanged in principle: same payload key and
   AES-256-GCM envelope, v1–v3 entitlements accepted under `legacy_until`, so
   the 0.5.x `CRAGGEMINI_LICENSE_BYPASS` short-circuit still applies.
 
 ## Remaining work
 
-1. Connect the ACP streaming adapter to the HTTP dispatch path (the
-   conversion exists; `server::dispatch_turn` still always takes the bridge
-   path).
+1. Stream ACP turns: `dispatch_acp_turn` covers non-streaming requests; the
+   `session/update` frames still need a streaming response adapter.
 2. Route `/internal/mcp/{tools,listed,call,cancel,events}` through
    `SessionMcpRegistry` as well as the global coordinator; the global path and
    replay/LRU surfaces are done.

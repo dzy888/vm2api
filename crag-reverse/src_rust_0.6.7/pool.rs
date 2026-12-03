@@ -783,6 +783,47 @@ impl AcpWorkerSlot {
             .await
     }
 
+    /// Execute one non-streaming turn and fold the buffered ACP updates into a
+    /// `JsonTurnResult`.
+    pub async fn run_json_turn(
+        &mut self,
+        envelope: &crate::protocol::Envelope,
+        session_id: &str,
+        timeout: std::time::Duration,
+    ) -> Result<crate::server::JsonTurnResult, crate::acp_backend::AcpError> {
+        use crate::acp_backend::{classify_update, AcpStreamEvent};
+        let prompt = String::from_utf8_lossy(&crate::protocol::prompt_from_body(&envelope.body))
+            .into_owned();
+        let images = crate::protocol::images_from_body(&envelope.body);
+        let result = self.prompt(session_id, &prompt, &images, timeout).await?;
+        let updates = std::mem::take(&mut self.worker.updates);
+        let mut text = String::new();
+        for update in &updates {
+            if let AcpStreamEvent::Text(chunk) = classify_update(update) {
+                text.push_str(&chunk);
+            }
+        }
+        if text.is_empty() {
+            for key in ["text", "output_text", "outputText"] {
+                if let Some(value) = result.get(key).and_then(serde_json::Value::as_str) {
+                    text.push_str(value);
+                    break;
+                }
+            }
+        }
+        let stop = result
+            .get("stopReason")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("STOP")
+            .to_string();
+        let usage = result.get("usage").cloned();
+        Ok(crate::server::JsonTurnResult {
+            status: 200,
+            body: serde_json::json!({ "text": text, "stop_reason": stop }),
+            usage,
+        })
+    }
+
     pub async fn close_session(
         &mut self,
         session_id: &str,

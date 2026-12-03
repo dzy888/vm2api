@@ -82,6 +82,8 @@ pub struct Runtime {
     /// Pool mode: the host readiness probe expects `pool.enabled/ready` instead
     /// of a `native_pid`, because workers are spawned per account on demand.
     pub pool_mode: bool,
+    /// 0.6.7 headless ACP worker, created on first ACP turn.
+    pub acp: tokio::sync::Mutex<Option<crate::pool::AcpWorkerSlot>>,
 }
 
 impl Runtime {
@@ -279,6 +281,7 @@ pub async fn run_with_license(
         license: std::sync::Mutex::new(None),
         warm_ready: Arc::new(std::sync::atomic::AtomicBool::new(!pool_mode)),
         pool_mode,
+        acp: tokio::sync::Mutex::new(None),
     });
     runtime.check_license()?;
     if pool_mode {
@@ -493,9 +496,21 @@ fn build_envelope(headers: &HeaderMap, body: Value, stream: bool, request_id: St
     }
 }
 
+fn acp_requested(envelope: &Envelope) -> bool {
+    if std::env::var_os("CRAGGEMINI_ACP_HEADLESS").is_some() {
+        return true;
+    }
+    envelope.headers.iter().any(|(name, value)| {
+        name.eq_ignore_ascii_case("x-craggemini-acp") && value == "1"
+    })
+}
+
 /// `server::dispatch_turn` @ 0x304580.
 pub async fn dispatch_turn(rt: Arc<Runtime>, envelope: Envelope) -> Result<Delivery, Response> {
     rt.check_license()?;
+    if !envelope.stream && acp_requested(&envelope) && rt.bridge.config.agy_bin.exists() {
+        return dispatch_acp_turn(rt, envelope).await;
+    }
     if envelope.stream {
         let (delivery, key, done) = {
             let mut pool = rt.pool.lock().await;
@@ -516,6 +531,42 @@ pub async fn dispatch_turn(rt: Arc<Runtime>, envelope: Envelope) -> Result<Deliv
             .map(Delivery::Json)
             .map_err(Failure::into_response)
     }
+}
+
+/// `server::dispatch_acp_turn`: headless ACP path (`acp_headless_v1`).
+///
+/// One worker is kept per runtime; sessions are opened per request and closed
+/// after the turn so the account never exceeds its live-session cap.
+pub async fn dispatch_acp_turn(
+    rt: Arc<Runtime>,
+    envelope: Envelope,
+) -> Result<Delivery, Response> {
+    rt.check_license()?;
+    let config = rt.bridge.config.clone();
+    let account = config.accounts.iter().find(|a| a.enabled);
+    let worker_cfg = crate::acp_backend::AcpWorkerConfig::from_config(&config, account);
+    let log_file = std::path::PathBuf::from(&config.run_dir).join("acp.log");
+    let mut worker = rt.acp.lock().await;
+    if worker.is_none() {
+        let slot = crate::pool::AcpWorkerSlot::spawn(worker_cfg, log_file)
+            .await
+            .map_err(|e| {
+                Failure::new(503, "acp_invalid_binary", &e.to_string()).into_response()
+            })?;
+        *worker = Some(slot);
+    }
+    let slot = worker.as_mut().expect("acp worker");
+    let session_id = slot
+        .new_session(&envelope.request_id)
+        .await
+        .map_err(|e| Failure::new(502, "acp_executor_error", &e.to_string()).into_response())?;
+    let timeout = std::time::Duration::from_millis(config.idle_timeout_ms.max(1));
+    let result = slot
+        .run_json_turn(&envelope, &session_id, timeout)
+        .await
+        .map_err(|e| Failure::new(502, "acp_turn_failed", &e.to_string()).into_response());
+    let _ = slot.close_session(&session_id).await;
+    result.map(Delivery::Json)
 }
 
 /// `server::dispatch_pool_turn`: lease a pool slot instead of a fixed bridge.
