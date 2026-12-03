@@ -259,6 +259,82 @@ pub fn build_session_close_params(session_id: &str) -> Value {
     json!({ "sessionId": session_id })
 }
 
+/// `session/load` params: reopen an existing conversation.
+pub fn build_session_load_params(session_id: &str, conversation_id: &str) -> Value {
+    json!({ "sessionId": session_id, "conversationId": conversation_id })
+}
+
+/// `session/resume` params: attach to a live session id.
+pub fn build_session_resume_params(session_id: &str) -> Value {
+    json!({ "sessionId": session_id })
+}
+
+/// `session/set_config_option` params.
+pub fn build_set_config_option_params(session_id: &str, option_id: &str, value: &str) -> Value {
+    json!({ "sessionId": session_id, "optionId": option_id, "value": value })
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SessionNewResult {
+    #[serde(default)]
+    pub session_id: String,
+    #[serde(default)]
+    pub models: Vec<Value>,
+    #[serde(default)]
+    pub current_model_id: Option<String>,
+    #[serde(default)]
+    pub config_options: Value,
+    #[serde(default)]
+    pub modes: Value,
+}
+
+/// `acp_backend::parse_session_new_result`: `session/new` must yield a session
+/// id and at least one model, otherwise the worker is `acp_models_uninitialized`.
+pub fn parse_session_new_result(result: &Value) -> Result<SessionNewResult, &'static str> {
+    let session_id = result
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    if session_id.is_empty() {
+        return Err("ACP session/new returned without sessionId");
+    }
+    let models = result
+        .get("models")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if models.is_empty() {
+        return Err(ERR_ACP_MODELS_UNINITIALIZED);
+    }
+    Ok(SessionNewResult {
+        session_id,
+        models,
+        current_model_id: result
+            .get("currentModelId")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        config_options: result.get("configOptions").cloned().unwrap_or(Value::Null),
+        modes: result.get("modes").cloned().unwrap_or(Value::Null),
+    })
+}
+
+/// `acp_backend::select_model`: resolve a requested model against the advertised
+/// ids, or the first advertised model when none was requested.
+pub fn select_model<'a>(models: &'a [String], requested: Option<&str>) -> Result<&'a str, &'static str> {
+    if models.is_empty() {
+        return Err("acp_model_unspecified");
+    }
+    match requested {
+        None => Ok(models[0].as_str()),
+        Some(want) => models
+            .iter()
+            .find(|model| model.as_str() == want)
+            .map(String::as_str)
+            .ok_or("model_not_found"),
+    }
+}
+
 /// `acp_update_to_gemini_sse` / `acp_terminal_to_gemini_sse`: translate a
 /// `session/update` notification into the Gemini SSE envelope the core streams.
 pub fn acp_update_to_gemini_sse(update: &Value) -> Option<String> {
@@ -430,14 +506,76 @@ impl AcpAccountWorker {
         }
     }
 
-    /// `cancel_pending_rpc` / `cleanup_turn` helpers.
-    pub async fn cancel_pending_rpc(&mut self, session_id: &str) -> std::io::Result<()> {
+    /// Send a JSON-RPC request and return its id.
+    pub async fn request(&mut self, method: &str, params: Value) -> std::io::Result<u32> {
         let id = self.next_request_id();
         self.send_raw_json(&json!({
-            "jsonrpc": "2.0", "id": id, "method": METHOD_SESSION_CANCEL,
-            "params": { "sessionId": session_id }
+            "jsonrpc": "2.0", "id": id, "method": method, "params": params
         }))
+        .await?;
+        Ok(id)
+    }
+
+    pub async fn initialize(&mut self) -> std::io::Result<u32> {
+        self.request(METHOD_INITIALIZE, build_initialize_params()).await
+    }
+
+    pub async fn session_new(&mut self) -> std::io::Result<u32> {
+        self.request(METHOD_SESSION_NEW, build_session_base_params(&self.cfg))
+            .await
+    }
+
+    pub async fn session_load(
+        &mut self,
+        session_id: &str,
+        conversation_id: &str,
+    ) -> std::io::Result<u32> {
+        self.request(
+            METHOD_SESSION_LOAD,
+            build_session_load_params(session_id, conversation_id),
+        )
         .await
+    }
+
+    pub async fn session_resume(&mut self, session_id: &str) -> std::io::Result<u32> {
+        self.request(METHOD_SESSION_RESUME, build_session_resume_params(session_id))
+            .await
+    }
+
+    pub async fn session_prompt(
+        &mut self,
+        session_id: &str,
+        prompt: &str,
+        images: &[Value],
+    ) -> std::io::Result<u32> {
+        self.request(
+            METHOD_SESSION_PROMPT,
+            build_prompt_params(session_id, prompt, images),
+        )
+        .await
+    }
+
+    pub async fn set_config_option(
+        &mut self,
+        session_id: &str,
+        option_id: &str,
+        value: &str,
+    ) -> std::io::Result<u32> {
+        self.request(
+            METHOD_SET_CONFIG_OPTION,
+            build_set_config_option_params(session_id, option_id, value),
+        )
+        .await
+    }
+
+    /// `cancel_pending_rpc` / `cleanup_turn` helpers.
+    pub async fn cancel_pending_rpc(&mut self, session_id: &str) -> std::io::Result<()> {
+        self.request(
+            METHOD_SESSION_CANCEL,
+            json!({ "sessionId": session_id }),
+        )
+        .await?;
+        Ok(())
     }
 
     pub fn rss_bytes(&self) -> Option<u64> {
@@ -469,12 +607,12 @@ impl AcpAccountWorker {
 
     /// `session/close` before disposal.
     pub async fn close_session(&mut self, session_id: &str) -> std::io::Result<()> {
-        let id = self.next_request_id();
-        self.send_raw_json(&json!({
-            "jsonrpc": "2.0", "id": id, "method": METHOD_SESSION_CLOSE,
-            "params": build_session_close_params(session_id)
-        }))
-        .await
+        self.request(
+            METHOD_SESSION_CLOSE,
+            build_session_close_params(session_id),
+        )
+        .await?;
+        Ok(())
     }
 }
 
@@ -571,6 +709,27 @@ mod tests {
         let params = build_prompt_params("s1", "hi", &[serde_json::json!({"mimeType": "image/png"})]);
         assert_eq!(params["sessionId"], "s1");
         assert_eq!(params["images"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn session_new_requires_model() {
+        let ok = parse_session_new_result(&serde_json::json!({
+            "sessionId": "s1",
+            "models": [{"id": "gemini-3"}]
+        }))
+        .unwrap();
+        assert_eq!(ok.session_id, "s1");
+        assert!(parse_session_new_result(&serde_json::json!({"sessionId": "s1"})).is_err());
+        assert!(parse_session_new_result(&serde_json::json!({"models": []})).is_err());
+    }
+
+    #[test]
+    fn model_selection_prefers_requested() {
+        let models = vec!["a".to_string(), "b".to_string()];
+        assert_eq!(select_model(&models, None).unwrap(), "a");
+        assert_eq!(select_model(&models, Some("b")).unwrap(), "b");
+        assert_eq!(select_model(&models, Some("c")).unwrap_err(), "model_not_found");
+        assert!(select_model(&[], None).is_err());
     }
 
     #[test]

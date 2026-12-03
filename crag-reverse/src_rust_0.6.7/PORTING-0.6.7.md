@@ -96,25 +96,35 @@ not split out yet.
 - `license`: synthetic grant now reports status `bound` (0.6.7 vocabulary)
   with `offline`/`kernel` binding, so serving stays license-free.
 
+## Increment 3 — lifecycle and HTTP glue
+
+- `acp_backend`: request helper plus `initialize`, `session_new`,
+  `session_load`, `session_resume`, `session_prompt`, `set_config_option`,
+  `close_session`; `parse_session_new_result` (`sessionId`, `models`,
+  `currentModelId`, `configOptions`, `modes`, `acp_models_uninitialized`) and
+  `select_model` (`acp_model_unspecified`, `model_not_found`).
+- `server`: `/internal/mcp/tools` honours `?defer_ack=1`;
+  `/internal/mcp/events` replays buffered events for `?since=` using SSE `id:`
+  and then streams live events.
+
 ## Verification
 
 - `cargo check --offline` on `rustc 1.100.0`: passes.
-- `cargo test --lib`: 24 passed (obfuscate, ACP params/rotation, MCP defer-ack
-  and LRU, SHM chunks/strict read, agent rules, identity env).
+- `cargo test --lib`: 26 passed (obfuscate, ACP client/rotation/lifecycle,
+  MCP defer-ack/LRU, SHM chunks/strict read, agent rules, identity env).
 - The 0.6.7 license-free path is unchanged in principle: same payload key and
   AES-256-GCM envelope, v1–v3 entitlements accepted under `legacy_until`, so
   the 0.5.x `CRAGGEMINI_LICENSE_BYPASS` short-circuit still applies.
 
 ## Remaining work
 
-1. Drive the ACP session lifecycle end-to-end: the parameter builders,
-   `session/close`, rotation flags and spawn-time policy are in place, but the
-   request/response loop still needs `session/new|prompt|resume|load|
-   set_config_option|cancel` dispatch and the `acp_models_uninitialized`
-   check.
-2. Route `/internal/mcp/{tools,listed,call,cancel,events}` through the
-   coordinator: `defer_ack`, event replay and LRU eviction are implemented as
-   surfaces; the Axum handlers still need to call them.
+1. Complete the ACP reactor: the request builders and parsers exist, but the
+   long-running task that matches responses to ids, fans `session/update` out
+   to SSE, and rotates `acp_worker_draining` workers is still to be wired into
+   the pool.
+2. Route `/internal/mcp/{tools,listed,call,cancel,events}` through
+   `SessionMcpRegistry` as well as the global coordinator; the global path and
+   replay/LRU surfaces are done.
 3. Decode the v3 bridge frame kinds (`native_tool_shm|inline`,
    `provider_sse_shm`, `subagent_start|sse|end`, `control_result`) in
    `bridge.rs`; the ring/chunk integrity checks are done.

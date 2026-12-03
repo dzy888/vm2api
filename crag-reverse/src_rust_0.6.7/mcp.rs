@@ -91,11 +91,18 @@ pub struct McpState {
 /// Waits for a client to claim a parked MCP call (`/internal/mcp/listed` or
 /// `/internal/mcp/call`), or for the call timeout. Every state change is also
 /// broadcast as an SSE event for `/internal/mcp/events`.
+#[derive(Debug, Clone)]
+pub struct McpEvent {
+    pub seq: u64,
+    pub event: String,
+    pub data: Value,
+}
+
 pub struct McpCoordinator {
     pub state: Arc<Mutex<McpState>>,
-    pub events: broadcast::Sender<String>,
+    pub events: broadcast::Sender<McpEvent>,
     seq: std::sync::atomic::AtomicU64,
-    log: std::sync::Mutex<std::collections::VecDeque<(u64, String)>>,
+    log: std::sync::Mutex<std::collections::VecDeque<McpEvent>>,
 }
 
 impl Default for McpCoordinator {
@@ -120,23 +127,27 @@ impl McpCoordinator {
     fn emit(&self, event: &str, data: Value) {
         use std::sync::atomic::Ordering;
         let seq = self.seq.fetch_add(1, Ordering::AcqRel) + 1;
-        let frame = format!("id: {seq}\nevent: {event}\ndata: {data}\n\n");
+        let event = McpEvent {
+            seq,
+            event: event.to_string(),
+            data,
+        };
         {
             let mut log = self.log.lock().unwrap();
             if log.len() == EVENT_LOG_CAPACITY {
                 log.pop_front();
             }
-            log.push_back((seq, frame.clone()));
+            log.push_back(event.clone());
         }
-        let _ = self.events.send(frame);
+        let _ = self.events.send(event);
     }
 
-    /// `/internal/mcp/events?since=` replay: frames with `seq > since`.
-    pub fn events_since(&self, since: u64) -> Vec<String> {
+    /// `/internal/mcp/events?since=` replay: events with `seq > since`.
+    pub fn events_since(&self, since: u64) -> Vec<McpEvent> {
         let log = self.log.lock().unwrap();
         log.iter()
-            .filter(|(seq, _)| *seq > since)
-            .map(|(_, frame)| frame.clone())
+            .filter(|event| event.seq > since)
+            .cloned()
             .collect()
     }
 
@@ -235,7 +246,7 @@ impl McpCoordinator {
         )
     }
 
-    pub fn subscribe(&self) -> broadcast::Receiver<String> {
+    pub fn subscribe(&self) -> broadcast::Receiver<McpEvent> {
         self.events.subscribe()
     }
 

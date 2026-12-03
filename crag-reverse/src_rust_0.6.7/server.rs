@@ -7,7 +7,7 @@
 use std::sync::Arc;
 
 use axum::body::Body;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, Method, Request, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -323,11 +323,11 @@ pub async fn serve_http(runtime: Arc<Runtime>, config: crate::Config) {
         .route("/internal/v1/conversations/resume", post(internal_resume))
         .route("/internal/v1/subagents/{*path}", post(internal_subagent))
         .route("/internal/v1/accounts/{*path}", post(internal_account_route))
-        .route("/internal/mcp/tools", get(mcp_tools))
+        .route("/internal/mcp/tools", get(mcp_tools_query))
         .route("/internal/mcp/listed", post(mcp_listed))
         .route("/internal/mcp/call", post(mcp_call))
         .route("/internal/mcp/cancel", post(mcp_cancel))
-        .route("/internal/mcp/events", get(mcp_events))
+        .route("/internal/mcp/events", get(mcp_events_query))
         .with_state(runtime);
     let socket = std::path::Path::new(&config.run_dir).join("kernel.sock");
     if let Some(parent) = socket.parent() {
@@ -965,6 +965,18 @@ async fn mcp_tools(State(rt): State<Arc<Runtime>>, _headers: HeaderMap) -> Respo
     axum::Json(json!({ "revision": revision, "tools": tools })).into_response()
 }
 
+/// `/internal/mcp/tools?defer_ack=1` (0.6.7).
+async fn mcp_tools_query(
+    State(rt): State<Arc<Runtime>>,
+    Query(query): Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    let defer_ack = matches!(
+        query.get("defer_ack").map(String::as_str),
+        Some("1" | "true" | "yes")
+    );
+    axum::Json(rt.mcp.tools_response(defer_ack).await).into_response()
+}
+
 async fn mcp_listed(State(rt): State<Arc<Runtime>>, _headers: HeaderMap, body: Bytes) -> Response {
     #[derive(serde::Deserialize)]
     struct Listed {
@@ -1006,9 +1018,40 @@ async fn mcp_cancel(State(rt): State<Arc<Runtime>>, _headers: HeaderMap, body: B
 async fn mcp_events(State(rt): State<Arc<Runtime>>, _headers: HeaderMap) -> Response {
     let stream = BroadcastStream::new(rt.mcp.subscribe()).filter_map(|item| async move {
         item.ok()
-            .map(|chunk| Ok::<_, std::convert::Infallible>(Event::default().data(chunk)))
+            .map(|event| Ok::<_, std::convert::Infallible>(mcp_sse_event(event)))
     });
     Sse::new(stream)
+        .keep_alive(KeepAlive::default())
+        .into_response()
+}
+
+fn mcp_sse_event(event: crate::mcp::McpEvent) -> Event {
+    Event::default()
+        .id(event.seq.to_string())
+        .event(event.event)
+        .data(event.data.to_string())
+}
+
+/// `/internal/mcp/events?since=<seq>` (0.6.7): replay buffered frames, then live.
+async fn mcp_events_query(
+    State(rt): State<Arc<Runtime>>,
+    Query(query): Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    let since = query
+        .get("since")
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(0);
+    let replay = rt.mcp.events_since(since);
+    let replay_stream = futures_util::stream::iter(
+        replay
+            .into_iter()
+            .map(|event| Ok::<_, std::convert::Infallible>(mcp_sse_event(event))),
+    );
+    let live = BroadcastStream::new(rt.mcp.subscribe()).filter_map(|item| async move {
+        item.ok()
+            .map(|event| Ok::<_, std::convert::Infallible>(mcp_sse_event(event)))
+    });
+    Sse::new(replay_stream.chain(live))
         .keep_alive(KeepAlive::default())
         .into_response()
 }
