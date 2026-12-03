@@ -1,0 +1,30 @@
+// FUN_0024b3c0
+
+void FUN_0024b3c0(long *param_1)
+
+{
+  long lVar1;
+  undefined *puVar2;
+  undefined8 *puVar3;
+  long lVar4;
+  
+  puVar2 = PTR_free_00713af8;
+  lVar1 = param_1[1];
+  lVar4 = param_1[2];
+  if (lVar4 != 0) {
+    puVar3 = (undefined8 *)(lVar1 + 0x18);
+    do {
+      if (puVar3[-1] != 0) {
+        (*(code *)puVar2)(*puVar3);
+      }
+      puVar3 = puVar3 + 5;
+      lVar4 = lVar4 + -1;
+    } while (lVar4 != 0);
+  }
+  if (*param_1 == 0) {
+    return;
+  }
+  (*(code *)PTR_free_00713af8)(lVar1);
+  return;
+}
+

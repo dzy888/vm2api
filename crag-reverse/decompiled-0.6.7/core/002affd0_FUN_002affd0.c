@@ -1,0 +1,67 @@
+// FUN_002affd0
+
+undefined8 * FUN_002affd0(undefined8 *param_1,undefined8 *param_2,undefined8 *param_3,ulong param_4)
+
+{
+  undefined8 uVar1;
+  undefined8 uVar2;
+  ulong uVar3;
+  undefined8 uVar4;
+  ulong uVar5;
+  undefined *puVar6;
+  int iVar7;
+  ulong uVar8;
+  ulong uVar9;
+  ulong uVar10;
+  
+  if (7 < param_4) {
+    param_4 = param_4 >> 3;
+    param_1 = (undefined8 *)FUN_002affd0(param_1,param_1 + param_4 * 8,param_1 + param_4 * 0xe);
+    param_2 = (undefined8 *)
+              FUN_002affd0(param_2,param_2 + param_4 * 8,param_2 + param_4 * 0xe,param_4);
+    param_3 = (undefined8 *)
+              FUN_002affd0(param_3,param_3 + param_4 * 8,param_3 + param_4 * 0xe,param_4);
+  }
+  puVar6 = PTR_memcmp_00713af0;
+  uVar1 = *param_1;
+  uVar9 = param_1[1];
+  uVar2 = *param_2;
+  uVar3 = param_2[1];
+  uVar8 = uVar3;
+  if (uVar9 < uVar3) {
+    uVar8 = uVar9;
+  }
+  iVar7 = (*(code *)PTR_memcmp_00713af0)(uVar1,uVar2,uVar8);
+  uVar8 = uVar9 - uVar3;
+  if (iVar7 != 0) {
+    uVar8 = (long)iVar7;
+  }
+  uVar4 = *param_3;
+  uVar5 = param_3[1];
+  uVar10 = uVar9;
+  if (uVar5 <= uVar9) {
+    uVar10 = uVar5;
+  }
+  iVar7 = (*(code *)puVar6)(uVar1,uVar4,uVar10);
+  uVar9 = uVar9 - uVar5;
+  if (iVar7 != 0) {
+    uVar9 = (long)iVar7;
+  }
+  if (-1 < (long)(uVar9 ^ uVar8)) {
+    uVar9 = uVar5;
+    if (uVar3 < uVar5) {
+      uVar9 = uVar3;
+    }
+    iVar7 = (*(code *)PTR_memcmp_00713af0)(uVar2,uVar4,uVar9);
+    uVar9 = uVar3 - uVar5;
+    if (iVar7 != 0) {
+      uVar9 = (long)iVar7;
+    }
+    param_1 = param_2;
+    if ((long)(uVar9 ^ uVar8) < 0) {
+      param_1 = param_3;
+    }
+  }
+  return param_1;
+}
+

@@ -1,0 +1,19 @@
+// FUN_00629560
+
+void FUN_00629560(undefined8 *param_1,undefined8 param_2,undefined8 param_3)
+
+{
+  long lVar1;
+  
+  lVar1 = (*(code *)PTR_malloc_00713ae0)(param_3);
+  if (lVar1 == 0) {
+                    /* WARNING: Subroutine does not return */
+    FUN_006516ab(1,param_3);
+  }
+  (*(code *)PTR_memcpy_00713ae8)(lVar1,param_2,param_3);
+  *param_1 = param_3;
+  param_1[1] = lVar1;
+  param_1[2] = param_3;
+  return;
+}
+

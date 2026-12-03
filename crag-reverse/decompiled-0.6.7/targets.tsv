@@ -1,0 +1,55 @@
+4ae940	FUN_004ae940	acp	acp_protocol_err
+4ad7e0	FUN_004ad7e0	acp	acp_protocol_err
+2e8960	FUN_002e8960	acp	acp_startup_time
+310d80	FUN_00310d80	acp	max_acp_prompt_t
+4ac650	FUN_004ac650	thinking	invalid_thinking
+5aa440	FUN_005aa440	subagent	additional_toolsnal/v1/subagents
+5d9f00	FUN_005d9f00	subagent	additional_toolsnal/v1/subagents
+312310	FUN_00312310	provider_sse	provider_sse_shm
+52bb60	FUN_0052bb60	subagent	active_subagents
+5df0e0	FUN_005df0e0	thinking	thinking
+4f6b10	FUN_004f6b10	thinking	thinking
+5be740	FUN_005be740	thinking	thinking
+4f4b30	FUN_004f4b30	thinking	thinking
+549180	FUN_00549180	acp	max_live_acp_ses
+231120	FUN_00231120	subagent	subagents
+315360	FUN_00315360	subagent	subagents
+233cd0	FUN_00233cd0	subagent	subagent_id
+2ff850	FUN_002ff850	subagent	subagent_id
+2d1170	FUN_002d1170	license	license_id
+235270	FUN_00235270	license	license_id
+30d4d0	FUN_0030d4d0	acp	escape_slash_in_acp
+323d80	FUN_00323d80	subagent	allow_subagents
+241240	FUN_00241240	subagent	allow_subagents
+3243f0	FUN_003243f0	thinking	thinking_level
+302040	FUN_00302040	permit	permit_sha256
+35a7e0	FUN_0035a7e0	provider_sse	provider_startprovider_ssenative_tool_shmnative_tool_inline
+627810	FUN_00627810	license	license expired
+54ba20	FUN_0054ba20	acp	acp pool state poisoned
+3e8180	FUN_003e8180	acp	acp pool state poisoned
+3a9c50	FUN_003a9c50	acp	acp pool state poisoned
+539610	FUN_00539610	acp	acp pool state poisoned
+5382b0	FUN_005382b0	acp	acp pool state poisoned
+53f290	FUN_0053f290	acp	acp pool state poisoned
+2161d0	FUN_002161d0	acp	acp pool state poisoned
+496450	FUN_00496450	acp	acp pool state poisoned
+216440	FUN_00216440	acp	acp pool state poisoned
+215b00	FUN_00215b00	acp	acp pool state poisoned
+53ddf0	FUN_0053ddf0	acp	acp pool state poisoned
+215dd0	FUN_00215dd0	acp	acp pool state poisoned
+215f60	FUN_00215f60	acp	acp pool state poisoned
+53c830	FUN_0053c830	acp	acp pool state poisoned
+53cd80	FUN_0053cd80	acp	acp pool state poisoned
+214ef0	FUN_00214ef0	acp	acp pool state poisoned
+607180	FUN_00607180	acp	acp_turn_failed
+64d330	FUN_0064d330	acp	/tmp/acp-empty-root
+4e9750	FUN_004e9750	license	127.0.0.1,localhost,::1unlicensed
+5261b0	FUN_005261b0	ring frame	ring frame CRC32C integrity check failed
+4fe350	FUN_004fe350	ring frame	ring frame exceeds total ring capacity
+532750	FUN_00532750	subagent	subagent registry poisoned
+529530	FUN_00529530	subagent	subagent registry poisoned
+586dd0	FUN_00586dd0	acp	acp_calibration_v1
+547ce0	FUN_00547ce0	shared-memory	shared-memory ticket digest invalid
+5481b0	FUN_005481b0	shared-memory	shared-memory path must be absolute
+59f350	FUN_0059f350	mcp	mcp
+58d100	FUN_0058d100	mcp	mcp-bridge.json

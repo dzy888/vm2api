@@ -1,0 +1,25 @@
+// FUN_002439e0
+
+void FUN_002439e0(int *param_1,int param_2)
+
+{
+  int iVar1;
+  char cVar2;
+  
+  if ((param_2 == 0) && ((DAT_00715f68 & 0x7fffffffffffffff) != 0)) {
+    cVar2 = FUN_00694c00();
+    if (cVar2 == '\0') {
+      *(undefined1 *)(param_1 + 1) = 1;
+    }
+  }
+  LOCK();
+  iVar1 = *param_1;
+  *param_1 = 0;
+  UNLOCK();
+  if (iVar1 == 2) {
+    (*(code *)PTR_syscall_00713b00)(0xca,param_1,0x81,1);
+    return;
+  }
+  return;
+}
+
