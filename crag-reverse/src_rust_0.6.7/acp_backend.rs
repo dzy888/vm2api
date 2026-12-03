@@ -8,7 +8,7 @@
 //! interactive request` is returned for TUI-only turns.
 #![allow(dead_code, unused)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -375,6 +375,10 @@ pub struct AcpAccountWorker {
     pub stderr: Arc<std::sync::Mutex<Vec<u8>>>,
     /// Set once the worker is rotating out on memory pressure.
     pub draining: std::sync::atomic::AtomicBool,
+    /// Newline-delimited JSON-RPC responses/notifications from `agy`.
+    pub stdout: tokio::io::BufReader<tokio::process::ChildStdout>,
+    /// `session/update` notifications received while waiting on a response.
+    pub updates: VecDeque<Value>,
 }
 
 /// `acp_backend::build_default_acp_args` (0.5.3): headless ACP defaults now
@@ -446,12 +450,18 @@ impl AcpAccountWorker {
                 }
             });
         }
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "headless agy acp stdout pipe unavailable"))?;
         Ok(Self {
             cfg,
             child,
             next_id: AtomicU32::new(1),
             stderr,
             draining: std::sync::atomic::AtomicBool::new(false),
+            stdout: tokio::io::BufReader::new(stdout),
+            updates: VecDeque::new(),
         })
     }
 
@@ -583,6 +593,81 @@ impl AcpAccountWorker {
         crate::admission::read_pid_rss_bytes(pid)
     }
 
+    /// Read one NDJSON message from the ACP child. The 0.6.7 core bounds the
+    /// line length (`ACP NDJSON line exceeded safety limits`).
+    pub async fn read_message(&mut self) -> Result<Value, AcpError> {
+        use tokio::io::AsyncBufReadExt;
+        let mut line = String::new();
+        let n = self
+            .stdout
+            .read_line(&mut line)
+            .await
+            .map_err(AcpError::Io)?;
+        if n == 0 {
+            return Err(AcpError::StdoutClosed);
+        }
+        if line.len() > MAX_ACP_LINE_BYTES {
+            return Err(AcpError::LineTooLong);
+        }
+        serde_json::from_str(line.trim_end()).map_err(AcpError::Json)
+    }
+
+    /// Send a request and wait for its response, buffering `session/update`
+    /// notifications and auto-answering permission requests.
+    pub async fn request_wait(
+        &mut self,
+        method: &str,
+        params: Value,
+        timeout: std::time::Duration,
+    ) -> Result<Value, AcpError> {
+        let id = self.request(method, params).await.map_err(AcpError::Io)?;
+        let want = Value::from(id);
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(AcpError::Timeout);
+            }
+            let msg = tokio::time::timeout(remaining, self.read_message())
+                .await
+                .map_err(|_| AcpError::Timeout)??;
+            if let Some(method) = msg.get("method").and_then(Value::as_str) {
+                if msg.get("id").is_some() {
+                    self.answer_server_request(&msg, method).await?;
+                } else if method == "session/update" {
+                    self.updates
+                        .push_back(msg.get("params").cloned().unwrap_or(Value::Null));
+                }
+                continue;
+            }
+            if msg.get("id") == Some(&want) {
+                if let Some(error) = msg.get("error") {
+                    return Err(AcpError::Rpc(error.clone()));
+                }
+                return Ok(msg.get("result").cloned().unwrap_or(Value::Null));
+            }
+        }
+    }
+
+    /// Bridge behaviour: approve `session/request_permission` automatically.
+    async fn answer_server_request(&mut self, msg: &Value, method: &str) -> Result<(), AcpError> {
+        if method != "session/request_permission" {
+            return Ok(());
+        }
+        let id = msg.get("id").cloned().unwrap_or(Value::Null);
+        self.send_raw_json(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": { "outcome": { "outcome": "selected", "optionId": "allow" } }
+        }))
+        .await
+        .map_err(AcpError::Io)
+    }
+
+    pub fn pop_update(&mut self) -> Option<Value> {
+        self.updates.pop_front()
+    }
+
     /// Idle RSS threshold above which the worker rotates out. Uses the soft
     /// limit, with the calibrated base RSS as a floor.
     pub fn rotation_threshold_bytes(&self) -> u64 {
@@ -649,6 +734,34 @@ pub fn apply_config_options_to_state(state: &mut LiveSessionState, options: &Val
     }
 }
 
+/// 0.6.7 bounds an ACP NDJSON line to 8 MiB.
+pub const MAX_ACP_LINE_BYTES: usize = 8 * 1024 * 1024;
+
+#[derive(Debug)]
+pub enum AcpError {
+    Io(std::io::Error),
+    Json(serde_json::Error),
+    StdoutClosed,
+    LineTooLong,
+    Timeout,
+    Rpc(Value),
+}
+
+impl std::fmt::Display for AcpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AcpError::Io(e) => write!(f, "{e}"),
+            AcpError::Json(e) => write!(f, "{e}"),
+            AcpError::StdoutClosed => f.write_str("ACP stdout closed"),
+            AcpError::LineTooLong => f.write_str("ACP NDJSON line exceeded safety limits"),
+            AcpError::Timeout => f.write_str("acp_turn_failed"),
+            AcpError::Rpc(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for AcpError {}
+
 pub const ERR_ACP_STDIO: &str = "acp_stdio_error";
 pub const ERR_ACP_EXECUTOR: &str = "acp_executor_error";
 pub const ERR_ACP_TURN_FAILED: &str = "acp_turn_failed";
@@ -709,6 +822,32 @@ mod tests {
         let params = build_prompt_params("s1", "hi", &[serde_json::json!({"mimeType": "image/png"})]);
         assert_eq!(params["sessionId"], "s1");
         assert_eq!(params["images"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn dispatch_classifies_acp_messages() {
+        let response = AcpAccountWorker::dispatch_acp_message(&serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "result": {"ok": true}
+        }));
+        assert!(matches!(response, AcpMessage::Response { .. }));
+        let notification = AcpAccountWorker::dispatch_acp_message(&serde_json::json!({
+            "jsonrpc": "2.0", "method": "session/update", "params": {}
+        }));
+        assert!(matches!(notification, AcpMessage::Notification { .. }));
+        let request = AcpAccountWorker::dispatch_acp_message(&serde_json::json!({
+            "jsonrpc": "2.0", "id": 2, "method": "session/request_permission", "params": {}
+        }));
+        assert!(matches!(request, AcpMessage::Request { .. }));
+    }
+
+    #[test]
+    fn error_strings_match_0_6_7() {
+        assert_eq!(AcpError::StdoutClosed.to_string(), "ACP stdout closed");
+        assert_eq!(
+            AcpError::LineTooLong.to_string(),
+            "ACP NDJSON line exceeded safety limits"
+        );
+        assert_eq!(AcpError::Timeout.to_string(), "acp_turn_failed");
     }
 
     #[test]

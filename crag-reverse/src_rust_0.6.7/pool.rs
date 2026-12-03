@@ -699,6 +699,113 @@ pub struct AcpSuspendedSession {
     pub last_used_ms: i64,
 }
 
+/// 0.6.7 per-account ACP worker owning the live session maps.
+pub struct AcpWorkerSlot {
+    pub worker: crate::acp_backend::AcpAccountWorker,
+    pub active: std::collections::HashMap<String, AcpActiveTurn>,
+    pub suspended: std::collections::HashMap<String, AcpSuspendedSession>,
+}
+
+impl AcpWorkerSlot {
+    /// Spawn the worker and complete the ACP `initialize` handshake.
+    pub async fn spawn(
+        cfg: crate::acp_backend::AcpWorkerConfig,
+        log_file: std::path::PathBuf,
+    ) -> Result<Self, crate::acp_backend::AcpError> {
+        use crate::acp_backend::{AcpAccountWorker, METHOD_INITIALIZE};
+        let mut worker = AcpAccountWorker::spawn(cfg.clone(), log_file)
+            .await
+            .map_err(crate::acp_backend::AcpError::Io)?;
+        worker
+            .request_wait(
+                METHOD_INITIALIZE,
+                crate::acp_backend::build_initialize_params(),
+                std::time::Duration::from_millis(cfg.startup_timeout_ms.max(1)),
+            )
+            .await?;
+        Ok(Self {
+            worker,
+            active: std::collections::HashMap::new(),
+            suspended: std::collections::HashMap::new(),
+        })
+    }
+
+    pub fn session_count(&self) -> usize {
+        self.active.len()
+    }
+
+    /// `session/new`; enforces `max_live_acp_sessions_per_account`.
+    pub async fn new_session(
+        &mut self,
+        request_id: &str,
+    ) -> Result<String, crate::acp_backend::AcpError> {
+        use crate::acp_backend::{AcpError, METHOD_SESSION_NEW};
+        if self.active.len() as u32 >= self.worker.cfg.max_sessions {
+            return Err(AcpError::Rpc(serde_json::json!(
+                "account reached max_live_acp_sessions_per_account"
+            )));
+        }
+        let result = self
+            .worker
+            .request_wait(
+                METHOD_SESSION_NEW,
+                crate::acp_backend::build_session_base_params(&self.worker.cfg),
+                std::time::Duration::from_millis(self.worker.cfg.startup_timeout_ms.max(1)),
+            )
+            .await?;
+        let parsed = crate::acp_backend::parse_session_new_result(&result)
+            .map_err(|e| AcpError::Rpc(serde_json::json!(e)))?;
+        self.active.insert(
+            parsed.session_id.clone(),
+            AcpActiveTurn {
+                request_id: request_id.to_string(),
+                session_id: parsed.session_id.clone(),
+            },
+        );
+        self.suspended.remove(&parsed.session_id);
+        Ok(parsed.session_id)
+    }
+
+    /// `session/prompt`; returns the terminal result.
+    pub async fn prompt(
+        &mut self,
+        session_id: &str,
+        prompt: &str,
+        images: &[serde_json::Value],
+        timeout: std::time::Duration,
+    ) -> Result<serde_json::Value, crate::acp_backend::AcpError> {
+        self.worker
+            .request_wait(
+                crate::acp_backend::METHOD_SESSION_PROMPT,
+                crate::acp_backend::build_prompt_params(session_id, prompt, images),
+                timeout,
+            )
+            .await
+    }
+
+    pub async fn close_session(
+        &mut self,
+        session_id: &str,
+    ) -> Result<(), crate::acp_backend::AcpError> {
+        self.worker
+            .close_session(session_id)
+            .await
+            .map_err(crate::acp_backend::AcpError::Io)?;
+        self.active.remove(session_id);
+        self.suspended.remove(session_id);
+        Ok(())
+    }
+
+    /// Feed an `Idle` memory report; true when the worker just began draining.
+    pub fn observe_idle(&self, rss_bytes: u64) -> bool {
+        if self.worker.should_drain(rss_bytes) {
+            self.worker.begin_drain()
+        } else {
+            false
+        }
+    }
+}
+
 impl AccountPool {
     /// `AccountPool::acquire_acp_permit`: bounded by `acp_max_sessions`.
     pub fn acquire_acp_permit(

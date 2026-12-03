@@ -165,23 +165,35 @@ both memory counters, Failed the full diagnostics). `SubagentRecord` adds
 `type_name`/`sse_frames`/`sse_bytes` for its 11 elements. Captured-shape
 decode tests cover ProviderStart, Idle and Failed.
 
+## Increment 8 — ACP reactor and pool slot
+
+`AcpAccountWorker` now owns the child stdout reader and buffers
+`session/update` notifications while `request_wait` matches responses by id,
+auto-answering `session/request_permission` with `optionId: "allow"`. Lines
+are bounded by the recovered 8 MiB safety limit, and `AcpError` carries the
+0.6.7 strings (`ACP stdout closed`, `ACP NDJSON line exceeded safety
+limits`, `acp_turn_failed`). `pool::AcpWorkerSlot` wraps the worker with the
+active/suspended session maps, enforces `max_live_acp_sessions_per_account`
+(`account reached max_live_acp_sessions_per_account`), runs `initialize`
+during spawn, and exposes `new_session`, `prompt`, `close_session` and
+`observe_idle` for memory rotation.
+
 ## Verification
 
 - `cargo check --offline` on `rustc 1.100.0`: passes.
-- `cargo test --lib`: 34 passed (obfuscate, config validation, protocol
-  shapes, ACP client/rotation/lifecycle, MCP defer-ack/LRU, SHM
-  chunks/strict read/kind gate, bridge envelope decode, agent rules,
-  identity env).
+- `cargo test --lib`: 36 passed (obfuscate, config validation, protocol
+  shapes, ACP client/rotation/lifecycle/reactor classification, MCP
+  defer-ack/LRU, SHM chunks/strict read/kind gate, bridge envelope decode,
+  agent rules, identity env).
 - The 0.6.7 license-free path is unchanged in principle: same payload key and
   AES-256-GCM envelope, v1–v3 entitlements accepted under `legacy_until`, so
   the 0.5.x `CRAGGEMINI_LICENSE_BYPASS` short-circuit still applies.
 
 ## Remaining work
 
-1. Complete the ACP reactor: the request builders and parsers exist, but the
-   long-running task that matches responses to ids, fans `session/update` out
-   to SSE, and rotates `acp_worker_draining` workers is still to be wired into
-   the pool.
+1. Fan the reactor's buffered `session/update` events into the public SSE
+   streams; the request/response matching and worker rotation are wired, but
+   the per-turn streaming adapter is not.
 2. Route `/internal/mcp/{tools,listed,call,cancel,events}` through
    `SessionMcpRegistry` as well as the global coordinator; the global path and
    replay/LRU surfaces are done.
