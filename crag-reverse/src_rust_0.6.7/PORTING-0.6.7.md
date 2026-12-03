@@ -131,12 +131,22 @@ have 4, matching `protocol.rs`. Error strings such as
 `non-UTF8 subagent SSE frame in ring` remain to be surfaced if a malformed
 envelope is seen.
 
+## Increment 6 — config schema and validation
+
+`Config` now carries the 0.6.7 policy fields (`rules_mode`, `rules_text`,
+`locale`, `timezone`, `request_ip_address`, `computer_profile_path`,
+`computer_system_dir`, `installation_id_prefix`) and `ConfigAccount::license_dir`.
+`Config::from_json` enforces the 256 KiB cap, and `Config::validate` ports the
+recovered messages for run/license directories, tokens, model, digests,
+timeouts, ACP/memory limits, rules, identity paths, locale/timezone/IP and
+proxy digests.
+
 ## Verification
 
 - `cargo check --offline` on `rustc 1.100.0`: passes.
-- `cargo test --lib`: 29 passed (obfuscate, ACP client/rotation/lifecycle,
-  MCP defer-ack/LRU, SHM chunks/strict read/kind gate, bridge envelope
-  decode, agent rules, identity env).
+- `cargo test --lib`: 31 passed (obfuscate, config validation, ACP
+  client/rotation/lifecycle, MCP defer-ack/LRU, SHM chunks/strict read/kind
+  gate, bridge envelope decode, agent rules, identity env).
 - The 0.6.7 license-free path is unchanged in principle: same payload key and
   AES-256-GCM envelope, v1–v3 entitlements accepted under `legacy_until`, so
   the 0.5.x `CRAGGEMINI_LICENSE_BYPASS` short-circuit still applies.
