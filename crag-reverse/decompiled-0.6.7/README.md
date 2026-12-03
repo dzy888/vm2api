@@ -17,6 +17,7 @@ instead of symbols: **3,928** functions in the core, **3,742** with pseudo-C
 | `dec-targets/` | the 51 targeted functions extracted separately |
 | `cases-2cea30/` | recovered cases of the 32-way relative jump table at `0x156960` |
 | `JUMP-TABLES.md` | table mapping and remaining blocked cases |
+| `retdec-cluster-2cea30.c` / `retdec-keys/` | RetDec 5.0 cross-check output for the blocked regions |
 
 See `../upstream-0.6.7/ANALYSIS.md` for module, capability, protocol and licence deltas.
 

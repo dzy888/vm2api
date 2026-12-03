@@ -59,3 +59,26 @@ The residual failures share the same root cause: mis-decoded jump tables produce
 overlapping instructions (`0x2d342e/0x2d342f`, `0x2de5ce`), and Ghidra's decompiler
 aborts at `max_baddata` (default 4). Raising `MaxBadData` recovers a few large
 functions but does not survive these tables.
+
+## Second decompiler: RetDec 5.0
+
+Installed `RetDec-v5.0-Linux-Release` at `/opt/retdec-dl`.
+
+- Full mode (`retdec-decompiler` without flags) crashes in
+  `Input binary to LLVM IR decoding` on this binary, for both the whole file and
+  `--select-ranges`.
+- `--select-decode-only --select-ranges ...` works (≈10 s for the 14 KB cluster).
+
+Outputs:
+
+| file | range | note |
+|---|---|---|
+| `retdec-cluster-2cea30.c` | `0x2cea30-0x2d2400` | merges the cluster into `function_2cea32` (0x2cea32-0x2d0eb8), 129 KB |
+| `retdec-keys/k_*.c` | 15 failed functions called by key code | 13 non-empty; `k_0062f090.c`, `k_0062b950.c` report 0 functions |
+
+Quality: LLVM-based, label/goto heavy and keeps huge merged string blobs, so Ghidra's
+pseudo-C stays the primary view; RetDec is a cross-check and fills some bodies Ghidra
+aborted on.
+
+IDA Free (`out7.hex-rays.com`) returns an empty 200/403 behind bot protection and
+Binary Ninja's Python index does not resolve from this host, so neither was usable.
