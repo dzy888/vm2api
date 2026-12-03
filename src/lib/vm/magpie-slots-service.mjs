@@ -289,7 +289,10 @@ export function createMagpieSlotsService({ projectRoot, config, createManaged, c
       requested.models = modelPatterns(provider, requested.models || requested.magpie_models)
       if (!requested.models.length) throw new Error(`models must contain ${provider} model patterns`)
       if (!modelMatches(provider, model)) throw Object.assign(new Error(`model must use ${provider}/ and valid path segments`), { code: 'magpie_backend_mismatch', status: 400 })
-      if (typeof requested.account !== 'string' || !requested.account.trim()) throw new Error('account is required')
+      const account = String(requested.magpie_account ?? requested.account ?? '').trim()
+      if (account && !/^[!-~]{1,256}$/.test(account)) throw new Error('account must be a printable ASCII identifier')
+      if (mode === 'external' && !account) throw new Error('account is required')
+      requested.account = account
       requested.runtime_type = requested.hypervisor
       requested.kernel = 'magpie'
       requested.managed = true
@@ -297,10 +300,10 @@ export function createMagpieSlotsService({ projectRoot, config, createManaged, c
       if (!explicitEgress) requested.auto_allocate_proxy = true
       if (requested.create_gemini_env && typeof createGeminiEnvironment !== 'function') throw unavailable('createGeminiEnvironment')
       return locked(async () => {
-        await assertAccountAvailable(requested.account)
+        if (account) await assertAccountAvailable(account)
         if (explicitEgress) await assertEgress(requested)
         if (typeof createManaged !== 'function') throw unavailable('createManaged')
-        const result = await createManaged({ ...requested, provider, backend: provider, kernel: 'magpie', runtime_type: requested.hypervisor, managed: true, magpie_backend: provider, magpie_provider: provider, magpie_model: model, magpie_models: requested.models, magpie_account: requested.account, start: requested.start !== false })
+        const result = await createManaged({ ...requested, provider, backend: provider, kernel: 'magpie', runtime_type: requested.hypervisor, managed: true, magpie_backend: provider, magpie_provider: provider, magpie_model: model, magpie_models: requested.models, magpie_account: account || null, start: requested.start !== false })
         try {
           if (requested.create_gemini_env) await createGeminiEnvironment(result, {
             ...body,

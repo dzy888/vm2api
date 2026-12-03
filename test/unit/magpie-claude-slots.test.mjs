@@ -174,7 +174,6 @@ test('托管 Magpie 最小请求使用默认模型、Docker、OS 和全局并发
     kernel: 'magpie',
     managed: true,
     backend: 'agy-cli',
-    account: 'gemini@example.test',
     start: false,
   }, undefined, {
     proxyPool: pool,
@@ -192,9 +191,36 @@ test('托管 Magpie 最小请求使用默认模型、Docker、OS 和全局并发
   assert.equal(record.proxy.id, 'proxy-socks')
   assert.equal(record.schedulable, false)
   const persisted = JSON.parse(fs.readFileSync(path.join(project, 'vms', `${record.id}.json`), 'utf8'))
+  assert.equal(record.magpie_account, null)
+  assert.equal(record.magpie.account, '')
+  assert.equal(record.email, undefined)
+  assert.equal(record.account_uuid, undefined)
   assert.equal(persisted.magpie_account_verified, false)
+  assert.equal(persisted.magpie_login_egress_verified, false)
   assert.equal(record.egress_verified, false)
   assert.deepEqual(pool.bindings.get(record.id), 'proxy-socks')
+})
+
+test('Claude 托管 Magpie 空账号创建使用默认模型并保持不可调度', async (t) => {
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), 'magpie-managed-claude-unbound-'))
+  t.after(() => fs.rmSync(project, { recursive: true, force: true }))
+  seedManagedMagpieStore(project, t)
+  const pool = trackedProxyPool([
+    { id: 'proxy-socks', scheme: 'socks5', kind: 'socks5', enabled: true, status: 'ok', host: 'socks.test', port: 1080 },
+  ])
+  const { handle, response } = setup(project, {
+    id: 'managed-claude-unbound', kernel: 'magpie', managed: true, backend: 'claude', start: false,
+  }, undefined, {
+    proxyPool: pool,
+    routingConfig: { vm: { default_kernel: 'ubuntu-24.04' }, concurrency: { default_max_per_account: 6 } },
+  })
+  await handle({ method: 'POST', url: '/api/panel/vms/create' }, {}, new URL('http://localhost/api/panel/vms/create'))
+  assert.equal(response.status, 200, JSON.stringify(response.body))
+  const record = getVm(project, 'managed-claude-unbound')
+  assert.equal(record.magpie_model, 'claude/claude-sonnet-5-5')
+  assert.equal(record.magpie_account, null)
+  assert.equal(record.magpie_account_verified, false)
+  assert.equal(record.schedulable, false)
 })
 
 test('托管 Magpie 显式并发、模型、OS 和 KVM 保留请求覆盖', async (t) => {

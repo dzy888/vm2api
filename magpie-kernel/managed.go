@@ -56,6 +56,16 @@ func serveManaged(dir, stateDir, id string) error {
 
 type managedPinKey struct{}
 
+type managedIdentity struct {
+	Pin     string
+	Account string
+}
+
+func managedIdentityFromContext(ctx context.Context) managedIdentity {
+	identity, _ := ctx.Value(managedPinKey{}).(managedIdentity)
+	return identity
+}
+
 type managedAdapter struct {
 	dir          string
 	stateDir     string
@@ -148,12 +158,12 @@ func (a *managedAdapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.Method == http.MethodPost || r.URL.Path == "/internal/health" {
-		pin, err := kernel.verifyManagedAccount(r.Context(), id, r.Method == http.MethodGet)
+		identity, err := kernel.verifyManagedAccount(r.Context(), id, r.Method == http.MethodGet)
 		if err != nil {
 			writeError(w, http.StatusServiceUnavailable, "magpie_slot_not_configured", err.Error())
 			return
 		}
-		r = r.WithContext(context.WithValue(r.Context(), managedPinKey{}, pin))
+		r = r.WithContext(context.WithValue(r.Context(), managedPinKey{}, identity))
 	}
 	kernel.ServeHTTP(w, r)
 }
@@ -227,6 +237,7 @@ type managedAccount struct {
 	mu      sync.Mutex
 	pinPath string
 	pin     string
+	account string
 	expires time.Time
 	flight  *managedVerification
 	epoch   uint64
@@ -234,7 +245,7 @@ type managedAccount struct {
 
 type managedVerification struct {
 	done       chan struct{}
-	pin        string
+	identity   managedIdentity
 	err        error
 	enrollment bool
 }
@@ -243,18 +254,19 @@ func (a *managedAccount) invalidate() {
 	a.mu.Lock()
 	a.epoch++
 	a.pin = ""
+	a.account = ""
 	a.expires = time.Time{}
 	a.mu.Unlock()
 }
 
-func (k *Kernel) verifyManagedAccount(ctx context.Context, id string, allowEnrollment bool) (string, error) {
+func (k *Kernel) verifyManagedAccount(ctx context.Context, id string, allowEnrollment bool) (managedIdentity, error) {
 	a := k.managed
 	for {
 		a.mu.Lock()
 		if !allowEnrollment && a.pin != "" && time.Now().Before(a.expires) {
-			pin := a.pin
+			identity := managedIdentity{Pin: a.pin, Account: a.account}
 			a.mu.Unlock()
-			return pin, nil
+			return identity, nil
 		}
 		flight := a.flight
 		if flight == nil {
@@ -264,17 +276,18 @@ func (k *Kernel) verifyManagedAccount(ctx context.Context, id string, allowEnrol
 			go func() {
 				verifyCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 4*time.Second)
 				defer cancel()
-				pin, err := k.checkManagedAccount(verifyCtx, id, allowEnrollment)
+				identity, err := k.checkManagedAccount(verifyCtx, id, allowEnrollment)
 				a.mu.Lock()
 				defer a.mu.Unlock()
 				if a.epoch != epoch {
-					pin, err = "", errors.New("managed account verification was invalidated")
+					identity, err = managedIdentity{}, errors.New("managed account verification was invalidated")
 				} else if err == nil {
-					a.pin, a.expires = pin, time.Now().Add(managedAccountTTL)
+					a.pin, a.account, a.expires = identity.Pin, identity.Account, time.Now().Add(managedAccountTTL)
 				} else {
 					a.pin, a.expires = "", time.Time{}
+					a.account = ""
 				}
-				flight.pin, flight.err = pin, err
+				flight.identity, flight.err = identity, err
 				a.flight = nil
 				close(flight.done)
 			}()
@@ -283,10 +296,10 @@ func (k *Kernel) verifyManagedAccount(ctx context.Context, id string, allowEnrol
 
 		select {
 		case <-ctx.Done():
-			return "", ctx.Err()
+			return managedIdentity{}, ctx.Err()
 		case <-flight.done:
 			if flight.err == nil || !allowEnrollment || flight.enrollment {
-				return flight.pin, flight.err
+				return flight.identity, flight.err
 			}
 			// An enrolling probe can repair a missing binding, unlike a turn.
 		}
@@ -314,86 +327,92 @@ func writeManagedPin(name, pin string) error {
 	return os.Rename(f.Name(), name)
 }
 
-func (k *Kernel) checkManagedAccount(ctx context.Context, id string, allowEnrollment bool) (string, error) {
+func (k *Kernel) checkManagedAccount(ctx context.Context, id string, allowEnrollment bool) (managedIdentity, error) {
 	a := k.managed
 	slot := k.config.Slots[id]
 	if slot.Backend != "claude" && slot.Backend != "agy-cli" {
-		return "", errors.New("managed Magpie backend must be claude or agy-cli")
+		return managedIdentity{}, errors.New("managed Magpie backend must be claude or agy-cli")
 	}
 	if !strings.HasPrefix(slot.Model, slot.Backend+"/") {
-		return "", errors.New("managed Magpie model prefix does not match its backend")
+		return managedIdentity{}, errors.New("managed Magpie model prefix does not match its backend")
 	}
 	for _, key := range []string{"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"} {
 		if os.Getenv(key) != "" {
-			return "", errors.New("managed Magpie requires direct account egress")
+			return managedIdentity{}, errors.New("managed Magpie requires direct account egress")
 		}
 	}
 	const providersPath = "/v1/magpie/admin/providers"
 	var providers magpieAdminProviders
 	if err := k.managedRequest(ctx, slot, providersPath, nil, &providers); err != nil {
-		return "", errors.New("could not verify the managed Magpie account")
+		return managedIdentity{}, errors.New("could not verify the managed Magpie account")
 	}
-	email := strings.ToLower(slot.Account)
-	active := make(map[string]bool)
-	modelAvailable := false
-	accountProxy, providerProxy := "", ""
-	providerFound := false
-	for _, provider := range providers.Providers {
+	var selectedProvider *magpieAdminProvider
+	activeAccounts := make(map[string]struct{})
+	for index := range providers.Providers {
+		provider := &providers.Providers[index]
 		if provider.Off {
 			continue
 		}
-		for _, login := range provider.Keys {
-			if login.On {
-				return "", errors.New("extra enabled Magpie provider key")
+		for _, key := range provider.Keys {
+			if key.On {
+				return managedIdentity{}, errors.New("extra enabled Magpie provider key")
 			}
 		}
-		if provider.Account == nil {
+		if provider.ID != slot.Backend || provider.Account == nil {
 			continue
 		}
-		if providerFound && provider.ID == slot.Backend {
-			return "", errors.New("multiple enabled Magpie providers match this slot")
+		if selectedProvider != nil {
+			return managedIdentity{}, errors.New("multiple enabled Magpie providers match this slot")
 		}
+		selectedProvider = provider
 		if value := strings.TrimSpace(provider.Account.User); value != "" {
-			active[provider.ID+"/"+strings.ToLower(value)] = true
+			activeAccounts[strings.ToLower(value)] = struct{}{}
 		}
 		for _, login := range provider.Account.Logins {
 			if value := strings.TrimSpace(login.User); login.On && value != "" {
-				active[provider.ID+"/"+strings.ToLower(value)] = true
-			}
-		}
-		if provider.ID != slot.Backend {
-			continue
-		}
-		providerFound = true
-		providerProxy = provider.Proxy
-		accountProxy = provider.AccountProxies[email]
-		modelID := strings.TrimPrefix(slot.Model, slot.Backend+"/")
-		if ownModels := provider.AccountModels[email]; len(ownModels) != 0 && !slices.Contains(ownModels, modelID) {
-			continue
-		}
-		for _, model := range provider.Models {
-			if model.Disabled == "" && slot.Backend+"/"+model.ID == slot.Model {
-				modelAvailable = true
+				activeAccounts[strings.ToLower(value)] = struct{}{}
 			}
 		}
 	}
-	if len(active) == 0 {
-		return "", errors.New("sign in to the configured Magpie account, then probe the slot")
+	if len(activeAccounts) == 0 {
+		return managedIdentity{}, errors.New("sign in to the Magpie account, then probe the slot")
 	}
-	if len(active) != 1 || !active[slot.Backend+"/"+email] {
-		return "", errors.New("Magpie must have exactly one enabled account matching this slot")
+	if len(activeAccounts) != 1 {
+		return managedIdentity{}, errors.New("Magpie must have exactly one enabled account for this backend")
+	}
+	var email string
+	for value := range activeAccounts {
+		email = value
+	}
+	if slot.Account != "" && !strings.EqualFold(slot.Account, email) {
+		return managedIdentity{}, errors.New("Magpie must have exactly one enabled account matching this slot")
+	}
+	if selectedProvider == nil {
+		return managedIdentity{}, errors.New("Magpie backend account is unavailable")
+	}
+	provider := *selectedProvider
+	accountProxy := mapStringFold(provider.AccountProxies, email)
+	modelID := strings.TrimPrefix(slot.Model, slot.Backend+"/")
+	if ownModels := mapStringSliceFold(provider.AccountModels, email); len(ownModels) != 0 && !slices.Contains(ownModels, modelID) {
+		return managedIdentity{}, errors.New("the selected Magpie model is unavailable for this account")
+	}
+	modelAvailable := false
+	for _, model := range provider.Models {
+		if model.Disabled == "" && slot.Backend+"/"+model.ID == slot.Model {
+			modelAvailable = true
+		}
 	}
 	if !modelAvailable {
-		return "", errors.New("the selected Magpie model is unavailable for this account")
+		return managedIdentity{}, errors.New("the selected Magpie model is unavailable for this account")
 	}
-	if (providerProxy != "" && providerProxy != "direct") || (accountProxy != "" && accountProxy != "direct") {
-		return "", errors.New("managed Magpie requires direct account egress")
+	if (provider.Proxy != "" && provider.Proxy != "direct") || (accountProxy != "" && accountProxy != "direct") {
+		return managedIdentity{}, errors.New("managed Magpie requires direct account egress")
 	}
 	var enrolledPin string
 	if a.pinPath != "" {
 		value, err := os.ReadFile(a.pinPath)
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
-			return "", errors.New("managed Magpie account pin is unreadable")
+			return managedIdentity{}, errors.New("managed Magpie account pin is unreadable")
 		}
 		enrolledPin = strings.TrimSpace(string(value))
 		if !validManagedPin(enrolledPin, slot.Backend) {
@@ -402,38 +421,42 @@ func (k *Kernel) checkManagedAccount(ctx context.Context, id string, allowEnroll
 	}
 	if accountProxy != "direct" {
 		if !allowEnrollment || enrolledPin != "" {
-			return "", errors.New("managed Magpie account proxy is not explicitly direct")
+			return managedIdentity{}, errors.New("managed Magpie account proxy is not explicitly direct")
 		}
 		body, _ := json.Marshal(map[string]any{"id": slot.Backend, "accountProxies": map[string]string{email: "direct"}})
 		if err := k.managedRequest(ctx, slot, providersPath+"/save", body, nil); err != nil {
-			return "", errors.New("could not set the Magpie account proxy to direct")
+			return managedIdentity{}, errors.New("could not set the Magpie account proxy to direct")
 		}
 		var updated magpieAdminProviders
 		if err := k.managedRequest(ctx, slot, providersPath, nil, &updated); err != nil ||
-			!slices.ContainsFunc(updated.Providers, func(provider magpieAdminProvider) bool {
-				return provider.ID == slot.Backend && provider.AccountProxies[email] == "direct"
+			!slices.ContainsFunc(updated.Providers, func(candidate magpieAdminProvider) bool {
+				return candidate.ID == slot.Backend && mapStringFold(candidate.AccountProxies, email) == "direct"
 			}) {
-			return "", errors.New("Magpie account proxy is not explicitly direct")
+			return managedIdentity{}, errors.New("Magpie account proxy is not explicitly direct")
 		}
 	}
 	const keysPath = "/v1/magpie/admin/gateway-keys"
 	type keyRow struct {
-		ID, Name, Masked, Admin string
-		Off, ReadOnly           bool
-		Accounts, Models        []string
+		ID       string   `json:"id"`
+		Name     string   `json:"name"`
+		Masked   string   `json:"masked"`
+		Admin    string   `json:"admin"`
+		Off      bool     `json:"off"`
+		ReadOnly bool     `json:"readOnly"`
+		Accounts []string `json:"accounts"`
+		Models   []string `json:"models"`
 	}
 	type keyList struct {
-		Keys         []keyRow
-		AccountNames map[string]string
+		Keys         []keyRow          `json:"keys"`
+		AccountNames map[string]string `json:"accountNames"`
 	}
 	var keys keyList
 	if err := k.managedRequest(ctx, slot, keysPath, nil, &keys); err != nil {
-		return "", errors.New("could not verify the managed Magpie gateway key")
+		return managedIdentity{}, errors.New("could not verify the managed Magpie gateway key")
 	}
-
-	want := slot.Backend + "/" + slot.Account
-	verifyKey := func(keys keyList) (keyRow, string) {
-		for _, key := range keys.Keys {
+	want := slot.Backend + "/" + email
+	verifyKey := func(list keyList) (keyRow, managedIdentity) {
+		for _, key := range list.Keys {
 			if key.Name != "vm2api-slot" {
 				continue
 			}
@@ -444,41 +467,92 @@ func (k *Kernel) checkManagedAccount(ctx context.Context, id string, allowEnroll
 				models = []string{slot.Model}
 			}
 			if err != nil || !masked || !strings.HasSuffix(string(secret), suffix) ||
-				key.ID == "" || key.Off || key.ReadOnly || key.Admin != "" || !slices.Equal(key.Models, models) {
-				return keyRow{}, ""
+				key.ID == "" || key.Off || key.ReadOnly || key.Admin != "" || !slices.Equal(key.Models, models) || len(key.Accounts) > 1 {
+				return keyRow{}, managedIdentity{}
 			}
-			if len(key.Accounts) == 1 && validManagedPin(key.Accounts[0], slot.Backend) &&
-				strings.EqualFold(keys.AccountNames[key.Accounts[0]], want) {
-				return key, key.Accounts[0]
+			if len(key.Accounts) == 0 {
+				return key, managedIdentity{}
 			}
-			return key, ""
+			pin := key.Accounts[0]
+			if !validManagedPin(pin, slot.Backend) {
+				return keyRow{}, managedIdentity{}
+			}
+			account := accountNameFromPin(pin, slot.Backend, list.AccountNames)
+			if account == "" {
+				_, account, _ = strings.Cut(pin, "/")
+			}
+			if !accountPinPattern.MatchString(account) || (strings.Contains(account, "@") && !strings.EqualFold(account, email)) {
+				return key, managedIdentity{}
+			}
+			if slot.Account != "" && !strings.EqualFold(account, slot.Account) {
+				return key, managedIdentity{}
+			}
+			return key, managedIdentity{Pin: pin, Account: account}
 		}
-		return keyRow{}, ""
+		return keyRow{}, managedIdentity{}
 	}
-	key, pin := verifyKey(keys)
+	key, identity := verifyKey(keys)
 	if key.ID == "" {
-		return "", errors.New("the managed Magpie gateway key is missing or its settings differ")
+		return managedIdentity{}, errors.New("the managed Magpie gateway key is missing or its settings differ")
 	}
-	if pin == "" && enrolledPin == "" && len(key.Accounts) == 0 && allowEnrollment {
+	if identity.Pin == "" && enrolledPin == "" && len(key.Accounts) == 0 && allowEnrollment {
 		body, _ := json.Marshal(map[string]any{"key": key.ID, "accounts": []string{want}})
 		if err := k.managedRequest(ctx, slot, keysPath+"/accounts-key", body, nil); err != nil {
-			return "", errors.New("could not bind the gateway key to the signed-in Magpie account")
+			return managedIdentity{}, errors.New("could not bind the gateway key to the signed-in Magpie account")
 		}
 		var updated keyList
 		if err := k.managedRequest(ctx, slot, keysPath, nil, &updated); err != nil {
-			return "", errors.New("could not confirm the managed Magpie gateway key binding")
+			return managedIdentity{}, errors.New("could not confirm the managed Magpie gateway key binding")
 		}
-		_, pin = verifyKey(updated)
+		_, identity = verifyKey(updated)
 	}
-	if pin == "" {
-		return "", errors.New("the managed Magpie gateway key account binding has drifted")
+	if identity.Pin == "" {
+		return managedIdentity{}, errors.New("the managed Magpie gateway key account binding has drifted")
 	}
-	if enrolledPin != pin && a.pinPath != "" {
-		if err := writeManagedPin(a.pinPath, pin); err != nil {
-			return "", errors.New("could not save the managed Magpie account pin")
+	if enrolledPin != identity.Pin && a.pinPath != "" {
+		if err := writeManagedPin(a.pinPath, identity.Pin); err != nil {
+			return managedIdentity{}, errors.New("could not save the managed Magpie account pin")
 		}
 	}
-	return pin, nil
+	return identity, nil
+}
+
+func mapStringFold(values map[string]string, key string) string {
+	if value, ok := values[key]; ok {
+		return value
+	}
+	for candidate, value := range values {
+		if strings.EqualFold(candidate, key) {
+			return value
+		}
+	}
+	return ""
+}
+
+func mapStringSliceFold(values map[string][]string, key string) []string {
+	if value, ok := values[key]; ok {
+		return value
+	}
+	for candidate, value := range values {
+		if strings.EqualFold(candidate, key) {
+			return value
+		}
+	}
+	return nil
+}
+
+func accountNameFromPin(pin, backend string, names map[string]string) string {
+	shown := strings.TrimSpace(mapStringFold(names, pin))
+	if shown == "" {
+		return ""
+	}
+	if value, ok := strings.CutPrefix(shown, backend+"/"); ok {
+		return value
+	}
+	if strings.Contains(shown, "/") {
+		return ""
+	}
+	return shown
 }
 
 const managedQuotaMaxBytes = 2 << 20

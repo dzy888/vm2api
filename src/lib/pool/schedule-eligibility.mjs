@@ -157,6 +157,8 @@ export function evaluateSlotGate(vm) {
     return { ok: false, reason: 'proxy_required' }
   if (magpieManaged && !magpieEgressReady(vm)) return { ok: false, reason: 'magpie_egress_unverified' }
   if (magpieManaged && vm.magpie_account_verified !== true) return { ok: false, reason: 'no_credential' }
+  if (magpieManaged && vm.magpie_login_egress_verified === false) return { ok: false, reason: 'magpie_login_egress_unverified' }
+  if (magpieManaged && vm.magpie_login_egress_mismatch === true) return { ok: false, reason: 'magpie_login_egress_mismatch' }
   return { ok: true }
 }
 

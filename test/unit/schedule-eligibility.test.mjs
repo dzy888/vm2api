@@ -144,6 +144,8 @@ test('托管 Magpie 账号或出口未验证时保持不可调度', () => {
   }
   assert.equal(evaluateSlotGate({ ...valid, magpie_account_verified: false }).ok, false)
   assert.equal(evaluateSlotGate({ ...valid, egress_verified: false }).ok, false)
+  assert.equal(evaluateSlotGate({ ...valid, magpie_login_egress_verified: false }).reason, 'magpie_login_egress_unverified')
+  assert.equal(evaluateSlotGate({ ...valid, magpie_login_egress_mismatch: true }).reason, 'magpie_login_egress_mismatch')
 })
 
 test('托管 Magpie backend 范围允许同 backend 请求模型并拒绝跨 backend', () => {

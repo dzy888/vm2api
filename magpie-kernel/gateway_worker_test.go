@@ -77,6 +77,18 @@ func TestGatewayWorkerStandardConfig(t *testing.T) {
 	}
 }
 
+func TestGatewayWorkerAllowsUnboundAccount(t *testing.T) {
+	raw, _ := gatewayFixture(t)
+	raw.Magpie.Account = ""
+	config, _, err := raw.adapterConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if config.Slots[raw.VMID].Account != "" {
+		t.Fatalf("unbound account was not preserved: %+v", config.Slots[raw.VMID])
+	}
+}
+
 func TestGatewayWorkerDefaultsBackendModelScopeAndPreservesExplicitLimits(t *testing.T) {
 	raw, _ := gatewayFixture(t)
 	raw.Magpie.Model = ""

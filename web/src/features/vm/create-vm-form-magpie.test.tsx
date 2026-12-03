@@ -20,8 +20,6 @@ const baseDraft = {
   setEngine: () => {},
   magpieBackend: 'claude',
   setMagpieBackend: () => {},
-  magpieAccount: '',
-  setMagpieAccount: () => {},
   magpieValid: true,
   name: '',
   setName: () => {},
@@ -78,11 +76,10 @@ const requestInput = {
   vcpus: 2,
   diskGb: 20,
   magpieBackend: 'claude' as const,
-  magpieAccount: ' person@example.test ',
 }
 
 describe('unified Magpie create form', () => {
-  it('renders the standard form by default and adds only backend and account for Magpie', () => {
+  it('renders the standard form by default and adds only backend for Magpie', () => {
     const standard = renderToStaticMarkup(
       <CreateVmForm draft={baseDraft as never} variant='dialog' />
     )
@@ -102,7 +99,7 @@ describe('unified Magpie create form', () => {
       />
     )
     expect(magpie).toContain('id="magpie-backend"')
-    expect(magpie).toContain('id="magpie-account"')
+    expect(magpie).not.toContain('id="magpie-account"')
     expect(magpie).not.toContain('magpie-model')
     expect(magpie).not.toContain('magpie-concurrency')
 
@@ -125,12 +122,12 @@ describe('unified Magpie create form', () => {
       runtime_type: 'docker',
       os_kernel: 'ubuntu-24.04',
       magpie_backend: 'claude',
-      magpie_account: 'person@example.test',
       magpie_model: 'claude/claude-sonnet-5-5',
       magpie_models: ['claude/*'],
       create_gemini_env: true,
       auto_allocate_proxy: true,
     })
+    expect(claude).not.toHaveProperty('magpie_account')
     expect(claude).not.toHaveProperty('dataplane')
     expect(claude).not.toHaveProperty('platform')
 

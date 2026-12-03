@@ -22,6 +22,7 @@ import {
   draftsForMagpieGroup,
   groupMagpieSlots,
   magpieGroupActiveSlotCount,
+  magpieSlotAccountLabel,
   magpieSlotBackend,
   newMagpieSlotDraft,
   groupUnifiedMagpieSlots,
@@ -57,6 +58,7 @@ export function MagpieSlotsDialog({
   })
   const slots = useMemo(() => slotsQuery.data?.slots || [], [slotsQuery.data?.slots])
   const [backendFilter, setBackendFilter] = useState<'all' | 'claude' | 'agy-cli'>('all')
+  const [loginConfirmation, setLoginConfirmation] = useState<Record<string, boolean>>({})
   const groups = useMemo(() => groupUnifiedMagpieSlots(slots, backendFilter), [slots, backendFilter])
   const refreshSlots = () => queryClient.fetchQuery({
     queryKey: QUERY_KEY,
@@ -123,35 +125,56 @@ export function MagpieSlotsDialog({
       <h3 className='text-sm font-semibold'>{title} <span className='text-muted-foreground'>({items.length})</span></h3>
       {items.length ? <div className='divide-y rounded-md border'>{items.map((slot) => <div key={slot.id} className='flex flex-wrap items-center justify-between gap-3 p-3'>
         <div className='min-w-52 flex-1'>
-          <div className='flex flex-wrap items-center gap-2 text-sm font-medium'><span>{slot.account}</span><span className='rounded bg-muted px-1.5 py-0.5 text-xs'>{magpieSlotBackend(slot) === 'agy-cli' ? 'Gemini' : magpieSlotBackend(slot) === 'claude' ? 'Claude Code' : 'Backend 未知'}</span><span className='rounded bg-muted px-1.5 py-0.5 text-xs'>{slot.mode === 'managed' ? '托管' : '外部'}</span><span className='text-xs text-muted-foreground'>{slot.enable_status === 'pending_enable' ? '待启用 · 探测/身份/出口校验未通过' : statusLabels[slot.status]}</span></div>
+          <div className='flex flex-wrap items-center gap-2 text-sm font-medium'><span>{magpieSlotAccountLabel(slot.account)}</span><span className='rounded bg-muted px-1.5 py-0.5 text-xs'>{magpieSlotBackend(slot) === 'agy-cli' ? 'Gemini' : magpieSlotBackend(slot) === 'claude' ? 'Claude Code' : 'Backend 未知'}</span><span className='rounded bg-muted px-1.5 py-0.5 text-xs'>{slot.mode === 'managed' ? '托管' : '外部'}</span><span className='text-xs text-muted-foreground'>{slot.enable_status === 'pending_enable' ? '待启用 · 探测/身份/出口校验未通过' : statusLabels[slot.status]}</span></div>
           <p className='text-xs text-muted-foreground'>{slot.model}{slot.models?.length ? ` · 范围 ${slot.models.join('、')}` : ''} · {slot.source}{slot.last_error ? ` · ${typeof slot.last_error === 'string' ? slot.last_error : JSON.stringify(slot.last_error)}` : ''}</p>
           <p className='text-xs text-muted-foreground'>{slot.concurrency ? `并发：${slot.concurrency}` : ''}{slot.egress ? ` · 出口 ${JSON.stringify(slot.egress)}` : ''}</p>
           {slot.mode === 'managed' && (slot.available_versions?.length || 0) > 1 ? <details className='mt-1 text-xs'>
             <summary className='cursor-pointer text-muted-foreground'>版本 {slot.magpie_version || '未固定'}</summary>
             <label className='mt-1 flex items-center gap-2'>
               <span>切换托管版本</span>
-              <select aria-label={`Magpie 版本 ${slot.account}`} className='h-8 rounded-md border border-input bg-background px-2' value={slot.magpie_version || slot.available_versions?.find((item) => item.current)?.version || ''} disabled={slot.status !== 'running' || versionAction.isPending} onChange={(event) => versionAction.mutate({ id: slot.id, version: event.target.value })}>
+              <select aria-label={`Magpie 版本 ${slot.account || slot.id}`} className='h-8 rounded-md border border-input bg-background px-2' value={slot.magpie_version || slot.available_versions?.find((item) => item.current)?.version || ''} disabled={slot.status !== 'running' || versionAction.isPending} onChange={(event) => versionAction.mutate({ id: slot.id, version: event.target.value })}>
                 {slot.available_versions?.map((item) => <option key={item.version} value={item.version}>{item.version}{item.current ? ' · 当前' : ''} · AgY {item.agy_version}</option>)}
               </select>
             </label>
           </details> : null}
         </div>
         <div className='flex flex-wrap gap-1'>
-          {(['start', 'stop', 'probe', 'reload', 'recalibrate', 'repair', 'login'] as const).map((verb) => <Button key={verb} size='sm' variant='outline' disabled={action.isPending || (verb === 'start' && slot.status === 'running') || (verb === 'stop' && slot.status !== 'running') || (verb === 'repair' && !['missing', 'drift', 'unregistered'].includes(slot.status)) || (verb === 'login' && !slot.login?.available)} onClick={async () => {
+          {(['start', 'stop', 'probe', 'reload', 'recalibrate', 'repair', 'login'] as const).map((verb) => <Button key={verb} size='sm' variant='outline' disabled={action.isPending || (verb === 'start' && slot.status === 'running') || (verb === 'stop' && slot.status !== 'running') || (verb === 'repair' && !['missing', 'drift', 'unregistered'].includes(slot.status)) || (verb === 'login' && (slot.mode !== 'managed' || (!slot.login?.available && slot.status !== 'running')))} onClick={async () => {
             if (verb === 'login') {
               try {
-                const result = await magpieLoginRequest(slot.id, (path, options) => api<{ login_url?: string; method?: string; message?: string; completion?: string }>(path, options))
-                if (result.login_url) window.open(result.login_url, '_blank', 'noopener,noreferrer')
-                else {
-                  const status = await api<{ message?: string; verified?: boolean }>(`/api/panel/magpie/slots/${encodeURIComponent(slot.id)}/login`, { method: 'POST', body: JSON.stringify({ status: true }) })
-                  toast.success(status.message || result.completion || 'AgY 使用部署配置的 OAuth 凭据；请确认内核账号状态。')
+                const completeLogin = async () => {
+                  const status = await api<{ message?: string; reason?: string; code?: string; verified?: boolean }>(`/api/panel/magpie/slots/${encodeURIComponent(slot.id)}/login`, { method: 'POST', body: JSON.stringify({ complete: true }) })
+                  setLoginConfirmation((current) => ({ ...current, [slot.id]: false }))
+                  if (status.verified) {
+                    toast.success(status.message || '账号已绑定并通过出口校验')
+                    await invalidate()
+                    await refreshSlots()
+                  } else {
+                    toast.error(status.message || status.reason || '账号或出口校验未通过')
+                  }
+                }
+                if (loginConfirmation[slot.id]) {
+                  await completeLogin()
+                } else {
+                  const result = await magpieLoginRequest(slot.id, (path, options) => api<{ login_url?: string; method?: string; message?: string; completion?: string }>(path, options))
+                  if (result.login_url) {
+                    window.open(result.login_url, '_blank', 'noopener,noreferrer')
+                    setLoginConfirmation((current) => ({ ...current, [slot.id]: true }))
+                    toast.message('完成 Magpie 网页登录后，再点“确认登录”绑定账号')
+                  } else if (result.method === 'deployment-credential') {
+                    await completeLogin()
+                  } else {
+                    toast.error(result.message || 'Magpie 登录地址暂不可用')
+                  }
                 }
               } catch (error) { toast.error((error as Error).message) }
             } else action.mutate({ id: slot.id, verb: verb === 'repair' ? 'repair-kernel' : verb })
-          }}>{({ start: '启动', stop: '停止', probe: '探测', reload: '重载', recalibrate: '重校准', repair: '按内核配置修复', login: '登录' } as const)[verb]}</Button>)}
+          }}>{verb === 'login'
+            ? slot.login?.account_verified ? '重新登录' : loginConfirmation[slot.id] ? '确认登录' : '登录'
+            : ({ start: '启动', stop: '停止', probe: '探测', reload: '重载', recalibrate: '重校准', repair: '按内核配置修复' } as const)[verb]}</Button>)}
           {['missing', 'drift', 'unregistered'].includes(slot.status) && <Button size='sm' variant='outline' disabled={action.isPending} onClick={() => action.mutate({ id: slot.id, verb: 'repair-panel' })}>按面板配置修复</Button>}
           <Button size='sm' variant='outline' disabled={action.isPending || ['missing', 'drift', 'unregistered'].includes(slot.status)} onClick={() => action.mutate({ id: slot.id, verb: slot.schedulable ? 'disable' : 'enable' })}>{slot.schedulable ? '关闭调度' : slot.enable_status === 'pending_enable' ? '探测后启用' : '开启调度'}</Button>
-          <Button size='icon' variant='ghost' aria-label={`删除 ${slot.account}`} disabled={action.isPending} onClick={() => action.mutate({ id: slot.id, verb: 'delete' })}><Trash2 /></Button>
+          <Button size='icon' variant='ghost' aria-label={`删除 ${slot.account || '未绑定账号'}`} disabled={action.isPending} onClick={() => action.mutate({ id: slot.id, verb: 'delete' })}><Trash2 /></Button>
         </div>
       </div>)}</div> : <p className='rounded-md border border-dashed p-3 text-sm text-muted-foreground'>暂无槽位</p>}
     </section>

@@ -567,13 +567,18 @@ func configureGatewayProviderLimits(ctx context.Context, m gatewayMagpieConfig, 
 	syncIfChanged("rpm", rpmLabel,
 		[]string{"provider", "rpm", providerID},
 		[]string{"provider", "rpm", providerID, strconv.Itoa(rpm)})
-	accountLabel := fmt.Sprintf("at most %d at once (its own)", concurrency)
-	if concurrency == 0 {
-		accountLabel = "no limit at once (its own)"
+	if strings.TrimSpace(m.Account) == "" {
+		log.Printf("code=magpie_provider_limit_skipped limit=account_concurrency reason=account_unbound")
+		recordGatewayProviderLimitResult(m.SlotID, "skipped")
+	} else {
+		accountLabel := fmt.Sprintf("at most %d at once (its own)", concurrency)
+		if concurrency == 0 {
+			accountLabel = "no limit at once (its own)"
+		}
+		syncIfChanged("account concurrency", accountLabel,
+			[]string{"provider", "account-concurrency", providerID, m.Account},
+			[]string{"provider", "account-concurrency", providerID, m.Account, strconv.Itoa(concurrency)})
 	}
-	syncIfChanged("account concurrency", accountLabel,
-		[]string{"provider", "account-concurrency", providerID, m.Account},
-		[]string{"provider", "account-concurrency", providerID, m.Account, strconv.Itoa(concurrency)})
 }
 
 func gatewayServeArgs(m gatewayMagpieConfig) []string {

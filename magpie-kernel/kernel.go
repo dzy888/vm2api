@@ -30,7 +30,7 @@ const maxRequestBytes = 32 << 20
 
 var slotIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`)
 var modelSegmentPattern = regexp.MustCompile(`^[A-Za-z0-9._~+@-]{1,128}$`)
-var accountPinPattern = regexp.MustCompile(`^[!-~]{1,256}$`)
+var accountPinPattern = regexp.MustCompile(`^[!-~]{0,256}$`)
 
 type Config struct {
 	Socket                           string          `json:"socket"`
@@ -520,8 +520,11 @@ func validateConfig(config Config, token []byte) error {
 		if !accountPinPattern.MatchString(slot.Account) {
 			return fmt.Errorf("slot %s account must be a printable ASCII identifier", id)
 		}
-		if previous, ok := accounts[strings.ToLower(slot.Account)]; ok {
-			return fmt.Errorf("slots %s and %s duplicate account", previous, id)
+		if slot.Account != "" {
+			if previous, ok := accounts[strings.ToLower(slot.Account)]; ok {
+				return fmt.Errorf("slots %s and %s duplicate account", previous, id)
+			}
+			accounts[strings.ToLower(slot.Account)] = id
 		}
 		if previous, ok := urls[normalizedBaseURL(slot.baseURL)]; ok {
 			return fmt.Errorf("slots %s and %s duplicate base_url", previous, id)
@@ -529,7 +532,6 @@ func validateConfig(config Config, token []byte) error {
 		if previous, ok := keys[filepath.Clean(slot.APIKeyFile)]; ok {
 			return fmt.Errorf("slots %s and %s duplicate api_key_file", previous, id)
 		}
-		accounts[strings.ToLower(slot.Account)] = id
 		urls[normalizedBaseURL(slot.baseURL)] = id
 		keys[filepath.Clean(slot.APIKeyFile)] = id
 	}
@@ -908,6 +910,7 @@ func (k *Kernel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if !ready {
 				status = http.StatusServiceUnavailable
 			}
+			identity := managedIdentityFromContext(r.Context())
 			writeJSON(w, status, map[string]any{
 				"ok":                         ready,
 				"slot":                       slotID,
@@ -915,7 +918,8 @@ func (k *Kernel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				"error":                      message,
 				"classifier_request_context": true,
 				"count_tokens_v1":            true,
-				"account_pin":                r.Context().Value(managedPinKey{}),
+				"account_pin":                identity.Pin,
+				"account":                    identity.Account,
 			})
 			return
 		}
@@ -1034,10 +1038,10 @@ func (k *Kernel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// The account lives in the kernel config now. A stale panel account must
 	// fail loudly instead of being silently ignored.
 	expectedAccount := slot.Account
-	if pin, ok := r.Context().Value(managedPinKey{}).(string); ok {
-		expectedAccount = pin
+	if identity, ok := r.Context().Value(managedPinKey{}).(managedIdentity); ok {
+		expectedAccount = identity.Pin
 	}
-	if account := r.Header.Get("x-magpie-account"); account != "" && !strings.EqualFold(account, expectedAccount) {
+	if account := r.Header.Get("x-magpie-account"); account != "" && expectedAccount != "" && !strings.EqualFold(account, expectedAccount) {
 		if k.managed != nil {
 			k.managed.invalidate()
 			writeError(w, http.StatusServiceUnavailable, "magpie_slot_not_configured", "managed Magpie account preference does not match its verified pin")
@@ -1232,8 +1236,8 @@ func (k *Kernel) proxyTurn(w http.ResponseWriter, r *http.Request, slotID string
 		upstream.Header.Set("X-Goog-Api-Key", string(magpieKey))
 	}
 	account := slot.Account
-	if pin, ok := r.Context().Value(managedPinKey{}).(string); ok {
-		account = pin
+	if identity, ok := r.Context().Value(managedPinKey{}).(managedIdentity); ok {
+		account = identity.Pin
 	}
 	upstream.Header.Set("X-Magpie-Account", account)
 	session := sessionFromBody(body)
@@ -1949,8 +1953,8 @@ func (k *Kernel) upstreamReady(ctx context.Context, slotID string) (bool, string
 	}
 	req.Header.Set("X-Goog-Api-Key", string(key))
 	account := slot.Account
-	if pin, ok := ctx.Value(managedPinKey{}).(string); ok {
-		account = pin
+	if identity, ok := ctx.Value(managedPinKey{}).(managedIdentity); ok {
+		account = identity.Pin
 	}
 	req.Header.Set("X-Magpie-Account", account)
 	response, err := k.client.Do(req)

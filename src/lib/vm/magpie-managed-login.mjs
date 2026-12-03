@@ -1,4 +1,6 @@
 import { managedMagpieBackend, readManagedMagpieWebURL } from './magpie-managed.mjs'
+import { vmHasClaudeCredential } from './vm-registry.mjs'
+import { isCodexVm, isManagedMagpieVm } from './vm-kind.mjs'
 
 function loginError(code, message, status = 409) {
   return Object.assign(new Error(message), { code, status })
@@ -92,10 +94,33 @@ export function managedMagpieLoginPin(vm, verifiedAccount) {
   }
   const backend = managedMagpieBackend(vm)
   const account = verifiedAccount.trim()
-  if (backend === 'claude' && !/^claude\/[^\s/@!]+$/.test(account)) {
-    throw loginError('magpie_account_pin_invalid', 'Claude Magpie 返回的账号 pin 无效')
+  const valid = backend === 'claude'
+    ? /^claude\/[^\s/@!]+$/.test(account)
+    : backend === 'agy-cli' && /^agy-cli\/[^\s/@!]+$/.test(account)
+  if (!valid) {
+    throw loginError('magpie_account_pin_invalid', 'Magpie 返回的账号 pin 与 backend 不匹配')
   }
   return account
+}
+
+export function findManagedMagpieAccountOwner(vms, { account, pin, excludeId } = {}) {
+  const accountKey = String(account || '').trim().toLowerCase()
+  const pinKey = String(pin || '').trim().toLowerCase()
+  if (!accountKey && !pinKey) return null
+  return (Array.isArray(vms) ? vms : []).find((vm) => {
+    if (!vm?.id || vm.id === excludeId) return false
+    if (isManagedMagpieVm(vm)) {
+      return (accountKey && String(vm.magpie_account || '').trim().toLowerCase() === accountKey) ||
+        (pinKey && String(vm.magpie_account_pin || '').trim().toLowerCase() === pinKey)
+    }
+    if (vm.magpie_slot) {
+      if (vm.unschedulable?.reason === 'magpie_slot_removed') return false
+      return Boolean(accountKey && String(vm.magpie_account || '').trim().toLowerCase() === accountKey)
+    }
+    if (isCodexVm(vm) || ['disabled', 'dead'].includes(vm.status) || !vmHasClaudeCredential(vm)) return false
+    return [vm.claude?.email, vm.email]
+      .some((value) => Boolean(accountKey && String(value || '').trim().toLowerCase() === accountKey))
+  }) || null
 }
 
 export async function managedMagpieLoginState(vm, options = {}) {

@@ -2526,6 +2526,7 @@ export function createPanelHandler(ctx) {
     const magpieCreate = body.kernel === 'magpie' && [true, false].includes(body.managed) && ['docker', 'kvm'].includes(requestedRuntime)
     const managedMagpieCreate = magpieCreate && body.managed === true
     const magpieAccount = String(body.magpie_account || body.account || '').trim()
+    const magpieAccountValid = !magpieAccount || /^[!-~]{1,256}$/.test(magpieAccount)
     const magpieBackend = String(body.magpie_backend || body.backend || body.magpie_provider || body.provider || 'claude').trim()
     const magpieProvider = String(body.magpie_provider || body.provider || body.magpie_backend || body.backend || 'claude').trim()
     const magpieModel = String(body.magpie_model || body.model || (magpieBackend === 'agy-cli' ? 'agy-cli/gemini-4-flash' : 'claude/claude-sonnet-5-5')).trim()
@@ -2559,7 +2560,8 @@ export function createPanelHandler(ctx) {
     if (
       magpieCreate &&
       (!['claude', 'agy-cli'].includes(magpieBackend) ||
-        !/^[!-~]{1,256}$/.test(magpieAccount) ||
+        !magpieAccountValid ||
+        (!managedMagpieCreate && !magpieAccount) ||
         !new RegExp(`^${magpieModelPrefix}\\/[A-Za-z0-9._-]+$`).test(magpieModel) ||
         magpieModels.some((model) => !validMagpieModelPattern(magpieModelPrefix, model)) ||
         magpieModel.length > 135 ||
@@ -2568,10 +2570,10 @@ export function createPanelHandler(ctx) {
     ) {
       throw Object.assign(new Error({
         ok: false,
-        error: { code: 'invalid_magpie_slot', message: `托管槽需要账号以及 ${magpieModelPrefix} backend 对应的模型` },
+        error: { code: 'invalid_magpie_slot', message: `Magpie 槽需要有效 backend 和 ${magpieModelPrefix}/ 模型，外部槽还需要账号` },
       }.error?.message || 'VM 创建失败'), { status: 400, body: {
         ok: false,
-        error: { code: 'invalid_magpie_slot', message: `托管槽需要 magpie_account 和 ${magpieModelPrefix}/ 模型` },
+        error: { code: 'invalid_magpie_slot', message: `Magpie 槽需要有效 backend 和 ${magpieModelPrefix}/ 模型，外部槽还需要账号` },
       } })
     }
     if (managedMagpieCreate && nodeId) {
@@ -2931,15 +2933,20 @@ export function createPanelHandler(ctx) {
             magpie_slot: id,
             magpie_backend: magpieBackend,
             magpie_provider: magpieProvider,
-            magpie_account: magpieAccount,
+            magpie_account: magpieAccount || null,
             magpie_account_verified: false,
+            ...(managedMagpieCreate ? { magpie_login_egress_verified: false } : {}),
             magpie_model: magpieModel,
             magpie_models: magpieModels,
-            magpie: { backend: magpieBackend, model: magpieModel, models: magpieModels, account: magpieAccount, limits: magpieLimits },
+            magpie: { backend: magpieBackend, model: magpieModel, models: magpieModels, account: magpieAccount || '', limits: magpieLimits },
             ...(managedMagpieCreate ? { magpie_version: body.magpie_version || currentManagedMagpieVersion(cfg.paths.project) || undefined } : {}),
-            email: magpieAccount,
-            account_uuid: `magpie:${magpieAccount.toLowerCase()}`,
-            claude: { account_uuid: `magpie:${magpieAccount.toLowerCase()}` },
+            ...(magpieAccount
+              ? {
+                  email: magpieAccount,
+                  account_uuid: `magpie:${magpieAccount.toLowerCase()}`,
+                  claude: { account_uuid: `magpie:${magpieAccount.toLowerCase()}` },
+                }
+              : { claude: {} }),
             inference_engine: 'rust',
             dataplane: 'wrap',
             proxy_required: managedMagpieCreate,
@@ -3084,7 +3091,7 @@ export function createPanelHandler(ctx) {
         reserved = managedMagpieCreate ? await withVmLock(path.join(cfg.paths.project, 'vms', '.magpie-manifest-sync'), () => {
         const owner = listVms(cfg.paths.project)
           .map((item) => getVm(cfg.paths.project, item.id) || item)
-          .find((item) => magpieAccountOwner(item, magpieAccount))
+          .find((item) => magpieAccount && magpieAccountOwner(item, magpieAccount))
         if (owner) return { code: 'duplicate_magpie_account', message: `账号已绑定到槽位 ${owner.id}` }
         if (fs.existsSync(vmPath)) return { code: 'magpie_slot_id_conflict', message: 'vm id exists' }
         if (autoAllocateMagpieProxy) {

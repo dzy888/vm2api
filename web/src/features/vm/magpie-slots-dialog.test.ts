@@ -6,12 +6,11 @@ import {
 } from './magpie-slots-contract'
 
 describe('统一 Magpie 创建请求', () => {
-  it('最小托管请求只需要 backend 和账号，并默认自动分配出口', () => {
+  it('最小托管请求只需要 backend，并默认自动分配出口', () => {
     expect(
-      buildMagpieCreateRequest({ backend: 'claude', account: ' person@example.test ' })
+      buildMagpieCreateRequest({ backend: 'claude' })
     ).toEqual({
       backend: 'claude',
-      account: 'person@example.test',
       mode: 'managed',
       auto_allocate_proxy: true,
       magpie_models: ['claude/*'],
@@ -21,6 +20,10 @@ describe('统一 Magpie 创建请求', () => {
       runtime_type: 'docker',
       create_gemini_env: true,
     })
+  })
+
+  it('旧调用显式传入账号时继续发送 magpie_account', () => {
+    expect(buildMagpieCreateRequest({ backend: 'claude', account: ' person@example.test ' })).toHaveProperty('magpie_account', 'person@example.test')
   })
 
   it('两种 backend 使用约定的默认模型', () => {
@@ -55,7 +58,7 @@ describe('统一 Magpie 创建请求', () => {
       })
     ).toEqual({
       backend: 'agy-cli',
-      account: 'gemini@example.test',
+      magpie_account: 'gemini@example.test',
       mode: 'managed',
       model: 'agy-cli/gemini-4-pro',
       proxy_id: 'px-1',
@@ -83,7 +86,7 @@ describe('统一 Magpie 创建请求', () => {
       })
     ).toEqual({
       backend: 'claude',
-      account: 'external@example.test',
+      magpie_account: 'external@example.test',
       mode: 'external',
       managed: false,
       kernel: 'magpie',
@@ -91,10 +94,8 @@ describe('统一 Magpie 创建请求', () => {
     })
   })
 
-  it('拒绝空账号、错误 backend 模型和无效并发', () => {
-    expect(() =>
-      buildMagpieCreateRequest({ backend: 'claude', account: ' ' })
-    ).toThrow(/account/)
+  it('忽略空账号，并拒绝错误 backend 模型和无效并发', () => {
+    expect(buildMagpieCreateRequest({ backend: 'claude', account: ' ' })).not.toHaveProperty('magpie_account')
     expect(() =>
       buildMagpieCreateRequest({
         backend: 'claude',

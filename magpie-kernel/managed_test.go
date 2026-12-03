@@ -175,12 +175,15 @@ func TestManagedAccountVerification(t *testing.T) {
 	for _, tc := range []struct {
 		name, backend, account, model, masked, want, proxy string
 		second, bound, wrongBinding                        bool
+		accountless                                        bool
 		storedPin                                          string
 	}{
 		{name: "already bound", backend: "claude", account: "one@example.test", model: "sonnet", masked: "…de-key", bound: true},
 		{name: "agy-cli backend pin", backend: "agy-cli", account: "one@example.test", model: "sonnet", masked: "…de-key", bound: true},
 		{name: "backend model mismatch", backend: "agy-cli", account: "one@example.test", model: "sonnet", masked: "…de-key", want: "model prefix does not match"},
 		{name: "bind on login", backend: "claude", account: "one@example.test", model: "sonnet", masked: "…de-key"},
+		{name: "unbound Claude account enrollment", backend: "claude", model: "sonnet", masked: "…de-key", accountless: true},
+		{name: "unbound AgY account enrollment", backend: "agy-cli", model: "sonnet", masked: "…de-key", accountless: true},
 		{name: "repaired stale pin", backend: "claude", account: "one@example.test", model: "sonnet", masked: "…de-key", bound: true, storedPin: "claude/previous-id"},
 		{name: "repaired damaged pin", backend: "claude", account: "one@example.test", model: "sonnet", masked: "…de-key", bound: true, storedPin: "{truncated"},
 		{name: "signed out", backend: "claude", want: "sign in"},
@@ -205,6 +208,10 @@ func TestManagedAccountVerification(t *testing.T) {
 			backend := tc.backend
 			if backend == "" {
 				backend = "claude"
+			}
+			providerAccount := tc.account
+			if tc.accountless {
+				providerAccount = "one@example.test"
 			}
 			pin := backend + "/opaque-id"
 			const claudePin = "claude/opaque-id"
@@ -242,7 +249,7 @@ func TestManagedAccountVerification(t *testing.T) {
 						logins = append(logins, map[string]any{"user": "second@example.test", "on": true})
 					}
 					writeJSON(w, 200, map[string]any{"providers": []any{map[string]any{
-						"id": backend, "account": map[string]any{"user": tc.account, "logins": logins},
+						"id": backend, "account": map[string]any{"user": providerAccount, "logins": logins},
 						"models": []any{map[string]any{"id": tc.model}},
 						"accountProxies": map[string]string{"one@example.test": func() string {
 							if proxyWrites.Load() > 0 {
@@ -289,7 +296,12 @@ func TestManagedAccountVerification(t *testing.T) {
 						return "claude/sonnet"
 					}
 					return backend + "/sonnet"
-				}(), Account: "one@example.test",
+				}(), Account: func() string {
+					if tc.accountless {
+						return ""
+					}
+					return "one@example.test"
+				}(),
 				apiKey: []byte("claude-key"), adminKey: []byte("admin-secret"),
 			}}}), token)
 			if err != nil {
@@ -345,7 +357,7 @@ func TestManagedAccountVerification(t *testing.T) {
 				}
 				return
 			}
-			if err != nil || verifiedPin != pin || (binds.Load() == 1) == tc.bound {
+			if err != nil || verifiedPin.Pin != pin || verifiedPin.Account != "one@example.test" || (binds.Load() == 1) == tc.bound {
 				t.Fatalf("got error %v and %d bindings, already bound %t", err, binds.Load(), tc.bound)
 			}
 			if stored, err := os.ReadFile(kernel.managed.pinPath); err != nil || strings.TrimSpace(string(stored)) != pin {
@@ -383,7 +395,7 @@ func TestManagedAccountVerification(t *testing.T) {
 				go func() {
 					defer wait.Done()
 					verified, err := kernel.verifyManagedAccount(context.Background(), "test", false)
-					if err != nil || verified != pin {
+					if err != nil || verified.Pin != pin || verified.Account != "one@example.test" {
 						t.Errorf("coalesced verification returned %q, %v", verified, err)
 					}
 				}()

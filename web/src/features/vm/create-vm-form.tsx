@@ -164,8 +164,6 @@ export interface CreateVmDraft {
   setEngine: (next: InferenceKernel) => void
   magpieBackend: MagpieBackend
   setMagpieBackend: (next: MagpieBackend) => void
-  magpieAccount: string
-  setMagpieAccount: (next: string) => void
   magpieValid: boolean
   pinnedAfter?: CreateVmAfter
   platform: Platform
@@ -293,7 +291,6 @@ export function useCreateVmDraft({
     initialEngine ?? 'cli-node'
   )
   const [magpieBackend, setMagpieBackend] = useState<MagpieBackend>('claude')
-  const [magpieAccount, setMagpieAccount] = useState('')
   const [kernelOverride, setKernelOverride] = useState<string | null>(null)
   const [name, setName] = useState('')
   const [after, setAfter] = useState<string>(pinnedAfter || 'start')
@@ -398,9 +395,9 @@ export function useCreateVmDraft({
           ? 'crag'
           : 'cli-node'
       : 'cli-node'
-  const magpieAccountValid = /^[!-~]{1,256}$/.test(magpieAccount.trim())
   const magpieValid =
-    engine !== 'magpie' || (magpieAccountValid && !placement.nodeId)
+    engine !== 'magpie' ||
+    (['claude', 'agy-cli'].includes(magpieBackend) && !placement.nodeId)
   // 桌面伴生仅管理员可开（后端同口径），且只对 Claude 容器槽有意义。
   const desktopAllowed =
     isAdmin &&
@@ -431,7 +428,6 @@ export function useCreateVmDraft({
         vcpus,
         diskGb,
         magpieBackend,
-        magpieAccount,
       })
       const data = await api<CreateVmResponse>(CREATE_VM_ENDPOINT, {
         method: 'POST',
@@ -486,8 +482,6 @@ export function useCreateVmDraft({
     },
     magpieBackend,
     setMagpieBackend,
-    magpieAccount,
-    setMagpieAccount,
     magpieValid,
     pinnedAfter,
     platform,
@@ -557,7 +551,6 @@ export function buildCreateVmRequest(input: {
   vcpus: number
   diskGb: number
   magpieBackend: MagpieBackend
-  magpieAccount: string
   magpieModel?: string
 }): Record<string, unknown> {
   const magpie = input.engine === 'magpie'
@@ -571,7 +564,6 @@ export function buildCreateVmRequest(input: {
           runtime_type: input.runtimeType,
           os_kernel: input.kernel,
           magpie_backend: input.magpieBackend,
-          magpie_account: input.magpieAccount.trim(),
           magpie_model:
             input.magpieModel?.trim() ||
             MAGPIE_DEFAULT_MODELS[input.magpieBackend],
@@ -881,32 +873,19 @@ export function CreateVmForm({
             ]}
           />
           {d.engine === 'magpie' ? (
-            <div className='grid gap-3 sm:grid-cols-2'>
-              <div className='space-y-1.5'>
-                <Label htmlFor='magpie-backend'>Backend</Label>
-                <select
-                  id='magpie-backend'
-                  className='h-10 w-full rounded-md border border-input bg-background px-3 text-sm'
-                  value={d.magpieBackend}
-                  onChange={(event) =>
-                    d.setMagpieBackend(event.target.value as MagpieBackend)
-                  }
-                >
-                  <option value='claude'>Claude Code</option>
-                  <option value='agy-cli'>Gemini</option>
-                </select>
-              </div>
-              <div className='space-y-1.5'>
-                <Label htmlFor='magpie-account'>账号</Label>
-                <Input
-                  id='magpie-account'
-                  value={d.magpieAccount}
-                  onChange={(event) => d.setMagpieAccount(event.target.value)}
-                  placeholder='name@example.com'
-                  maxLength={256}
-                  required
-                />
-              </div>
+            <div className='max-w-sm space-y-1.5'>
+              <Label htmlFor='magpie-backend'>Backend</Label>
+              <select
+                id='magpie-backend'
+                className='h-10 w-full rounded-md border border-input bg-background px-3 text-sm'
+                value={d.magpieBackend}
+                onChange={(event) =>
+                  d.setMagpieBackend(event.target.value as MagpieBackend)
+                }
+              >
+                <option value='claude'>Claude Code</option>
+                <option value='agy-cli'>Gemini</option>
+              </select>
             </div>
           ) : null}
         </Section>

@@ -310,7 +310,7 @@ export function managedMagpieConfig(vm) {
     store_version: vm.magpie_store_version || managedMagpieVersion(vm) || 'current',
     model,
     models,
-    account: supplied.account ?? vm.magpie_account,
+    account: supplied.account ?? vm.magpie_account ?? '',
     store_root: GUEST_STORE,
     adapter_bin: `${magpieRelease}/bin/magpie-kernel`,
     magpie_bin: `${magpieRelease}/magpie`,

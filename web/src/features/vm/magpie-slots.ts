@@ -7,13 +7,13 @@ export type UnifiedMagpieSlot = {
   provider?: MagpieBackend
   model: string
   models?: string[] | null
-  account: string
+  account: string | null
   mode: 'managed' | 'external'
   magpie_version?: string | null
   available_versions?: Array<{ version: string; agy_version: string; current: boolean }>
   source: string
   status: 'running' | 'stopped' | 'missing' | 'drift' | 'unregistered' | string
-  login?: { available?: boolean }
+  login?: { available?: boolean; account_verified?: boolean }
   schedulable?: boolean
   enable_status?: 'eligible' | 'pending_enable' | string | null
   enable_probe?: { ok?: boolean; ready?: boolean; identity_ok?: boolean; egress_ok?: boolean; isolation_ok?: boolean } | null
@@ -32,6 +32,10 @@ export type MagpieSlotStatusGroup = 'running' | 'stopped' | 'drift' | 'missing'
 export function magpieSlotBackend(slot: Pick<UnifiedMagpieSlot, 'backend' | 'provider'>): MagpieBackend | null {
   const backend = slot.backend || slot.provider
   return backend === 'claude' || backend === 'agy-cli' ? backend : null
+}
+
+export function magpieSlotAccountLabel(account?: string | null): string {
+  return account?.trim() || '未绑定账号 · 点击登录'
 }
 
 export function isManagedMagpieProxyCandidate(proxy: VmProxySnap): boolean {
@@ -221,7 +225,7 @@ export function managedMagpieCreatePayload(
   proxyId: string
 ) {
   if (
-    !/^[!-~]{1,256}$/.test(account.trim()) ||
+    (account.trim() !== '' && !/^[!-~]{1,256}$/.test(account.trim())) ||
     !/^claude\/[A-Za-z0-9._-]{1,128}$/.test(model.trim()) ||
     !proxyId
   )
@@ -231,7 +235,7 @@ export function managedMagpieCreatePayload(
     kernel: 'magpie',
     runtime_type: 'docker',
     managed: true,
-    magpie_account: account.trim(),
+    magpie_account: account.trim() || null,
     magpie_model: model.trim(),
     proxy_id: proxyId,
     start: true,

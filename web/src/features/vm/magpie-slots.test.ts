@@ -6,6 +6,7 @@ import {
   groupUnifiedMagpieSlots,
   isManagedMagpieProxyCandidate,
   magpieSlotBackend,
+  magpieSlotAccountLabel,
   magpieSlotStatusGroup,
   managedMagpieCreatePayload,
   magpieLoginEgressStatus,
@@ -43,6 +44,11 @@ const slots: MagpieSlotRecord[] = [
 ]
 
 describe('Magpie slot management form data', () => {
+  it('shows an explicit label for managed slots without a bound account', () => {
+    expect(magpieSlotAccountLabel(null)).toBe('未绑定账号 · 点击登录')
+    expect(magpieSlotAccountLabel('  person@example.test  ')).toBe('person@example.test')
+  })
+
   it('groups registered slots by kernel socket and restores editable fields', () => {
     const groups = groupMagpieSlots(slots)
     expect(groups).toHaveLength(1)
@@ -204,6 +210,11 @@ describe('managed Magpie setup', () => {
     expect(
       managedMagpieCreatePayload('', 'test@example.test', 'claude/sonnet', '')
     ).toBeNull()
+    expect(managedMagpieCreatePayload('', '', 'claude/sonnet', 'px-1')).toMatchObject({
+      managed: true,
+      magpie_account: null,
+      proxy_id: 'px-1',
+    })
   })
 
   it('opens only the slot loopback Web login URL', () => {

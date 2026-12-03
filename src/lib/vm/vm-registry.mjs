@@ -754,10 +754,17 @@ export function recordManagedMagpieVerification(
   observed,
   verified,
   at = Date.now(),
-  { authFailed = false, automatic = false, pin = null } = {},
+  { authFailed = false, automatic = false, pin = null, account = null } = {},
 ) {
   if (!projectRoot || !isManagedMagpieVm(observed)) return false
   const current = getVm(projectRoot, observed.id)
+  const backend = String(current?.magpie_backend || current?.magpie_provider || '').trim().toLowerCase()
+  const pinRef = typeof pin === 'string' && pin.startsWith(`${backend}/`) ? pin.slice(backend.length + 1) : ''
+  const validPin = ['claude', 'agy-cli'].includes(backend) && /^[^\s/@!]+$/.test(pinRef)
+  const boundAccount = typeof account === 'string' && /^[!-~]{1,256}$/.test(account.trim())
+    ? account.trim()
+    : pinRef
+  if (verified && (!validPin || !boundAccount)) return false
   if (
     !isManagedMagpieVm(current) ||
     current.status !== 'running' ||
@@ -769,20 +776,24 @@ export function recordManagedMagpieVerification(
     (current.magpie_account_verified === verified &&
       (verified || current.unschedulable) &&
       (!authFailed || current.magpie_auth_failed) &&
-      (!pin || current.magpie_account_pin === pin))
+      (!pin || current.magpie_account_pin === pin) &&
+      (!account || current.magpie_account === account))
   )
     return false
   patchVmRecord(projectRoot, current.id, (record) => {
     migrateScheduleRecord(record)
-    const firstVerifiedLogin = verified && record.magpie_account_verified !== true && magpieEgressReady(record)
     record.magpie_account_verified = verified
     record.magpie_verified_at = at
-    if (firstVerifiedLogin) {
-      record.login_at = new Date(at).toISOString()
-      record.login_egress_ip = record.egress_ip
-      record.login_egress_geo = record.egress_geo || null
+    if (verified && validPin && boundAccount) {
+      record.magpie_account_pin = pin
+      record.magpie_account = boundAccount
+      record.magpie = { ...(record.magpie || {}), account: boundAccount }
+      record.email = boundAccount
+      const accountId = `magpie:${boundAccount.toLowerCase()}`
+      record.account_uuid = accountId
+      record.claude = { ...(record.claude || {}), account_uuid: accountId }
+      record.magpie_login_egress_verified = false
     }
-    if (verified && typeof pin === 'string' && /^claude\/[^\s/@!]+$/.test(pin)) record.magpie_account_pin = pin
     if (verified) delete record.magpie_auth_failed
     else if (authFailed) record.magpie_auth_failed = true
     if (verified && record.unschedulable?.reason === 'no_credential') {
@@ -801,6 +812,7 @@ export function recordManagedMagpieLoginEgress(projectRoot, observed, { loginIp,
   if (!current || current.status !== 'running' || !magpieEgressReady(current) || !ip || ip !== current.egress_ip) {
     if (current) patchVmRecord(projectRoot, current.id, (record) => {
       record.schedulable = false
+      record.magpie_login_egress_verified = false
       record.magpie_login_egress_mismatch = true
       record.login_egress_error = 'magpie_login_egress_mismatch'
       record.magpie_verified_at = at
@@ -811,6 +823,7 @@ export function recordManagedMagpieLoginEgress(projectRoot, observed, { loginIp,
     record.login_at = new Date(at).toISOString()
     record.login_egress_ip = ip
     record.login_egress_geo = loginGeo || record.egress_geo || null
+    record.magpie_login_egress_verified = true
     delete record.magpie_login_egress_mismatch
     delete record.login_egress_error
   })

@@ -154,7 +154,7 @@ import {
 } from './lib/vm/vm-registry.mjs'
 import { createCragSubscription } from './lib/vm/crag-subscription.mjs'
 import { configureManagedMagpieEgress } from './lib/vm/magpie-egress.mjs'
-import { managedMagpieLoginPlan, managedMagpieLoginPin } from './lib/vm/magpie-managed-login.mjs'
+import { findManagedMagpieAccountOwner, managedMagpieLoginPlan, managedMagpieLoginPin } from './lib/vm/magpie-managed-login.mjs'
 import { reloadManagedMagpie, readManagedMagpieWebURL, reportManagedMagpieLoginEgress, rotateManagedMagpieKey } from './lib/vm/magpie-managed.mjs'
 import { startMagpieEgressMonitor, stopMagpieEgressMonitor } from './lib/vm/magpie-egress-monitor.mjs'
 import { isManagedMagpieVm } from './lib/vm/vm-kind.mjs'
@@ -2158,6 +2158,7 @@ async function runManagedVmRecordAction(vm, action, body = {}) {
   }
   return result
 }
+
 const handlePanel = createPanelHandler({
   dailySessionGate,
   removeManagedMagpieVm: async (vm) => {
@@ -2370,16 +2371,58 @@ magpieSlotsService = createMagpieSlotsService({
         }
         const health = await rustKernelHealth(slotExec(cfg.paths.project, latest), { timeoutMs: 2000 })
         const accountPin = health?.account_pin || null
-        const verified = health?.ok === true && health?.ready !== false && typeof accountPin === 'string' && accountPin.trim().length > 0
-        const pin = verified ? managedMagpieLoginPin(latest, accountPin) : null
-        recordManagedMagpieVerification(cfg.paths.project, latest, verified, Date.now(), { authFailed: !verified, pin })
-        const loginEgress = verified
-          ? recordManagedMagpieLoginEgress(cfg.paths.project, latest, { loginIp: egress.geo?.ip, loginGeo: egress.geo })
-          : { ok: false, code: 'magpie_login_egress_mismatch' }
-        if (verified) void reportManagedMagpieLoginEgress(cfg.paths.project, latest, loginEgress.ok)
-        const persisted = getVm(cfg.paths.project, latest.id)
-        const accepted = verified && loginEgress.ok && persisted?.magpie_account_verified === true && persisted?.magpie_account_pin === pin
-        return { ok: accepted, backend: plan.backend, authenticated: verified, verified: accepted, reason: accepted ? null : health?.error || 'magpie_account_or_egress_unverified', method: plan.method, ...(plan.method === 'deployment-credential' ? { message: accepted ? 'AgY CLI 的部署凭据已通过内核账号和出口校验。' : 'AgY CLI 使用部署凭据，等待账号和出口校验通过。' } : {}) }
+        const hasPin = health?.ok === true && health?.ready !== false && typeof accountPin === 'string' && accountPin.trim().length > 0
+        const pin = hasPin ? managedMagpieLoginPin(latest, accountPin) : null
+        const candidateAccount = typeof health?.account === 'string' ? health.account.trim() : ''
+        const account = /^[!-~]{1,256}$/.test(candidateAccount)
+          ? candidateAccount
+          : pin?.slice(pin.indexOf('/') + 1) || ''
+        const verified = hasPin && /^[!-~]{1,256}$/.test(account)
+        if (!verified) {
+          recordManagedMagpieVerification(cfg.paths.project, latest, false, Date.now(), { authFailed: true })
+          return { ok: false, backend: plan.backend, authenticated: false, verified: false, reason: health?.error || 'magpie_account_or_egress_unverified', method: plan.method }
+        }
+        const outcome = await withVmLock(path.join(cfg.paths.project, 'vms', '.magpie-manifest-sync'), async () => {
+          const current = getVm(cfg.paths.project, latest.id)
+          if (!current || !isManagedMagpieVm(current) || current.status !== 'running') {
+            return { ok: false, reason: 'managed_magpie_not_running' }
+          }
+          const owner = findManagedMagpieAccountOwner(
+            listVms(cfg.paths.project).map((summary) => getVm(cfg.paths.project, summary.id) || summary),
+            { account, pin, excludeId: current.id },
+          )
+          if (owner) {
+            recordManagedMagpieVerification(cfg.paths.project, current, false, Date.now())
+            return {
+              ok: false,
+              code: 'duplicate_magpie_account',
+              message: `账号已绑定到槽位 ${owner.id}`,
+            }
+          }
+          recordManagedMagpieVerification(cfg.paths.project, current, true, Date.now(), { pin, account })
+          const loginEgress = recordManagedMagpieLoginEgress(cfg.paths.project, current, { loginIp: egress.geo?.ip, loginGeo: egress.geo })
+          if (!loginEgress.ok) return { ok: false, reason: loginEgress.code }
+          const persisted = getVm(cfg.paths.project, current.id)
+          return {
+            ok: persisted?.magpie_account_verified === true &&
+              persisted?.magpie_account_pin === pin &&
+              persisted?.magpie_account === account &&
+              persisted?.magpie_login_egress_verified === true,
+          }
+        })
+        void reportManagedMagpieLoginEgress(cfg.paths.project, latest, outcome.ok)
+        const accepted = outcome.ok === true
+        return {
+          ok: accepted,
+          backend: plan.backend,
+          authenticated: true,
+          verified: accepted,
+          ...(outcome.code ? { code: outcome.code } : {}),
+          reason: accepted ? null : outcome.message || outcome.reason || 'magpie_account_or_egress_unverified',
+          ...(outcome.message ? { message: outcome.message } : {}),
+          method: plan.method,
+          ...(plan.method === 'deployment-credential' ? { message: outcome.message || (accepted ? 'AgY CLI 的部署凭据已通过内核账号和出口校验。' : 'AgY CLI 使用部署凭据，等待账号和出口校验通过。') } : {}),
+        }
       }
       return { ok: true, ...plan, ...(plan.method === 'magpie-web' ? { login_url: readManagedMagpieWebURL(cfg.paths.project, latest) } : {}) }
     }

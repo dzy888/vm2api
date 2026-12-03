@@ -1,7 +1,14 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 import { Readable } from 'node:stream'
+import { getVm, listVms, recordManagedMagpieLoginEgress, recordManagedMagpieVerification } from '../../src/lib/vm/vm-registry.mjs'
+import { magpieProxyFingerprint } from '../../src/lib/vm/magpie-egress.mjs'
+import { findManagedMagpieAccountOwner, managedMagpieLoginPin } from '../../src/lib/vm/magpie-managed-login.mjs'
+import { isManagedMagpieVm } from '../../src/lib/vm/vm-kind.mjs'
+import { withVmLock } from '../../src/lib/vm/vm-file.mjs'
 
 const source = fs.readFileSync(new URL('../../src/server.mjs', import.meta.url), 'utf8')
 
@@ -21,6 +28,15 @@ function managedAction(deps) {
   const end = source.indexOf('\n  getDb,', start)
   assert.ok(start >= 0 && end > start)
   const declaration = source.slice(start, end).trim().replace(/^actionManagedMagpieVm: /, '').replace(/,$/, '')
+  return new Function(...Object.keys(deps), `return (${declaration})`)(...Object.values(deps))
+}
+
+function managedMagpieSlotAction(deps) {
+  const serviceStart = source.indexOf('magpieSlotsService = createMagpieSlotsService(')
+  const start = source.indexOf('  actionManaged: async (vm, action, body = {}) => {', serviceStart)
+  const end = source.indexOf('\n  listAccounts:', start)
+  assert.ok(serviceStart >= 0 && start > serviceStart && end > start)
+  const declaration = source.slice(start, end).trim().replace(/^actionManaged: /, '').replace(/,$/, '')
   return new Function(...Object.keys(deps), `return (${declaration})`)(...Object.values(deps))
 }
 
@@ -87,4 +103,66 @@ test('托管 reload 将通用 reload 注入配置更新事务', async () => {
   })
   assert.deepEqual(await action(vm, 'reload'), { ok: true })
   assert.equal(reloaded, true)
+})
+
+test('concurrent managed Magpie login completion binds a shared account to only one slot', async (t) => {
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), 'managed-magpie-login-'))
+  const vmDir = path.join(project, 'vms')
+  fs.mkdirSync(vmDir)
+  t.after(() => fs.rmSync(project, { recursive: true, force: true }))
+  const proxy = { id: 'px-login', url: 'socks5h://user:pass@proxy.test:1080' }
+  const fingerprint = magpieProxyFingerprint(proxy)
+  for (const id of ['login-one', 'login-two']) {
+    fs.writeFileSync(path.join(vmDir, `${id}.json`), JSON.stringify({
+      id,
+      managed: true,
+      kernel: 'magpie',
+      runtime_type: 'docker',
+      status: 'running',
+      magpie_slot: id,
+      magpie_backend: 'claude',
+      magpie_provider: 'claude',
+      magpie_account: null,
+      magpie_account_verified: false,
+      magpie_login_egress_verified: false,
+      proxy,
+      proxy_sha256: fingerprint,
+      egress_proxy_sha256: fingerprint,
+      egress_verified: true,
+      egress_ip: '203.0.113.17',
+      egress_timezone: 'UTC',
+      timezone: 'UTC',
+      runtime: { type: 'docker', started_at: '2026-12-03T00:00:00.000Z' },
+      schedulable: false,
+      unschedulable: { reason: 'no_credential' },
+      claude: {},
+      magpie: { backend: 'claude', account: '' },
+    }))
+  }
+  const action = managedMagpieSlotAction({
+    getVm,
+    listVms,
+    cfg: { paths: { project } },
+    path,
+    withVmLock,
+    isManagedMagpieVm,
+    findManagedMagpieAccountOwner,
+    managedMagpieLoginPin,
+    managedMagpieLoginPlan: () => ({ backend: 'claude', method: 'magpie-web' }),
+    probeManagedMagpieEgress: async () => ({ ok: true, geo: { ip: '203.0.113.17' } }),
+    rustKernelHealth: async () => ({ ok: true, ready: true, account_pin: 'claude/account-stable-id', account: 'shared@example.test' }),
+    slotExec: () => ({}),
+    recordManagedMagpieVerification,
+    recordManagedMagpieLoginEgress,
+    reportManagedMagpieLoginEgress: async () => {},
+  })
+  const results = await Promise.all([
+    action(getVm(project, 'login-one'), 'login', { complete: true }),
+    action(getVm(project, 'login-two'), 'login', { complete: true }),
+  ])
+  assert.equal(results.filter((result) => result.verified).length, 1)
+  assert.equal(results.filter((result) => result.code === 'duplicate_magpie_account').length, 1)
+  const records = ['login-one', 'login-two'].map((id) => getVm(project, id))
+  assert.equal(records.filter((record) => record.magpie_account === 'shared@example.test').length, 1)
+  assert.equal(records.filter((record) => record.magpie_account_verified === true).length, 1)
 })

@@ -24,7 +24,7 @@ export function buildMagpieCreateRequest({
   name,
 }: {
   backend: MagpieBackend
-  account: string
+  account?: string
   proxyId?: string
   mode?: MagpieCreateMode
   model?: string
@@ -39,8 +39,8 @@ export function buildMagpieCreateRequest({
   createGeminiEnv?: boolean
   name?: string
 }): Record<string, unknown> {
-  const normalizedAccount = account.trim()
-  if (!/^[!-~]{1,256}$/.test(normalizedAccount)) throw new Error('account is required')
+  const normalizedAccount = account?.trim() || ''
+  if (normalizedAccount && !/^[!-~]{1,256}$/.test(normalizedAccount)) throw new Error('account must be a printable ASCII identifier')
   if (model != null && model.trim() && !model.trim().startsWith(`${backend}/`)) {
     throw new Error(`model must start with ${backend}/`)
   }
@@ -68,7 +68,7 @@ export function buildMagpieCreateRequest({
 
   return {
     backend,
-    account: normalizedAccount,
+    ...(normalizedAccount ? { magpie_account: normalizedAccount } : {}),
     mode,
     ...(model?.trim() ? { model: model.trim() } : {}),
     ...(models?.length ? { magpie_models: models } : mode === 'managed' ? { magpie_models: [`${backend}/*`] } : {}),

@@ -5,6 +5,7 @@ import {
   managedMagpieLoginPin,
   managedMagpieLoginPlan,
   managedMagpieLoginState,
+  findManagedMagpieAccountOwner,
   readManagedMagpieLoginCredential,
 } from '../../src/lib/vm/magpie-managed-login.mjs'
 
@@ -87,4 +88,18 @@ test('account pin must come from verified Magpie account state', () => {
   assert.equal(managedMagpieLoginPin(vm, 'claude/account-stable-id'), 'claude/account-stable-id')
   assert.throws(() => managedMagpieLoginPin(vm, 'claude@example.test'), { code: 'magpie_account_pin_invalid' })
   assert.throws(() => managedMagpieLoginPin(vm, null), { code: 'magpie_account_unverified' })
+  assert.equal(managedMagpieLoginPin(managedVm('agy-cli'), 'agy-cli/account-stable-id'), 'agy-cli/account-stable-id')
+  assert.throws(() => managedMagpieLoginPin(managedVm('agy-cli'), 'claude/account-stable-id'), { code: 'magpie_account_pin_invalid' })
+})
+
+test('login account binding rejects an account or pin already owned by another slot', () => {
+  const slots = [
+    { id: 'managed-one', managed: true, kernel: 'magpie', runtime_type: 'docker', magpie_account: 'Person@example.test', magpie_account_pin: 'agy-cli/account-1' },
+    { id: 'managed-empty', managed: true, kernel: 'magpie', runtime_type: 'docker', magpie_account: null },
+    { id: 'removed', magpie_slot: 'removed', magpie_account: 'old@example.test', unschedulable: { reason: 'magpie_slot_removed' } },
+  ]
+  assert.equal(findManagedMagpieAccountOwner(slots, { account: 'person@EXAMPLE.test', pin: 'agy-cli/other' })?.id, 'managed-one')
+  assert.equal(findManagedMagpieAccountOwner(slots, { account: 'different@example.test', pin: 'AGY-CLI/ACCOUNT-1' })?.id, 'managed-one')
+  assert.equal(findManagedMagpieAccountOwner(slots, { account: 'old@example.test', pin: 'claude/old' }), null)
+  assert.equal(findManagedMagpieAccountOwner(slots, { account: 'person@example.test', pin: 'agy-cli/account-1', excludeId: 'managed-one' }), null)
 })

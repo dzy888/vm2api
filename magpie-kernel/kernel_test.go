@@ -354,6 +354,17 @@ func TestDuplicateIsolationDomainsAreRejected(t *testing.T) {
 	if err := validateConfig(config, f.kernel.token); err == nil || !strings.Contains(err.Error(), "duplicate api_key_file") {
 		t.Fatalf("duplicate api key error=%v", err)
 	}
+	config = f.kernel.config
+	claude := config.Slots["slot-claude"]
+	agy := config.Slots["slot-agy"]
+	claude.Account = ""
+	agy.Account = ""
+	agy.APIKeyFile = "/tmp/magpie-test-agy-key"
+	config.Slots["slot-claude"] = claude
+	config.Slots["slot-agy"] = agy
+	if err := validateConfig(config, f.kernel.token); err != nil {
+		t.Fatalf("empty accounts should not conflict: %v", err)
+	}
 }
 
 func TestIsolatedSlotVerificationChecksExactPinnedAccountSet(t *testing.T) {
@@ -486,14 +497,14 @@ func mustParseURL(t *testing.T, raw string) *url.URL {
 	return parsed
 }
 
-func TestMissingSlotAccountRejectedAndEmptySlotTableAllowed(t *testing.T) {
+func TestMissingSlotAccountAllowedAndEmptySlotTableAllowed(t *testing.T) {
 	f := newSlotFixture(t)
 	config := f.kernel.config
 	slot := config.Slots["slot-agy"]
 	slot.Account = ""
 	config.Slots["slot-agy"] = slot
-	if err := validateConfig(config, f.kernel.token); err == nil || !strings.Contains(err.Error(), "account") {
-		t.Fatalf("missing account error=%v", err)
+	if err := validateConfig(config, f.kernel.token); err != nil {
+		t.Fatalf("empty account should wait for managed login binding: %v", err)
 	}
 	config = f.kernel.config
 	config.Slots = map[string]Slot{}

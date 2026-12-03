@@ -16,7 +16,7 @@ import {
   probeManagedMagpieEgress,
 } from '../../src/lib/vm/magpie-egress.mjs'
 import { startMagpieEgressMonitor, tickMagpieEgressMonitor } from '../../src/lib/vm/magpie-egress-monitor.mjs'
-import { bindVmProxy, getVm, patchVmRecord, recordManagedMagpieLoginEgress } from '../../src/lib/vm/vm-registry.mjs'
+import { bindVmProxy, getVm, patchVmRecord, recordManagedMagpieLoginEgress, recordManagedMagpieVerification } from '../../src/lib/vm/vm-registry.mjs'
 import { withVmLock } from '../../src/lib/vm/vm-file.mjs'
 
 function fixture(t) {
@@ -107,6 +107,31 @@ test('login egress must match the calibrated inference exit before it is recorde
   assert.equal(current().login_egress_ip, state.guestIp)
   assert.equal(current().login_egress_geo.country, 'JP')
   assert.equal(current().magpie_login_egress_mismatch, undefined)
+})
+
+test('verified AgY login binds the account pin and waits for login egress verification', async (t) => {
+  const { project, vm, state, current } = fixture(t)
+  patchVmRecord(project, vm.id, {
+    magpie_account: null,
+    magpie_backend: 'agy-cli',
+    magpie_provider: 'agy-cli',
+    magpie_account_verified: false,
+    magpie_login_egress_verified: false,
+  })
+  await probeManagedMagpieEgress(project, current())
+  const observed = current()
+  assert.equal(recordManagedMagpieVerification(project, observed, true, Date.now(), {
+    pin: 'agy-cli/account-stable-id',
+    account: 'gemini@example.test',
+  }), true)
+  assert.equal(current().magpie_account, 'gemini@example.test')
+  assert.equal(current().magpie_account_pin, 'agy-cli/account-stable-id')
+  assert.equal(current().magpie.account, 'gemini@example.test')
+  assert.equal(current().email, 'gemini@example.test')
+  assert.equal(current().magpie_account_verified, true)
+  assert.equal(current().magpie_login_egress_verified, false)
+  assert.equal(recordManagedMagpieLoginEgress(project, current(), { loginIp: state.guestIp }).ok, true)
+  assert.equal(current().magpie_login_egress_verified, true)
 })
 
 test('same-id edit blocks the previous calibration and explicit rebinding forces the new timezone', async (t) => {

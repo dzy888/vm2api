@@ -298,6 +298,23 @@ test('托管创建默认 managed、模型和 Docker，并仅对显式出口执�
   assert.equal(egressChecks[0].proxy_id, 'px-explicit')
 })
 
+test('托管创建可以不带账号，且不会查重，外部创建仍要求账号', async (t) => {
+  let duplicateChecks = 0
+  let intent
+  const { service } = fixture(t, {
+    listAccounts: async () => { duplicateChecks++; return [] },
+    createManaged: async (body) => { intent = body; return { id: 'unbound-managed' } },
+  })
+  await service.create({ mode: 'managed', backend: 'agy-cli' })
+  assert.equal(intent.magpie_account, null)
+  assert.equal(intent.magpie_model, 'agy-cli/gemini-4-flash')
+  assert.equal(duplicateChecks, 0)
+  await assert.rejects(
+    service.create({ mode: 'external', backend: 'claude', model: 'claude/sonnet' }),
+    /account/,
+  )
+})
+
 test('托管创建在产生副作用前拒绝无效 hypervisor', async (t) => {
   let sideEffects = 0
   const { service, calls, manifest_file } = fixture(t, {
