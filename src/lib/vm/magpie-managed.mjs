@@ -67,7 +67,15 @@ export function managedMagpieVersions(projectRoot) {
       .filter((entry) => entry.isDirectory() && /^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?$/.test(entry.name))
       .map((entry) => {
         const payload = validateManagedMagpiePayload(projectRoot, { managed: true, magpie_version: entry.name })
-        return payload.ok ? { version: entry.name, agy_version: payload.agy_version, current: entry.name === current } : null
+        return payload.ok
+          ? {
+              version: entry.name,
+              magpie_cli_version: payload.manifest.magpie_cli_version || entry.name,
+              agy_version: payload.agy_version,
+              claude_version: payload.manifest.claude_version,
+              current: entry.name === current,
+            }
+          : null
       })
       .filter(Boolean)
       .sort((left, right) => right.version.localeCompare(left.version, undefined, { numeric: true }))
@@ -134,22 +142,61 @@ function verifyDigest(file, expected, label) {
   if (digest(file) !== expected) throw failure('magpie_payload_digest_mismatch', `Payload digest mismatch: ${label}`)
 }
 
+function managedMagpieArchitecture(vm = {}) {
+  const explicit = String(vm.runtime?.arch || vm.node_arch || vm.arch || '').toLowerCase()
+  if (['arm64', 'aarch64', 'armv8'].includes(explicit)) return 'arm64'
+  if (['amd64', 'x86_64', 'x64', 'x86-64'].includes(explicit)) return 'amd64'
+  if ((vm.runtime?.type || vm.runtime_type) === 'kvm') return 'amd64'
+  const platform = String(process.env.DOCKER_DEFAULT_PLATFORM || '').trim().toLowerCase()
+  const parts = platform.split('/').filter(Boolean)
+  const requested = parts.length > 1 ? parts[1] : parts[0]
+  if (requested) {
+    if (['amd64', 'x64', 'x86_64'].includes(requested)) return 'amd64'
+    if (['arm64', 'aarch64'].includes(requested)) return 'arm64'
+    throw failure('magpie_arch_unsupported', `当前 Docker 槽位架构不支持托管 Magpie: ${platform}`)
+  }
+  return process.arch === 'arm64' ? 'arm64' : 'amd64'
+}
+
+function managedClaudeFile(store, manifest) {
+  const versioned = `claude/${manifest.claude_version}/claude`
+  try {
+    return payloadFile(store, store, versioned, { executable: true })
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error
+    return payloadFile(store, store, 'claude/current/claude', { executable: true })
+  }
+}
+
 export function validateManagedMagpiePayload(projectRoot, vm = {}) {
   try {
     const store = fs.realpathSync(managedKvmMagpieSharedStoreRoot(projectRoot))
     const { root, manifest, version } = releaseManifest(store, 'magpie', managedMagpieVersion(vm) || 'current')
     if (!/^\d+\.\d+\.\d+$/.test(manifest.claude_version || '')) throw failure('magpie_manifest_invalid', 'Missing/invalid claude_version')
+    const architecture = managedMagpieArchitecture(vm)
+    if (manifest.runtime_arch && manifest.runtime_arch !== architecture) {
+      throw failure('magpie_arch_unsupported', `托管 Magpie 运行资源仅支持 ${manifest.runtime_arch}，当前槽位需要 ${architecture}`)
+    }
     const files = {
       kernel: payloadFile(store, root, 'bin/magpie-kernel', { executable: true }),
       magpie: payloadFile(store, root, 'magpie', { executable: true }),
       assets: payloadFile(store, root, 'assets', { directory: true }),
-      claude: payloadFile(store, store, 'claude/current/claude', { executable: true }),
+      claude: managedClaudeFile(store, manifest),
     }
     if (!manifest.sha256 || typeof manifest.sha256 !== 'object' || Array.isArray(manifest.sha256)) throw failure('magpie_manifest_invalid', 'sha256 must map relative payload files to digests')
-    for (const required of ['bin/magpie-kernel', 'magpie', 'claude/current/claude']) {
+    const claudeDigestPath = `claude/${manifest.claude_version}/claude`
+    const hasClaudeDigest = Object.hasOwn(manifest.sha256, claudeDigestPath) ||
+      Object.hasOwn(manifest.sha256, 'claude/current/claude')
+    for (const required of ['bin/magpie-kernel', 'magpie']) {
       if (!Object.hasOwn(manifest.sha256, required)) throw failure('magpie_manifest_invalid', `Missing SHA-256: ${required}`)
     }
-    if (vm.magpie?.cli_bin && vm.magpie.cli_bin !== `${GUEST_STORE}/claude/current/claude`) throw failure('magpie_payload_path_invalid', 'cli_bin must select the verified claude/current/claude executable')
+    if (!hasClaudeDigest) throw failure('magpie_manifest_invalid', `Missing SHA-256: ${claudeDigestPath}`)
+    if (vm.magpie?.cli_bin && ![
+      `${GUEST_STORE}/claude/current/claude`,
+      `${GUEST_STORE}/claude/${manifest.claude_version}/claude`,
+    ].includes(vm.magpie.cli_bin)) {
+      throw failure('magpie_payload_path_invalid', 'cli_bin must select the verified shared Claude executable')
+    }
     const pending = ['assets']
     const visited = new Set()
     while (pending.length) {
@@ -168,7 +215,11 @@ export function validateManagedMagpiePayload(projectRoot, vm = {}) {
     }
     for (const [name, expected] of Object.entries(manifest.sha256)) {
       if (path.isAbsolute(name) || name.split(/[\\/]/).includes('..')) throw failure('magpie_manifest_invalid', `Invalid digest path: ${name}`)
-      verifyDigest(payloadFile(store, name === 'claude/current/claude' ? store : root, name), expected, name)
+      const isClaudeFile = name === 'claude/current/claude' || name.startsWith('claude/')
+      const digestPath = name === 'claude/current/claude' && fs.existsSync(path.join(store, claudeDigestPath))
+        ? claudeDigestPath
+        : name
+      verifyDigest(payloadFile(store, isClaudeFile ? store : root, digestPath), expected, name)
     }
     const agyVersion = vm.magpie_agy_version || vm.magpie?.agy_version || manifest.agy_version || 'current'
     const release = releaseManifest(store, 'agy', agyVersion)
@@ -176,7 +227,10 @@ export function validateManagedMagpiePayload(projectRoot, vm = {}) {
     verifyDigest(agy, manifest.agy_sha256, 'magpie manifest agy_sha256')
     verifyDigest(agy, release.manifest.agy_sha256, 'agy manifest agy_sha256')
     managedMagpieBackend(vm)
-    return { ok: true, store, root, manifest, files, agy, version, agy_version: release.version }
+    const architectureKernel = manifest.kernel_arches?.includes(architecture)
+      ? payloadFile(store, root, `bin/magpie-kernel-${architecture}`, { executable: true })
+      : files.kernel
+    return { ok: true, store, root, manifest, files: { ...files, kernel: architectureKernel }, agy, version, agy_version: release.version }
   } catch (error) {
     if (error.code === 'ENOENT') {
       const pinnedVersion = managedMagpieVersion(vm)
@@ -314,6 +368,11 @@ export function managedMagpieConfig(vm) {
   const agyRelease = vm.magpie_agy_version || vm.magpie?.agy_version
     ? `${GUEST_STORE}/agy/${vm.magpie_agy_version || vm.magpie?.agy_version}`
     : `${GUEST_STORE}/agy/current`
+  const architecture = managedMagpieArchitecture(vm)
+  const claudeVersion = String(vm.magpie_claude_version || '').trim()
+  const claudeBin = claudeVersion
+    ? `${GUEST_STORE}/claude/${claudeVersion}/claude`
+    : `${GUEST_STORE}/claude/current/claude`
   const suppliedLimits = supplied.limits || {}
   return {
     ...supplied,
@@ -323,9 +382,13 @@ export function managedMagpieConfig(vm) {
     models,
     account: supplied.account ?? vm.magpie_account ?? '',
     store_root: GUEST_STORE,
-    adapter_bin: `${magpieRelease}/bin/magpie-kernel`,
+    adapter_bin: `${magpieRelease}/bin/magpie-kernel${
+      Array.isArray(vm.magpie_kernel_arches) && vm.magpie_kernel_arches.includes(architecture)
+        ? `-${architecture}`
+        : ''
+    }`,
     magpie_bin: `${magpieRelease}/magpie`,
-    cli_bin: supplied.cli_bin || `${GUEST_STORE}/claude/current/claude`,
+    cli_bin: claudeBin,
     agy_bin: `${agyRelease}/agy`,
     // Managed slots run in a dedicated container or guest: bind the container
     // interface so the published loopback port (Docker) and QEMU hostfwd (KVM)
@@ -355,6 +418,14 @@ export function prepareManagedMagpie(projectRoot, vm, options = {}) {
   if (!payload.ok) throw failure(payload.code, payload.error)
   if (!managedMagpieVersion(vm) && payload.version !== 'current') vm.magpie_version = payload.version
   if (!vm.magpie_agy_version && payload.agy_version !== 'current') vm.magpie_agy_version = payload.agy_version
+  if (Array.isArray(payload.manifest.kernel_arches)) vm.magpie_kernel_arches = payload.manifest.kernel_arches
+  else delete vm.magpie_kernel_arches
+  const versionedClaudePath = `claude/${payload.manifest.claude_version}/claude`
+  if (Object.hasOwn(payload.manifest.sha256 || {}, versionedClaudePath)) {
+    vm.magpie_claude_version = payload.manifest.claude_version
+  } else {
+    delete vm.magpie_claude_version
+  }
   if (/^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?$/.test(payload.manifest.version || '')) vm.magpie_store_version = payload.manifest.version
   const paths = managedMagpiePaths(projectRoot, vm.id)
   const { uid, gid } = { ...runtimeFileOwner(vm), ...options }

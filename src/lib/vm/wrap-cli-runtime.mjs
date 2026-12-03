@@ -1994,7 +1994,11 @@ export function materializeResolvedKernel(projectRoot, vm, opts = {}) {
     if (!fs.lstatSync(dest).isDirectory()) return { ok: false, code: 'magpie_path_invalid', error: 'Kernel destination must not be a symlink' }
     const wrapper = path.join(dest, 'kin-kernel')
     const release = managedMagpieVersion(vm) || 'current'
-    const body = `#!/bin/sh\nexec /opt/kin/store/magpie/${release}/bin/magpie-kernel "$@"\n`
+    const architecture = cragSlotArch(projectRoot, vm, opts)
+    const kernelBinary = payload.manifest.kernel_arches?.includes(architecture)
+      ? `magpie-kernel-${architecture}`
+      : 'magpie-kernel'
+    const body = `#!/bin/sh\nexec /opt/kin/store/magpie/${release}/bin/${kernelBinary} "$@"\n`
     const temp = path.join(dest, `.kin-kernel.${crypto.randomBytes(8).toString('hex')}.tmp`)
     try {
       fs.writeFileSync(temp, body, { mode: 0o755, flag: 'wx' })

@@ -42,6 +42,97 @@ export type KernelVersions = Record<KernelId, string[]> & {
   craggemini?: string[]
 }
 
+export type ManagedMagpieStore = {
+  ready: boolean
+  versions: { magpie: string | null; agy: string | null; claude: string | null }
+  store_version: string | null
+  runtime_arch: string | null
+}
+
+type ManagedMagpieInstallJob = {
+  state: 'running' | 'completed' | 'failed'
+  stage: string
+  error?: string
+  code?: string
+  result?: {
+    versions: { magpie: string; agy: string; claude: string }
+    store_version: string
+  }
+}
+
+export type ManagedMagpieInstallVersions = {
+  magpie_version: string
+  agy_version: string
+  claude_version: string
+}
+
+export function managedMagpieStoreQueryOptions() {
+  return queryOptions({
+    queryKey: ['panel', 'managed-magpie-store'] as const,
+    queryFn: () => api<ManagedMagpieStore>('/api/panel/kernels/magpie'),
+    staleTime: 30_000,
+    retry: false,
+  })
+}
+
+export async function installManagedMagpieVersions(
+  versions: ManagedMagpieInstallVersions,
+  onProgress?: (stage: string) => void
+) {
+  const receipt = await api<{ job_id?: string }>(
+    '/api/panel/kernels/magpie/install',
+    {
+      method: 'POST',
+      body: JSON.stringify(versions),
+      signal: AbortSignal.timeout(15_000),
+    }
+  )
+  if (!receipt?.job_id) {
+    throw new ApiError(
+      '版本发布任务未返回任务编号。',
+      502,
+      'magpie_install_unconfirmed'
+    )
+  }
+  const statusUrl = `/api/panel/kernels/magpie/install?${new URLSearchParams({ job_id: receipt.job_id })}`
+  const deadline = Date.now() + 30 * 60_000
+  while (Date.now() < deadline) {
+    let job: ManagedMagpieInstallJob
+    try {
+      job = await api<ManagedMagpieInstallJob>(statusUrl, {
+        cache: 'no-store',
+        signal: AbortSignal.timeout(10_000),
+      })
+    } catch (error) {
+      if (
+        !isApiError(error) ||
+        (error.status !== 0 &&
+          error.status !== 408 &&
+          error.status !== 429 &&
+          error.status < 500)
+      )
+        throw error
+      await new Promise((resolve) => setTimeout(resolve, 1500))
+      continue
+    }
+    onProgress?.(job.stage)
+    if (job.state === 'completed' && job.result) return job.result
+    if (job.state === 'failed') {
+      throw new ApiError(
+        job.error || '托管 Magpie 版本发布失败',
+        500,
+        job.code || 'magpie_publish_failed'
+      )
+    }
+    await new Promise((resolve) => setTimeout(resolve, 1500))
+  }
+  throw new ApiError(
+    '版本发布任务仍在后台运行，请稍后刷新页面查看。',
+    408,
+    'magpie_publish_timeout'
+  )
+}
+
 export type KernelTarget = {
   id: string
   kernel: KernelId

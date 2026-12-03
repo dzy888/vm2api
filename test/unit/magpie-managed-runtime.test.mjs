@@ -198,12 +198,66 @@ test('版本固定的托管槽使用自己的 Magpie 和 AgY release，并在版
   fs.writeFileSync(path.join(agyRelease, 'manifest.json'), JSON.stringify({ version: '1.0.0', agy_sha256: createHash('sha256').update('agy').digest('hex') }))
   const pinned = { ...vm, magpie_version: '1.0.0', magpie_agy_version: '1.0.0' }
   assert.equal(validateManagedMagpiePayload(root, pinned).ok, true)
-  assert.deepEqual(managedMagpieVersions(root), [{ version: '1.0.0', agy_version: 'current', current: false }])
+  assert.deepEqual(managedMagpieVersions(root), [{
+    version: '1.0.0', magpie_cli_version: '1.0.0', agy_version: 'current', claude_version: '2.1.332', current: false,
+  }])
   const config = managedMagpieConfig(pinned)
   assert.equal(config.adapter_bin, '/opt/kin/store/magpie/1.0.0/bin/magpie-kernel')
   assert.equal(config.agy_bin, '/opt/kin/store/agy/1.0.0/agy')
   fs.rmSync(magpieRelease, { recursive: true })
   assert.equal(validateManagedMagpiePayload(root, pinned).code, 'magpie_store_version_missing')
+})
+
+test('组合版本将 Claude 固定到独立文件，切换 current 不影响既有槽位', (t) => {
+  const { root, dir, agy, vm } = fixture(t)
+  const store = path.join(root, 'store')
+  const storeVersion = '1.0.0+agy.1.0.0.claude.2.1.332'
+  const magpieRelease = path.join(store, 'magpie', storeVersion)
+  fs.cpSync(dir, magpieRelease, { recursive: true })
+  const manifestFile = path.join(magpieRelease, 'manifest.json')
+  const manifest = JSON.parse(fs.readFileSync(manifestFile, 'utf8'))
+  manifest.version = storeVersion
+  manifest.magpie_cli_version = '1.0.0'
+  manifest.agy_version = '1.0.0'
+  manifest.kernel_arches = ['amd64', 'arm64']
+  delete manifest.sha256['claude/current/claude']
+  const claudeVersion = '2.1.332'
+  const claudeRelease = path.join(store, 'claude', claudeVersion)
+  fs.mkdirSync(claudeRelease, { recursive: true })
+  fs.copyFileSync(path.join(store, 'claude', 'v1', 'claude'), path.join(claudeRelease, 'claude'))
+  manifest.sha256[`claude/${claudeVersion}/claude`] = createHash('sha256')
+    .update(fs.readFileSync(path.join(claudeRelease, 'claude')))
+    .digest('hex')
+  for (const architecture of ['amd64', 'arm64']) {
+    const name = `bin/magpie-kernel-${architecture}`
+    fs.writeFileSync(path.join(magpieRelease, name), architecture, { mode: 0o755 })
+    manifest.sha256[name] = createHash('sha256').update(architecture).digest('hex')
+  }
+  fs.writeFileSync(manifestFile, JSON.stringify(manifest))
+  const agyRelease = path.join(store, 'agy', '1.0.0')
+  fs.cpSync(agy, agyRelease, { recursive: true })
+  fs.writeFileSync(path.join(agyRelease, 'manifest.json'), JSON.stringify({
+    version: '1.0.0',
+    agy_sha256: createHash('sha256').update('agy').digest('hex'),
+  }))
+  fs.unlinkSync(path.join(store, 'magpie', 'current'))
+  fs.symlinkSync(storeVersion, path.join(store, 'magpie', 'current'))
+  const pinned = { ...vm, magpie_version: storeVersion, magpie_agy_version: '1.0.0' }
+
+  assert.equal(validateManagedMagpiePayload(root, pinned).ok, true)
+  pinned.magpie = { ...pinned.magpie, cli_bin: `/opt/kin/store/claude/${claudeVersion}/claude` }
+  assert.equal(validateManagedMagpiePayload(root, pinned).ok, true)
+  prepareManagedMagpie(root, pinned)
+  assert.equal(pinned.magpie_claude_version, claudeVersion)
+  assert.equal(managedMagpieConfig(pinned).cli_bin, `/opt/kin/store/claude/${claudeVersion}/claude`)
+  const architecture = process.arch === 'arm64' ? 'arm64' : 'amd64'
+  assert.equal(managedMagpieConfig(pinned).adapter_bin, `/opt/kin/store/magpie/${storeVersion}/bin/magpie-kernel-${architecture}`)
+  const materialized = materializeResolvedKernel(root, pinned)
+  assert.equal(materialized.ok, true)
+  assert.match(fs.readFileSync(materialized.wrapper, 'utf8'), new RegExp(`magpie-kernel-${architecture}`))
+
+  fs.writeFileSync(path.join(store, 'claude', 'current', 'claude'), 'new current Claude')
+  assert.equal(validateManagedMagpiePayload(root, pinned).ok, true)
 })
 
 test('Docker Magpie slots keep seeded hardware identity stable and mount per-slot proc views', (t) => {
@@ -360,6 +414,23 @@ test('配置兼容 magpie 子对象、backend/model/account 及 limits', () => {
     code: 'magpie_backend_mismatch',
     message: /match the model prefix/,
   })
+})
+
+test('托管槽按 Docker 默认平台选择发布的 Magpie 内核架构', (t) => {
+  const previous = process.env.DOCKER_DEFAULT_PLATFORM
+  process.env.DOCKER_DEFAULT_PLATFORM = 'linux/amd64'
+  t.after(() => {
+    if (previous === undefined) delete process.env.DOCKER_DEFAULT_PLATFORM
+    else process.env.DOCKER_DEFAULT_PLATFORM = previous
+  })
+  const vm = {
+    ...managedVm('docker'),
+    magpie_kernel_arches: ['amd64', 'arm64'],
+  }
+  assert.equal(
+    managedMagpieConfig(vm).adapter_bin,
+    '/opt/kin/store/magpie/current/bin/magpie-kernel-amd64',
+  )
 })
 
 test('精简托管配置使用 backend 通配范围并保留各类默认队列参数', () => {

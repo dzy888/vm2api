@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import type { CragLicenseStatus, Vm } from '@/types/panel-vm'
@@ -21,6 +21,8 @@ import { cn } from '@/lib/utils'
 import { isCodexVm } from '@/lib/vm-kind'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
+import { Input } from '@/components/ui/input'
+import { Label } from '@/components/ui/label'
 import { Progress } from '@/components/ui/progress'
 import {
   Select,
@@ -41,24 +43,27 @@ import {
   CragRuntimeCounts,
   CragRuntimeDetail,
 } from '@/features/vm/crag-runtime-counts'
+import { CreateVmDialog } from '@/features/vm/create-vm-dialog'
+import { MagpieSlotsDialog } from '@/features/vm/magpie-slots-dialog'
 import {
   cragHostStatusQueryOptions,
   vmsListQueryOptions,
 } from '@/features/vm/queries'
-import { MagpieSlotsDialog } from '@/features/vm/magpie-slots-dialog'
-import { CreateVmDialog } from '@/features/vm/create-vm-dialog'
 import { CragGeminiKernelRow } from './craggemini-row'
 import { KernelLicenseDialog } from './license-dialog'
 import {
   installKernelTargets,
   cancelKernelInstall,
+  installManagedMagpieVersions,
   kernelCatalogQueryOptions,
+  managedMagpieStoreQueryOptions,
   kernelVersionsQueryOptions,
   pullKernelRelease,
   updateCragTargets,
   type KernelId,
   type KernelInstallItem,
   type KernelTarget,
+  type ManagedMagpieInstallVersions,
 } from './queries'
 
 const KERNEL_NAMES: Record<KernelId, string> = {
@@ -82,6 +87,22 @@ const VM_STATUS: Record<string, string> = {
   created: '未启动',
   unknown: '未知',
   error: '异常',
+}
+
+const DEFAULT_MANAGED_MAGPIE_VERSIONS = {
+  magpie_version: '0.1.5478',
+  agy_version: '1.5.22',
+  claude_version: '2.1.335',
+}
+
+const MAGPIE_INSTALL_STAGES: Record<string, string> = {
+  starting: '准备发布资源',
+  downloading_magpie: '下载 Magpie',
+  downloading_agy: '下载 AgY',
+  downloading_claude: '下载 Claude Code',
+  publishing: '校验并发布',
+  completed: '发布完成',
+  failed: '发布失败',
 }
 
 type InstallProgress = {
@@ -121,6 +142,10 @@ export function WrapSamplePage() {
   const dashboard = useQuery(dashboardQueryOptions())
   const me = useQuery(meQueryOptions())
   const canEdit = me.data?.role === 'admin'
+  const managedMagpieStore = useQuery({
+    ...managedMagpieStoreQueryOptions(),
+    enabled: canEdit,
+  })
   const cragHost = useQuery({
     ...cragHostStatusQueryOptions(),
     enabled: canEdit,
@@ -129,6 +154,12 @@ export function WrapSamplePage() {
   })
   const cragStatus = canEdit && !cragHost.isError ? cragHost.data : undefined
   const [versionMenuOpened, setVersionMenuOpened] = useState(false)
+  const [managedVersions, setManagedVersions] = useState(
+    DEFAULT_MANAGED_MAGPIE_VERSIONS
+  )
+  const [managedVersionsInitialized, setManagedVersionsInitialized] =
+    useState(false)
+  const [managedInstallStage, setManagedInstallStage] = useState('starting')
   const versions = useQuery({
     ...kernelVersionsQueryOptions(),
     enabled: canEdit && versionMenuOpened,
@@ -151,6 +182,23 @@ export function WrapSamplePage() {
   const [magpieOpen, setMagpieOpen] = useState(false)
   const [createOpen, setCreateOpen] = useState(false)
   const [createMagpieOpen, setCreateMagpieOpen] = useState(false)
+  useEffect(() => {
+    if (managedVersionsInitialized || !managedMagpieStore.data) return
+    if (managedMagpieStore.data.ready) {
+      setManagedVersions({
+        magpie_version:
+          managedMagpieStore.data.versions.magpie ||
+          DEFAULT_MANAGED_MAGPIE_VERSIONS.magpie_version,
+        agy_version:
+          managedMagpieStore.data.versions.agy ||
+          DEFAULT_MANAGED_MAGPIE_VERSIONS.agy_version,
+        claude_version:
+          managedMagpieStore.data.versions.claude ||
+          DEFAULT_MANAGED_MAGPIE_VERSIONS.claude_version,
+      })
+    }
+    setManagedVersionsInitialized(true)
+  }, [managedMagpieStore.data, managedVersionsInitialized])
   const rows = useMemo<{ vm: Vm; kernel: KernelId }[]>(
     () =>
       (dashboard.data?.vms || [])
@@ -190,6 +238,31 @@ export function WrapSamplePage() {
     },
     onError: (error) =>
       toast.error(isApiError(error) ? error.message : '安装自研内核失败'),
+  })
+
+  const installManagedMagpie = useMutation({
+    mutationFn: (versions: ManagedMagpieInstallVersions) =>
+      installManagedMagpieVersions(versions, setManagedInstallStage),
+    onMutate: () => setManagedInstallStage('starting'),
+    onSuccess: async (result) => {
+      setManagedInstallStage('completed')
+      setManagedVersions({
+        magpie_version: result.versions.magpie,
+        agy_version: result.versions.agy,
+        claude_version: result.versions.claude,
+      })
+      setManagedVersionsInitialized(true)
+      await qc.invalidateQueries({
+        queryKey: managedMagpieStoreQueryOptions().queryKey,
+      })
+      toast.success('托管 Magpie 运行资源已发布')
+    },
+    onError: (error) => {
+      setManagedInstallStage('failed')
+      toast.error(
+        isApiError(error) ? error.message : '发布托管 Magpie 资源失败'
+      )
+    },
   })
 
   const pull = useMutation({
@@ -470,7 +543,7 @@ export function WrapSamplePage() {
   return (
     <PageHeader
       title='内核'
-      description='管理 VM 内核安装与外部 Magpie 槽位。Magpie 只登记已部署的独立内核，不会从此页安装容器。'
+      description='管理 VM 内核、托管 Magpie 运行资源版本和外部 Magpie 槽位。'
       extra={
         <div className='flex flex-wrap items-center gap-2'>
           {canEdit ? (
@@ -491,6 +564,7 @@ export function WrapSamplePage() {
               void catalog.refetch()
               void dashboard.refetch()
               if (canEdit) {
+                void managedMagpieStore.refetch()
                 void cragHost.refetch()
                 void qc.refetchQueries?.({
                   queryKey: maintenanceQueryOptions.queryKey,
@@ -518,6 +592,140 @@ export function WrapSamplePage() {
         }
       >
         <div className='space-y-7 motion-reduce:[&_svg]:animate-none'>
+          <section
+            aria-labelledby='managed-magpie-title'
+            className='space-y-4 rounded-xl border bg-card p-4 sm:p-5'
+          >
+            <div className='flex flex-wrap items-start justify-between gap-3'>
+              <div className='min-w-0'>
+                <div className='flex flex-wrap items-center gap-2.5'>
+                  <Cpu aria-hidden='true' className='size-5 text-primary' />
+                  <h2
+                    id='managed-magpie-title'
+                    className='text-lg font-semibold'
+                  >
+                    托管 Magpie 内核
+                  </h2>
+                  <Badge variant='secondary'>Claude Code · Gemini</Badge>
+                </div>
+                <p className='mt-2 text-sm text-muted-foreground'>
+                  配置 Magpie、AgY 和 Claude Code
+                  运行资源版本。发布后，新创建的托管槽会使用当前版本。
+                </p>
+              </div>
+              <div
+                className={cn(
+                  'inline-flex items-center gap-1.5 text-sm',
+                  managedMagpieStore.data?.ready
+                    ? 'text-primary'
+                    : 'text-muted-foreground'
+                )}
+              >
+                {managedMagpieStore.data?.ready ? (
+                  <CheckCircle2 aria-hidden='true' className='size-4' />
+                ) : (
+                  <TriangleAlert aria-hidden='true' className='size-4' />
+                )}
+                {managedMagpieStore.data?.ready
+                  ? '运行资源已就绪'
+                  : '运行资源未就绪'}
+              </div>
+            </div>
+
+            <p className='text-sm text-muted-foreground'>
+              当前版本：Magpie {managedMagpieStore.data?.versions.magpie || '—'}
+              {' · '}AgY {managedMagpieStore.data?.versions.agy || '—'}
+              {' · '}Claude Code{' '}
+              {managedMagpieStore.data?.versions.claude || '—'}
+              {' · '}架构 {managedMagpieStore.data?.runtime_arch || '—'}
+            </p>
+
+            <div className='grid gap-3 sm:grid-cols-3'>
+              <div className='space-y-1.5'>
+                <Label htmlFor='managed-magpie-version'>Magpie CLI</Label>
+                <Input
+                  id='managed-magpie-version'
+                  value={managedVersions.magpie_version}
+                  onChange={(event) => {
+                    setManagedVersionsInitialized(true)
+                    setManagedVersions((previous) => ({
+                      ...previous,
+                      magpie_version: event.target.value,
+                    }))
+                  }}
+                  disabled={!canEdit || installManagedMagpie.isPending}
+                  autoComplete='off'
+                  spellCheck={false}
+                />
+              </div>
+              <div className='space-y-1.5'>
+                <Label htmlFor='managed-agy-version'>AgY CLI（Gemini）</Label>
+                <Input
+                  id='managed-agy-version'
+                  value={managedVersions.agy_version}
+                  onChange={(event) => {
+                    setManagedVersionsInitialized(true)
+                    setManagedVersions((previous) => ({
+                      ...previous,
+                      agy_version: event.target.value,
+                    }))
+                  }}
+                  disabled={!canEdit || installManagedMagpie.isPending}
+                  autoComplete='off'
+                  spellCheck={false}
+                />
+              </div>
+              <div className='space-y-1.5'>
+                <Label htmlFor='managed-claude-version'>Claude Code</Label>
+                <Input
+                  id='managed-claude-version'
+                  value={managedVersions.claude_version}
+                  onChange={(event) => {
+                    setManagedVersionsInitialized(true)
+                    setManagedVersions((previous) => ({
+                      ...previous,
+                      claude_version: event.target.value,
+                    }))
+                  }}
+                  disabled={!canEdit || installManagedMagpie.isPending}
+                  autoComplete='off'
+                  spellCheck={false}
+                />
+              </div>
+            </div>
+
+            <div className='flex flex-wrap items-center gap-3'>
+              <Button
+                disabled={!canEdit || installManagedMagpie.isPending}
+                onClick={() =>
+                  installManagedMagpie.mutate({
+                    magpie_version: managedVersions.magpie_version.trim(),
+                    agy_version: managedVersions.agy_version.trim(),
+                    claude_version: managedVersions.claude_version.trim(),
+                  })
+                }
+              >
+                {installManagedMagpie.isPending ? (
+                  <Loader2 aria-hidden='true' className='animate-spin' />
+                ) : (
+                  <Download aria-hidden='true' />
+                )}
+                发布运行资源
+              </Button>
+              {installManagedMagpie.isPending ? (
+                <span role='status' className='text-sm text-muted-foreground'>
+                  {MAGPIE_INSTALL_STAGES[managedInstallStage] ||
+                    '正在发布运行资源'}
+                </span>
+              ) : null}
+              {managedMagpieStore.error && canEdit ? (
+                <span className='text-sm text-destructive'>
+                  {managedMagpieStore.error.message}
+                </span>
+              ) : null}
+            </div>
+          </section>
+
           <section
             aria-label='可用内核'
             className='divide-y rounded-xl border bg-card'
@@ -657,7 +865,9 @@ export function WrapSamplePage() {
                           ])
                         ).map((tag) => (
                           <SelectItem key={tag} value={tag}>
-                            {product.id === 'crag' ? cragReleaseLabel(tag) : tag}
+                            {product.id === 'crag'
+                              ? cragReleaseLabel(tag)
+                              : tag}
                           </SelectItem>
                         ))}
                         {versions.isFetching ? (
@@ -1234,11 +1444,15 @@ export function WrapSamplePage() {
       <MagpieSlotsDialog
         open={magpieOpen}
         onOpenChange={setMagpieOpen}
-        onCreateSlot={canEdit ? () => {
-          setMagpieOpen(false)
-          setCreateMagpieOpen(true)
-          setCreateOpen(true)
-        } : undefined}
+        onCreateSlot={
+          canEdit
+            ? () => {
+                setMagpieOpen(false)
+                setCreateMagpieOpen(true)
+                setCreateOpen(true)
+              }
+            : undefined
+        }
       />
     </PageHeader>
   )

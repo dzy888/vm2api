@@ -19,7 +19,12 @@ COPY redact/go.mod redact/go.sum ./redact/
 RUN cd api-kernel && go mod download && cd ../redact && go mod download
 COPY api-kernel/ ./api-kernel/
 COPY redact/ ./redact/
-RUN cd api-kernel && go build -buildvcs=false -trimpath -o /out/kin-api-kernel ./cmd/kin-api-kernel \
+COPY magpie-kernel/go.mod magpie-kernel/*.go ./magpie-kernel/
+RUN mkdir -p /magpie-kernel-bin \
+  && cd magpie-kernel \
+  && GOARCH=amd64 go build -buildvcs=false -trimpath -ldflags="-s -w" -o /magpie-kernel-bin/amd64 . \
+  && GOARCH=arm64 go build -buildvcs=false -trimpath -ldflags="-s -w" -o /magpie-kernel-bin/arm64 . \
+  && cd ../api-kernel && go build -buildvcs=false -trimpath -o /out/kin-api-kernel ./cmd/kin-api-kernel \
   && cd ../redact && go build -buildvcs=false -trimpath -ldflags="-s -w" -o /out/kin-redact ./cmd/kin-redact
 
 FROM --platform=linux/amd64 ${RUST_IMAGE} AS scheduler
@@ -54,6 +59,7 @@ COPY magpie-kernel/Dockerfile magpie-kernel/go.mod magpie-kernel/*.go ./magpie-k
 COPY --from=web /src/web/dist ./web/dist
 COPY --from=payload /payload/bin/ /opt/vm2api/image-bin/
 COPY --from=helpers /out/ /opt/vm2api/image-bin/
+COPY --from=helpers /magpie-kernel-bin/ /opt/vm2api/image-magpie-kernel/
 COPY --from=scheduler /out/kin-scheduler /opt/vm2api/image-bin/kin-scheduler
 COPY share/wrap-cli /opt/vm2api/image-wrap-cli
 COPY --from=payload /payload/share/wrap-cli/ /opt/vm2api/image-wrap-cli/

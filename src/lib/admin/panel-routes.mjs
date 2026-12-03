@@ -241,6 +241,11 @@ import {
 } from '../vm/vm-registry.mjs'
 import { currentManagedMagpieVersion } from '../vm/magpie-managed.mjs'
 import {
+  managedMagpieInstallJob,
+  managedMagpieStoreStatus,
+  startManagedMagpieInstall,
+} from './magpie-store-manager.mjs'
+import {
   HOLD_MAINTENANCE,
   HOLD_PROXY,
   applyScheduleOff,
@@ -5904,6 +5909,43 @@ export function createPanelHandler(ctx) {
           })
         }
         return json(res, 200, panel.ok(report))
+      }
+      if (req.method === 'GET' && p === '/api/panel/kernels/magpie') {
+        return json(res, 200, panel.ok(managedMagpieStoreStatus(cfg.paths.project)))
+      }
+      if (req.method === 'POST' && p === '/api/panel/kernels/magpie/install') {
+        const body = await readBody(req, 4 * 1024)
+        const versionPattern = /^v?\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?$/i
+        if (
+          !body ||
+          typeof body.magpie_version !== 'string' ||
+          typeof body.agy_version !== 'string' ||
+          typeof body.claude_version !== 'string' ||
+          !versionPattern.test(body.magpie_version || '') ||
+          !versionPattern.test(body.agy_version || '') ||
+          !versionPattern.test(body.claude_version || '')
+        ) {
+          return json(res, 400, {
+            ok: false,
+            error: { code: 'magpie_version_invalid', message: '请填写有效的 Magpie、AgY 和 Claude Code 版本' },
+          })
+        }
+        const receipt = startManagedMagpieInstall(cfg.paths.project, {
+          magpie: body.magpie_version,
+          agy: body.agy_version,
+          claude: body.claude_version,
+        })
+        return json(res, 202, panel.ok(receipt))
+      }
+      if (req.method === 'GET' && p === '/api/panel/kernels/magpie/install') {
+        const job = managedMagpieInstallJob(url.searchParams.get('job_id'), cfg.paths.project)
+        if (!job) {
+          return json(res, 404, {
+            ok: false,
+            error: { code: 'magpie_install_job_not_found', message: '托管 Magpie 版本发布任务不存在' },
+          })
+        }
+        return json(res, 200, panel.ok(job))
       }
       if (req.method === 'GET' && p === '/api/panel/kernels') {
         const vms = keyScopeVms(req).filter((vm) => !isCodexVm(vm) && !vm.magpie_slot)

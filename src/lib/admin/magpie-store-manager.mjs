@@ -1,0 +1,670 @@
+import { createHash, randomUUID } from 'node:crypto'
+import fs from 'node:fs'
+import path from 'node:path'
+import { execFile as execFileCallback } from 'node:child_process'
+import { promisify } from 'node:util'
+import { Readable, Transform } from 'node:stream'
+import { pipeline } from 'node:stream/promises'
+import { managedKvmMagpieSharedStoreRoot, validateManagedMagpiePayload } from '../vm/magpie-managed.mjs'
+
+const execFile = promisify(execFileCallback)
+const VERSION_PATTERN = /^\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?$/
+const STORE_VERSION_PATTERN = /^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?$/
+const MAX_TEXT_BYTES = 1024 * 1024
+const MAX_MAGPIE_BYTES = 250 * 1024 * 1024
+const MAX_AGY_BYTES = 300 * 1024 * 1024
+const MAX_CLAUDE_BYTES = 700 * 1024 * 1024
+const STALE_LOCK_MS = 2 * 60 * 60_000
+const ALLOWED_DOWNLOAD_HOSTS = new Set(['github.com', 'release-assets.githubusercontent.com', 'downloads.claude.ai'])
+const jobs = new Map()
+
+function managerError(code, message) {
+  return Object.assign(new Error(message), { code })
+}
+
+function safeVersion(value, label) {
+  const version = typeof value === 'string' ? value.trim().replace(/^v/i, '') : ''
+  if (!VERSION_PATTERN.test(version)) {
+    throw managerError('magpie_version_invalid', `${label} 版本格式无效`)
+  }
+  return version
+}
+
+function targetMagpieArchitecture() {
+  const platform = String(process.env.DOCKER_DEFAULT_PLATFORM || '')
+    .trim()
+    .toLowerCase()
+  const parts = platform.split('/').filter(Boolean)
+  const requested = parts.length > 1 ? parts[1] : parts[0]
+  if (requested) {
+    if (['amd64', 'x64', 'x86_64'].includes(requested)) return 'amd64'
+    if (['arm64', 'aarch64'].includes(requested)) return 'arm64'
+    throw managerError('magpie_arch_unsupported', `当前 Docker 槽位架构不支持托管 Magpie: ${platform}`)
+  }
+  if (process.arch === 'x64') return 'amd64'
+  if (process.arch === 'arm64') return 'arm64'
+  throw managerError('magpie_arch_unsupported', `当前架构不支持托管 Magpie: ${process.arch}`)
+}
+
+function ensureDirectory(directory) {
+  fs.mkdirSync(directory, { recursive: true, mode: 0o755 })
+  const stat = fs.lstatSync(directory)
+  if (!stat.isDirectory() || stat.isSymbolicLink()) {
+    throw managerError('magpie_store_path_invalid', `共享 store 路径无效: ${directory}`)
+  }
+}
+
+function readJson(file) {
+  try {
+    const value = JSON.parse(fs.readFileSync(file, 'utf8'))
+    return value && typeof value === 'object' && !Array.isArray(value) ? value : null
+  } catch {
+    return null
+  }
+}
+
+function sha256File(file) {
+  const hash = createHash('sha256')
+  const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW)
+  try {
+    const buffer = Buffer.allocUnsafe(1024 * 1024)
+    let count
+    while ((count = fs.readSync(fd, buffer, 0, buffer.length, null)) > 0) {
+      hash.update(buffer.subarray(0, count))
+    }
+  } finally {
+    fs.closeSync(fd)
+  }
+  return hash.digest('hex')
+}
+
+async function fetchText(url, limit = MAX_TEXT_BYTES) {
+  const response = await fetch(url, { signal: AbortSignal.timeout(30_000) })
+  assertTrustedResponse(response, url)
+  if (!response.ok) throw managerError('magpie_release_unavailable', `发行源返回 HTTP ${response.status}`)
+  const contentLength = Number(response.headers.get('content-length') || 0)
+  if (contentLength > limit) throw managerError('magpie_release_invalid', '发行清单超过大小限制')
+  const text = await response.text()
+  if (Buffer.byteLength(text) > limit) throw managerError('magpie_release_invalid', '发行清单超过大小限制')
+  return text
+}
+
+function assertTrustedResponse(response, originalUrl) {
+  const finalUrl = new URL(response.url || originalUrl)
+  if (finalUrl.protocol !== 'https:' || !ALLOWED_DOWNLOAD_HOSTS.has(finalUrl.hostname)) {
+    throw managerError('magpie_release_untrusted', '发行源跳转到了不受信任的地址')
+  }
+}
+
+async function downloadFile(url, destination, { maxBytes, sha256, exactSize } = {}) {
+  const response = await fetch(url, {
+    signal: AbortSignal.timeout(20 * 60_000),
+  })
+  assertTrustedResponse(response, url)
+  if (!response.ok || !response.body) {
+    throw managerError('magpie_download_failed', `下载发行文件失败，HTTP ${response.status}`)
+  }
+  const advertisedSize = Number(response.headers.get('content-length') || 0)
+  if (advertisedSize > maxBytes || (exactSize != null && advertisedSize && advertisedSize !== exactSize)) {
+    throw managerError('magpie_release_invalid', '发行文件大小与清单不符')
+  }
+  let size = 0
+  const digest = createHash(sha256 ? 'sha256' : 'sha512')
+  const meter = new Transform({
+    transform(chunk, _encoding, callback) {
+      size += chunk.length
+      if (size > maxBytes || (exactSize != null && size > exactSize)) {
+        callback(managerError('magpie_release_invalid', '发行文件超过清单大小'))
+        return
+      }
+      digest.update(chunk)
+      callback(null, chunk)
+    },
+  })
+  await pipeline(
+    Readable.fromWeb(response.body),
+    meter,
+    fs.createWriteStream(destination, { flags: 'wx', mode: 0o700 }),
+  )
+  if (!size || (exactSize != null && size !== exactSize)) {
+    throw managerError('magpie_release_invalid', '发行文件大小与清单不符')
+  }
+  const actualDigest = digest.digest('hex')
+  if (sha256 && actualDigest !== sha256) {
+    throw managerError('magpie_digest_mismatch', '发行文件 SHA-256 校验失败')
+  }
+  return { size, digest: actualDigest }
+}
+
+async function downloadMagpie(version, destination, architecture) {
+  const tag = `v${version}`
+  const base = `https://github.com/yetone/magpie-releases/releases/download/${tag}`
+  const asset = `magpie-cli-linux-${architecture}`
+  const sums = await fetchText(`${base}/SHA256SUMS`, 256 * 1024)
+  const entry = sums.split(/\r?\n/).find((line) => line.trim().endsWith(`  ${asset}`))
+  const digest = /^([a-f0-9]{64})  /.exec(entry || '')?.[1]
+  if (!digest) throw managerError('magpie_release_invalid', `Magpie ${version} 缺少 ${asset} 的 SHA-256`)
+  await downloadFile(`${base}/${asset}`, destination, {
+    maxBytes: MAX_MAGPIE_BYTES,
+    sha256: digest,
+  })
+  fs.chmodSync(destination, 0o755)
+  return { asset, digest }
+}
+
+async function agyManifest(version, architecture) {
+  const platform = architecture === 'arm64' ? 'arm64' : 'x64'
+  const asset = `agy_cli_linux_${platform}.tar.gz`
+  const url = `https://github.com/google-antigravity/antigravity-cli/releases/download/${version}/${asset}`
+  return { asset, url }
+}
+
+async function extractAgy(archive, destination, version) {
+  const script = [
+    'import pathlib, sys, tarfile',
+    'archive, output = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])',
+    'with tarfile.open(archive, "r:gz") as bundle:',
+    '    matches = [member for member in bundle.getmembers() if member.name == "antigravity"]',
+    `    if len(matches) != 1 or not matches[0].isfile() or matches[0].size <= 0 or matches[0].size > ${MAX_AGY_BYTES}:`,
+    '        raise SystemExit("AgY archive must contain one regular antigravity binary")',
+    '    source = bundle.extractfile(matches[0])',
+    '    if source is None:',
+    '        raise SystemExit("AgY binary is missing")',
+    '    total = 0',
+    '    with output.open("xb") as target:',
+    '        while chunk := source.read(1024 * 1024):',
+    '            total += len(chunk)',
+    `            if total > ${MAX_AGY_BYTES}: raise SystemExit("AgY binary exceeds size limit")`,
+    '            target.write(chunk)',
+    '    if total != matches[0].size: raise SystemExit("AgY binary size does not match archive header")',
+  ].join('\n')
+  await execFile('python3', ['-c', script, archive, destination], {
+    timeout: 60_000,
+  })
+  fs.chmodSync(destination, 0o755)
+  const result = await execFile(destination, ['--version'], {
+    timeout: 15_000,
+    maxBuffer: 128 * 1024,
+    env: {
+      PATH: process.env.PATH || '/usr/bin:/bin',
+      AGY_CLI_DISABLE_AUTO_UPDATE: 'true',
+    },
+  })
+  const actual = String(result.stdout || '')
+    .trim()
+    .split(/\r?\n/)[0]
+    .trim()
+    .replace(/^v/i, '')
+  if (actual !== version)
+    throw managerError('magpie_version_mismatch', `AgY 版本不符，发行包报告 ${actual || '未知版本'}`)
+  return sha256File(destination)
+}
+
+async function downloadAgy(version, destination, workDirectory, architecture) {
+  const { asset, url } = await agyManifest(version, architecture)
+  const archive = path.join(workDirectory, 'agy.tar.gz')
+  await downloadFile(url, archive, { maxBytes: MAX_AGY_BYTES })
+  const digest = await extractAgy(archive, destination, version)
+  return { asset, digest }
+}
+
+async function downloadClaude(version, destination, architecture) {
+  const manifestUrl = `https://downloads.claude.ai/claude-code-releases/${version}/manifest.json`
+  let manifest
+  try {
+    manifest = JSON.parse(await fetchText(manifestUrl))
+  } catch (error) {
+    if (error.code) throw error
+    throw managerError('magpie_release_invalid', `Claude Code ${version} 发行清单无效`)
+  }
+  const platform = architecture === 'arm64' ? 'linux-arm64' : 'linux-x64'
+  const release = manifest?.platforms?.[platform]
+  if (
+    manifest?.version !== version ||
+    !release ||
+    !/^[a-f0-9]{64}$/.test(release.checksum || '') ||
+    !Number.isInteger(release.size) ||
+    release.size < 1 ||
+    release.size > MAX_CLAUDE_BYTES ||
+    release.binary !== 'claude'
+  ) {
+    throw managerError('magpie_release_invalid', `Claude Code ${version} 缺少有效的 ${platform} 发行信息`)
+  }
+  const url = `https://downloads.claude.ai/claude-code-releases/${version}/${platform}/claude`
+  const result = await downloadFile(url, destination, {
+    maxBytes: MAX_CLAUDE_BYTES,
+    exactSize: release.size,
+    sha256: release.checksum,
+  })
+  fs.chmodSync(destination, 0o755)
+  return { asset: platform, digest: result.digest }
+}
+
+function readKernelBinary(projectRoot, architecture) {
+  const file = path.join(projectRoot, 'image-magpie-kernel', architecture)
+  try {
+    const stat = fs.statSync(file)
+    if (stat.isFile() && stat.mode & 0o111) return file
+  } catch {}
+  throw managerError(
+    'magpie_kernel_binary_missing',
+    `当前镜像未包含 ${architecture} Magpie 内核，请更新控制面镜像后重试`,
+  )
+}
+
+function listDirectories(directory) {
+  try {
+    return fs
+      .readdirSync(directory, { withFileTypes: true })
+      .filter((entry) => entry.isDirectory() && !entry.isSymbolicLink())
+      .map((entry) => entry.name)
+  } catch {
+    return []
+  }
+}
+
+function preserveLegacyClaudeReleases(store) {
+  const current = path.join(store, 'claude', 'current', 'claude')
+  if (!fs.existsSync(current)) return
+  const actualDigest = sha256File(fs.realpathSync(current))
+  for (const version of listDirectories(path.join(store, 'magpie'))) {
+    const manifest = readJson(path.join(store, 'magpie', version, 'manifest.json'))
+    const claudeVersion = typeof manifest?.claude_version === 'string' ? manifest.claude_version : ''
+    if (!VERSION_PATTERN.test(claudeVersion) || manifest?.sha256?.['claude/current/claude'] !== actualDigest) continue
+    const target = path.join(store, 'claude', claudeVersion)
+    ensureDirectory(target)
+    const binary = path.join(target, 'claude')
+    if (!fs.existsSync(binary)) fs.copyFileSync(current, binary, fs.constants.COPYFILE_EXCL)
+  }
+}
+
+function releaseStoreVersion(magpieVersion, agyVersion, claudeVersion) {
+  return `${magpieVersion}+agy.${agyVersion}.claude.${claudeVersion}`
+}
+
+function manifestFor(magpieRoot, agyRoot, claudeRoot, magpieVersion, agyVersion, claudeVersion, architecture) {
+  const releaseVersion = releaseStoreVersion(magpieVersion, agyVersion, claudeVersion)
+  const claudeFile = path.join(claudeRoot, 'claude')
+  const agyFile = path.join(agyRoot, 'agy')
+  const magpieFile = path.join(magpieRoot, 'magpie')
+  const kernelFiles = Object.fromEntries(
+    ['amd64', 'arm64'].map((architecture) => [
+      `bin/magpie-kernel-${architecture}`,
+      sha256File(path.join(magpieRoot, `bin/magpie-kernel-${architecture}`)),
+    ]),
+  )
+  const magpieDigest = sha256File(magpieFile)
+  const claudeDigest = sha256File(claudeFile)
+  const agyDigest = sha256File(agyFile)
+  return {
+    releaseVersion,
+    magpieRoot,
+    agyRoot,
+    claudeFile,
+    agyFile,
+    magpieManifest: {
+      version: releaseVersion,
+      magpie_cli_version: magpieVersion,
+      claude_version: claudeVersion,
+      agy_version: agyVersion,
+      runtime_arch: architecture,
+      format: 'magpie-store-v1',
+      kernel_arches: ['amd64', 'arm64'],
+      sha256: {
+        'bin/magpie-kernel': sha256File(path.join(magpieRoot, 'bin', 'magpie-kernel')),
+        ...kernelFiles,
+        magpie: magpieDigest,
+        [`claude/${claudeVersion}/claude`]: claudeDigest,
+      },
+      agy_sha256: agyDigest,
+    },
+    agyManifest: {
+      version: agyVersion,
+      format: 'agy-store-v1',
+      runtime_arch: architecture,
+      agy_sha256: agyDigest,
+    },
+  }
+}
+
+function currentLinkState(directory) {
+  const current = path.join(directory, 'current')
+  try {
+    const stat = fs.lstatSync(current)
+    if (stat.isSymbolicLink()) return { kind: 'symlink', target: fs.readlinkSync(current) }
+    if (stat.isDirectory()) return { kind: 'directory', backup: null }
+    throw managerError('magpie_store_path_invalid', `current 必须是目录或符号链接: ${current}`)
+  } catch (error) {
+    if (error.code === 'ENOENT') return { kind: 'missing' }
+    throw error
+  }
+}
+
+function setCurrentLink(directory, version) {
+  const current = path.join(directory, 'current')
+  const temp = path.join(directory, `.current-${randomUUID()}`)
+  const previous = currentLinkState(directory)
+  fs.symlinkSync(version, temp, 'dir')
+  let backup = null
+  try {
+    if (previous.kind === 'directory') {
+      backup = path.join(directory, `.current-legacy-${randomUUID()}`)
+      fs.renameSync(current, backup)
+    }
+    fs.renameSync(temp, current)
+    return { directory, previous, backup }
+  } catch (error) {
+    fs.rmSync(temp, { force: true })
+    if (backup && !fs.existsSync(current)) fs.renameSync(backup, current)
+    throw error
+  }
+}
+
+function restoreCurrentLink(change) {
+  const current = path.join(change.directory, 'current')
+  fs.rmSync(current, { recursive: true, force: true })
+  if (change.previous.kind === 'symlink') {
+    fs.symlinkSync(change.previous.target, current, 'dir')
+  } else if (change.previous.kind === 'directory' && change.backup) {
+    fs.renameSync(change.backup, current)
+  }
+}
+
+function publishDirectory(staged, target) {
+  try {
+    fs.lstatSync(target)
+    throw managerError('magpie_version_exists', `发行目录已存在，保留现有文件: ${target}`)
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error
+  }
+  fs.renameSync(staged, target)
+}
+
+function publishOrReuse(staged, target, relativeFile, expectedDigest) {
+  let stat
+  try {
+    stat = fs.lstatSync(target)
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error
+  }
+  if (stat) {
+    if (!stat.isDirectory() || stat.isSymbolicLink()) {
+      throw managerError('magpie_store_path_invalid', `发行目录无效: ${target}`)
+    }
+    const existingFile = path.join(target, relativeFile)
+    if (sha256File(existingFile) !== expectedDigest) {
+      throw managerError('magpie_version_conflict', `已发布的版本内容与发行源不一致: ${target}`)
+    }
+    fs.rmSync(staged, { recursive: true, force: true })
+    return false
+  }
+  fs.renameSync(staged, target)
+  return true
+}
+
+function setCurrentMagpieVersion(store, version) {
+  setCurrentLink(path.join(store, 'magpie'), version)
+}
+
+function acquirePublishLock(lockPath) {
+  try {
+    return fs.openSync(lockPath, 'wx', 0o600)
+  } catch (error) {
+    if (error.code !== 'EEXIST') throw error
+  }
+  let previous
+  try {
+    previous = fs.lstatSync(lockPath)
+  } catch (error) {
+    if (error.code === 'ENOENT') return fs.openSync(lockPath, 'wx', 0o600)
+    throw error
+  }
+  if (Date.now() - previous.mtimeMs <= STALE_LOCK_MS) {
+    throw managerError('magpie_publish_busy', '已有托管 Magpie 版本发布任务正在运行')
+  }
+  const current = fs.lstatSync(lockPath)
+  if (current.ino === previous.ino && current.dev === previous.dev) fs.unlinkSync(lockPath)
+  try {
+    return fs.openSync(lockPath, 'wx', 0o600)
+  } catch (error) {
+    if (error.code === 'EEXIST') throw managerError('magpie_publish_busy', '已有托管 Magpie 版本发布任务正在运行')
+    throw error
+  }
+}
+
+async function installManagedMagpie(projectRoot, versions, updateProgress) {
+  const magpieVersion = safeVersion(versions.magpie, 'Magpie')
+  const agyVersion = safeVersion(versions.agy, 'AgY')
+  const claudeVersion = safeVersion(versions.claude, 'Claude Code')
+  const architecture = targetMagpieArchitecture()
+  const store = managedKvmMagpieSharedStoreRoot(projectRoot)
+  fs.mkdirSync(store, { recursive: true, mode: 0o755 })
+  ensureDirectory(store)
+  const storeRealPath = fs.realpathSync(store)
+  const lockPath = path.join(storeRealPath, '.magpie-publish.lock')
+  const lock = acquirePublishLock(lockPath)
+  let workDirectory = null
+  const publishedDirectories = []
+  try {
+    fs.writeFileSync(lock, `${process.pid} ${new Date().toISOString()}\n`)
+    for (const family of ['magpie', 'agy', 'claude']) ensureDirectory(path.join(storeRealPath, family))
+    const selectedStoreVersion = releaseStoreVersion(magpieVersion, agyVersion, claudeVersion)
+    const installed = managedMagpieStoreStatus(projectRoot)
+    if (
+      installed.ready &&
+      installed.versions.magpie === magpieVersion &&
+      installed.versions.agy === agyVersion &&
+      installed.versions.claude === claudeVersion
+    ) {
+      return {
+        versions: installed.versions,
+        store_version: installed.store_version,
+      }
+    }
+    const existingPayload = validateManagedMagpiePayload(projectRoot, {
+      managed: true,
+      magpie_version: selectedStoreVersion,
+      magpie_agy_version: agyVersion,
+    })
+    if (
+      existingPayload.ok &&
+      existingPayload.manifest.magpie_cli_version === magpieVersion &&
+      existingPayload.manifest.claude_version === claudeVersion &&
+      existingPayload.manifest.agy_version === agyVersion
+    ) {
+      setCurrentMagpieVersion(storeRealPath, selectedStoreVersion)
+      return {
+        versions: {
+          magpie: magpieVersion,
+          agy: agyVersion,
+          claude: claudeVersion,
+        },
+        store_version: selectedStoreVersion,
+      }
+    }
+    workDirectory = fs.mkdtempSync(path.join(storeRealPath, '.magpie-stage-'))
+    const magpieRootStage = path.join(workDirectory, 'magpie')
+    const agyRootStage = path.join(workDirectory, 'agy')
+    const claudeRootStage = path.join(workDirectory, 'claude')
+    fs.mkdirSync(path.join(magpieRootStage, 'bin'), { recursive: true })
+    fs.mkdirSync(path.join(magpieRootStage, 'assets'), { recursive: true })
+    fs.mkdirSync(agyRootStage, { recursive: true })
+    fs.mkdirSync(claudeRootStage, { recursive: true })
+    updateProgress('downloading_magpie')
+    const magpieFile = path.join(magpieRootStage, 'magpie')
+    await downloadMagpie(magpieVersion, magpieFile, architecture)
+    const kernelBinaries = Object.fromEntries(
+      ['amd64', 'arm64'].map((arch) => [arch, readKernelBinary(projectRoot, arch)]),
+    )
+    for (const [arch, source] of Object.entries(kernelBinaries)) {
+      fs.copyFileSync(source, path.join(magpieRootStage, 'bin', `magpie-kernel-${arch}`))
+      fs.chmodSync(path.join(magpieRootStage, 'bin', `magpie-kernel-${arch}`), 0o755)
+    }
+    fs.copyFileSync(kernelBinaries.amd64, path.join(magpieRootStage, 'bin', 'magpie-kernel'))
+    fs.chmodSync(path.join(magpieRootStage, 'bin', 'magpie-kernel'), 0o755)
+    updateProgress('downloading_agy')
+    const agyFile = path.join(agyRootStage, 'agy')
+    await downloadAgy(agyVersion, agyFile, workDirectory, architecture)
+    updateProgress('downloading_claude')
+    const claudeFile = path.join(claudeRootStage, 'claude')
+    await downloadClaude(claudeVersion, claudeFile, architecture)
+    const releaseVersion = releaseStoreVersion(magpieVersion, agyVersion, claudeVersion)
+    if (!STORE_VERSION_PATTERN.test(releaseVersion)) throw managerError('magpie_version_invalid', '组合版本格式无效')
+    const stagedManifest = manifestFor(
+      magpieRootStage,
+      agyRootStage,
+      claudeRootStage,
+      magpieVersion,
+      agyVersion,
+      claudeVersion,
+      architecture,
+    )
+    fs.writeFileSync(
+      path.join(magpieRootStage, 'manifest.json'),
+      `${JSON.stringify(stagedManifest.magpieManifest, null, 2)}\n`,
+      { mode: 0o644 },
+    )
+    fs.writeFileSync(
+      path.join(agyRootStage, 'manifest.json'),
+      `${JSON.stringify(stagedManifest.agyManifest, null, 2)}\n`,
+      { mode: 0o644 },
+    )
+    updateProgress('publishing')
+
+    const agyTarget = path.join(storeRealPath, 'agy', agyVersion)
+    const claudeTarget = path.join(storeRealPath, 'claude', claudeVersion)
+    const magpieTarget = path.join(storeRealPath, 'magpie', releaseVersion)
+    preserveLegacyClaudeReleases(storeRealPath)
+    if (publishOrReuse(agyRootStage, agyTarget, 'agy', sha256File(path.join(agyRootStage, 'agy'))))
+      publishedDirectories.push(agyTarget)
+    if (publishOrReuse(claudeRootStage, claudeTarget, 'claude', sha256File(path.join(claudeRootStage, 'claude'))))
+      publishedDirectories.push(claudeTarget)
+    const existingMagpieManifest = readJson(path.join(magpieTarget, 'manifest.json'))
+    if (existingMagpieManifest) {
+      if (JSON.stringify(existingMagpieManifest) !== JSON.stringify(stagedManifest.magpieManifest)) {
+        throw managerError('magpie_version_conflict', '已发布的 Magpie 版本组合与发行源不一致')
+      }
+      for (const [relative, expected] of Object.entries(stagedManifest.magpieManifest.sha256)) {
+        if (sha256File(path.join(magpieTarget, relative)) !== expected) {
+          throw managerError('magpie_version_conflict', `已发布的 Magpie 文件校验失败: ${relative}`)
+        }
+      }
+      fs.rmSync(magpieRootStage, { recursive: true, force: true })
+    } else {
+      publishDirectory(magpieRootStage, magpieTarget)
+      publishedDirectories.push(magpieTarget)
+    }
+    setCurrentMagpieVersion(storeRealPath, releaseVersion)
+    return {
+      versions: {
+        magpie: magpieVersion,
+        agy: agyVersion,
+        claude: claudeVersion,
+      },
+      store_version: releaseVersion,
+    }
+  } catch (error) {
+    for (const directory of publishedDirectories.reverse()) {
+      fs.rmSync(directory, { recursive: true, force: true })
+    }
+    throw error
+  } finally {
+    if (workDirectory) fs.rmSync(workDirectory, { recursive: true, force: true })
+    fs.closeSync(lock)
+    fs.rmSync(lockPath, { force: true })
+  }
+}
+
+export function managedMagpieStoreStatus(projectRoot) {
+  const store = managedKvmMagpieSharedStoreRoot(projectRoot)
+  const magpieRoot = path.join(store, 'magpie', 'current')
+  const magpieManifest = readJson(path.join(magpieRoot, 'manifest.json'))
+  const agyManifest = readJson(path.join(store, 'agy', 'current', 'manifest.json'))
+  const magpieVersion = magpieManifest?.magpie_cli_version || magpieManifest?.version || null
+  const agyVersion = magpieManifest?.agy_version || agyManifest?.version || null
+  const claudeVersion = magpieManifest?.claude_version || null
+  const payload = magpieManifest?.version
+    ? validateManagedMagpiePayload(projectRoot, {
+        managed: true,
+        magpie_version: magpieManifest.version,
+        magpie_agy_version: agyVersion,
+      })
+    : null
+  return {
+    ready: payload?.ok === true,
+    versions: { magpie: magpieVersion, agy: agyVersion, claude: claudeVersion },
+    store_version: magpieManifest?.version || null,
+    runtime_arch: magpieManifest?.runtime_arch || null,
+  }
+}
+
+function pruneJobs() {
+  const completed = [...jobs.entries()].filter(([, job]) => job.state !== 'running')
+  while (jobs.size > 20 && completed.length) jobs.delete(completed.shift()[0])
+}
+
+function persistInstallJob(projectRoot, job) {
+  const directory = path.join(managedKvmMagpieSharedStoreRoot(projectRoot), '.magpie-jobs')
+  ensureDirectory(directory)
+  fs.chmodSync(directory, 0o700)
+  const destination = path.join(directory, `${job.id}.json`)
+  const temporary = path.join(directory, `.${job.id}.${randomUUID()}.tmp`)
+  fs.writeFileSync(temporary, `${JSON.stringify(job)}\n`, {
+    mode: 0o600,
+    flag: 'wx',
+  })
+  fs.renameSync(temporary, destination)
+}
+
+export function startManagedMagpieInstall(projectRoot, versions) {
+  const id = randomUUID()
+  const job = {
+    id,
+    state: 'running',
+    stage: 'starting',
+    created_at: new Date().toISOString(),
+    updated_at: new Date().toISOString(),
+  }
+  jobs.set(id, job)
+  try {
+    persistInstallJob(projectRoot, job)
+  } catch (error) {
+    jobs.delete(id)
+    throw error
+  }
+  pruneJobs()
+  const updateJob = (fields) => {
+    Object.assign(job, fields, { updated_at: new Date().toISOString() })
+    try {
+      persistInstallJob(projectRoot, job)
+    } catch {}
+  }
+  void installManagedMagpie(projectRoot, versions, (stage) => updateJob({ stage }))
+    .then((result) =>
+      updateJob({
+        state: 'completed',
+        stage: 'completed',
+        completed_at: new Date().toISOString(),
+        result,
+      }),
+    )
+    .catch((error) =>
+      updateJob({
+        state: 'failed',
+        stage: 'failed',
+        completed_at: new Date().toISOString(),
+        error: error.message || '托管 Magpie 资源发布失败',
+        code: error.code || 'magpie_publish_failed',
+      }),
+    )
+  return { job_id: id }
+}
+
+export function managedMagpieInstallJob(id, projectRoot) {
+  const jobId = String(id || '')
+  if (!/^[a-f0-9-]{36}$/.test(jobId)) return null
+  const active = jobs.get(jobId)
+  if (active) return active
+  const file = path.join(managedKvmMagpieSharedStoreRoot(projectRoot), '.magpie-jobs', `${jobId}.json`)
+  return readJson(file)
+}

@@ -10,7 +10,13 @@ export type UnifiedMagpieSlot = {
   account: string | null
   mode: 'managed' | 'external'
   magpie_version?: string | null
-  available_versions?: Array<{ version: string; agy_version: string; current: boolean }>
+  available_versions?: Array<{
+    version: string
+    magpie_cli_version?: string
+    agy_version: string
+    claude_version?: string
+    current: boolean
+  }>
   source: string
   status: 'running' | 'stopped' | 'missing' | 'drift' | 'unregistered' | string
   login?: { available?: boolean; account_verified?: boolean }

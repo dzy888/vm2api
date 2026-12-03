@@ -1475,7 +1475,8 @@ export function writeKernelConfig(
   // Callers pass partial vm snapshots; persisted placement owns the guest run mount.
   const record = getVm(projectRoot, vm.id) || vm
   const magpie = isManagedMagpieVm({ ...record, ...vm })
-  const magpieFiles = magpie ? prepareManagedMagpie(projectRoot, { ...record, ...vm }) : null
+  const target = { ...record, ...vm }
+  const magpieFiles = magpie ? prepareManagedMagpie(projectRoot, target) : null
   const homeDir = path.join(projectRoot, 'vms', vm.id, 'cli-home')
   const runDir = magpie ? magpieFiles.dir : workerPaths({
     vm: record,
@@ -1509,7 +1510,6 @@ export function writeKernelConfig(
   if (!secret) secret = String(previous.internal_token || '').trim()
   if (secret) replaceSlotOwnedFile(tokenPath, secret + '\n', vm)
   const testEndpoints = process.env.KIN_KERNEL_TEST_ENDPOINTS === '1'
-  const target = { ...record, ...vm }
   const kernelRouting = routing ?? { inference: previous }
   const dataplane = magpie ? 'magpie' : resolveKernelDataplane(target, kernelRouting) || 'wrap'
   const host = slotHost(record)

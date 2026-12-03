@@ -9,7 +9,7 @@
     "test": "npm run test:unit && npm run test:go",
     "test:unit": "node scripts/run-isolated-tests.mjs test/unit .test.mjs",
     "test:ci": "node scripts/run-isolated-tests.mjs test/unit .test.mjs security key-scope panel-acl api-channel-routing convert-stream pool-scheduler tenant-billing rate-limit-service errors-map proxy-http-scheme cache-prefix request-body-context outbound-log-envelope",
-    "test:magpie": "node scripts/run-isolated-tests.mjs test/unit .test.mjs backup-service gemini-magpie-backend magpie-claude-slots magpie-egress magpie-local-only magpie-managed-login magpie-managed-runtime magpie-quota-admission magpie-slots-service server-managed-lifecycle && node --test scripts/build-magpie-store.test.mjs",
+    "test:magpie": "node scripts/run-isolated-tests.mjs test/unit .test.mjs backup-service gemini-magpie-backend magpie-claude-slots magpie-egress magpie-local-only magpie-managed-login magpie-managed-runtime magpie-quota-admission magpie-slots-service magpie-store-manager server-managed-lifecycle && node --test scripts/build-magpie-store.test.mjs",
     "test:e2e": "node scripts/run-isolated-tests.mjs test/e2e .e2e.test.mjs",
     "verify:oauth-egress": "node scripts/verify-oauth-egress.mjs",
     "test:node": "npm run test:unit",
