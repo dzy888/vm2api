@@ -86,8 +86,9 @@ isolated `acp` dir, worker rotation on memory pressure (`acp_worker_draining`,
 
 ## Decompilation
 
-Ghidra 12.2 recovered 3,928 functions from the stripped core; 3,729 have pseudo-C
-(the remaining huge auto-generated bodies fail the decompiler). Function attribution
+Ghidra 12.2 recovered 3,928 functions from the stripped core; 3,742 have pseudo-C
+(the remaining 186 large monomorphised bodies trip Ghidra's bad-instruction guard; see
+the decompilation README for the threshold experiments). Function attribution
 is address-only (`FUN_<addr>`), with 51 high-value functions located by string
 reference (`../decompiled-0.6.7/targets.tsv`).
 
