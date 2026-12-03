@@ -100,6 +100,50 @@ test('createBackup produces tar.gz with manifest + db + vms + config, records ok
   fs.rmSync(tmp, { recursive: true, force: true })
 })
 
+test('Magpie backup archives and restores slot secrets, identity and version manifests', async () => {
+  const id = 'magpie-backup-1'
+  const vmDir = path.join(root, 'vms', id)
+  fs.mkdirSync(path.join(vmDir, 'run', 'adapter'), { recursive: true })
+  fs.mkdirSync(path.join(vmDir, 'kvm', 'fingerprint', 'system', 'etc'), { recursive: true })
+  fs.mkdirSync(path.join(vmDir, 'kvm', 'fingerprint', 'system', 'hardware'), { recursive: true })
+  fs.mkdirSync(path.join(root, 'store', 'magpie', '1.2.3'), { recursive: true })
+  fs.mkdirSync(path.join(root, 'store', 'agy', '4.5.6'), { recursive: true })
+  fs.writeFileSync(path.join(root, 'vms', `${id}.json`), JSON.stringify({ id, managed: true, kernel: 'magpie', magpie_version: '1.2.3', magpie_agy_version: '4.5.6' }))
+  fs.writeFileSync(path.join(root, 'vms', 'magpie-slots.json'), JSON.stringify({ version: 1, slots: {} }))
+  fs.writeFileSync(path.join(vmDir, 'run', 'internal.token'), 'a'.repeat(64) + '\n')
+  fs.writeFileSync(path.join(vmDir, 'run', 'adapter', 'web.key'), 'b'.repeat(64) + '\n')
+  fs.writeFileSync(path.join(vmDir, 'kvm', 'fingerprint', 'system', 'etc', 'machine-id'), 'machine-identity')
+  fs.writeFileSync(path.join(vmDir, 'kvm', 'fingerprint', 'system', 'hardware', 'boot_id'), 'boot-identity')
+  fs.writeFileSync(path.join(root, 'store', 'magpie', '1.2.3', 'manifest.json'), JSON.stringify({ version: '1.2.3' }))
+  fs.writeFileSync(path.join(root, 'store', 'agy', '4.5.6', 'manifest.json'), JSON.stringify({ version: '4.5.6' }))
+  const rec = await svc.createBackup({ kind: 'manual' })
+  assert.equal(rec.includes.magpie.manifest, 1)
+  assert.ok(rec.includes.magpie.keys >= 2)
+  assert.ok(rec.includes.magpie.identities >= 2)
+  assert.equal(rec.includes.magpie.store_manifests, 2)
+  fs.rmSync(path.join(vmDir, 'run', 'adapter', 'web.key'))
+  fs.rmSync(path.join(root, 'vms', 'magpie-slots.json'))
+  fs.rmSync(path.join(root, 'store', 'magpie', '1.2.3', 'manifest.json'))
+  const restored = await svc.restoreBackup(rec.id)
+  assert.equal(restored.ok, true)
+  assert.deepEqual(restored.magpie_validation, {
+    checked: 1,
+    valid: 0,
+    invalid: [{
+      id,
+      errors: ['magpie_identity_invalid', 'magpie_manifest_invalid', 'magpie_login_egress_mismatch'],
+    }],
+  })
+  const restoredVm = JSON.parse(fs.readFileSync(path.join(root, 'vms', `${id}.json`), 'utf8'))
+  assert.equal(restoredVm.schedulable, false)
+  assert.equal(restoredVm.unschedulable.reason, 'magpie_restore_invalid')
+  assert.equal(restoredVm.magpie_enable_status, 'pending_enable')
+  assert.equal(fs.readFileSync(path.join(vmDir, 'run', 'adapter', 'web.key'), 'utf8'), 'b'.repeat(64) + '\n')
+  assert.equal(fs.existsSync(path.join(root, 'vms', 'magpie-slots.json')), true)
+  assert.equal(JSON.parse(fs.readFileSync(path.join(root, 'store', 'magpie', '1.2.3', 'manifest.json'), 'utf8')).version, '1.2.3')
+  assert.equal(fs.readFileSync(path.join(vmDir, 'kvm', 'fingerprint', 'system', 'etc', 'machine-id'), 'utf8'), 'machine-identity')
+})
+
 test('createBackup does not block the main thread (gateway keeps ticking)', async () => {
   seedVm()
   initVmDbSync(root, { watch: false })

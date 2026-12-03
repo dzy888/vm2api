@@ -19,6 +19,7 @@ describe('统一 Magpie 创建请求', () => {
       kernel: 'magpie',
       hypervisor: 'docker',
       runtime_type: 'docker',
+      create_gemini_env: true,
     })
   })
 
@@ -27,6 +28,11 @@ describe('统一 Magpie 创建请求', () => {
       claude: 'claude/claude-sonnet-5-5',
       'agy-cli': 'agy-cli/gemini-4-flash',
     })
+  })
+
+  it('默认创建 Gemini 环境，显式关闭仍然覆盖默认值', () => {
+    expect(buildMagpieCreateRequest({ backend: 'claude', account: 'person@example.test' }).create_gemini_env).toBe(true)
+    expect(buildMagpieCreateRequest({ backend: 'claude', account: 'person@example.test', createGeminiEnv: false }).create_gemini_env).toBe(false)
   })
 
   it('显式模型、并发、KVM、OS 和 Gemini 环境选项覆盖默认值', () => {

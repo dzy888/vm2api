@@ -58,6 +58,125 @@ export { tarAvailable } from './backup-core.mjs'
 const SCHEDULE_KEY = 'backup_schedule'
 const SQLITE_HEADER = Buffer.from('SQLite format 3\0', 'utf8')
 
+function verifyMagpieArchive(tmp, manifest) {
+  const entries = Object.entries(manifest?.sha256s || {}).filter(([name]) => name.startsWith('magpie/'))
+  for (const [name, expected] of entries) {
+    if (!/^magpie\/[A-Za-z0-9._+\/-]+$/.test(name)) throw Object.assign(new Error(`invalid Magpie archive path: ${name}`), { code: 'backup_corrupt' })
+    const file = path.join(tmp, name)
+    if (!fs.existsSync(file) || sha256File(file) !== expected) throw Object.assign(new Error(`Magpie archive sha256 mismatch: ${name}`), { code: 'backup_corrupt' })
+  }
+}
+
+function restoreMagpieArchive(tmp, projectRoot) {
+  const source = path.join(tmp, 'magpie')
+  if (!fs.existsSync(source)) return
+  const copy = (from, to) => {
+    fs.mkdirSync(path.dirname(to), { recursive: true, mode: 0o700 })
+    fs.copyFileSync(from, to)
+    fs.chmodSync(to, 0o600)
+  }
+  const manifest = path.join(source, 'magpie-slots.json')
+  if (fs.existsSync(manifest)) copy(manifest, path.join(projectRoot, 'vms', 'magpie-slots.json'))
+  const slots = path.join(source, 'slots')
+  if (fs.existsSync(slots)) {
+    for (const id of fs.readdirSync(slots)) {
+      if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(id)) continue
+      for (const name of ['internal.token', 'kernel.json', 'adapter/gateway.key', 'adapter/admin.key', 'adapter/web.key']) {
+        const file = path.join(slots, id, name)
+        if (fs.existsSync(file)) copy(file, path.join(projectRoot, 'vms', id, 'run', name))
+      }
+    }
+  }
+  const identities = path.join(source, 'identity')
+  if (fs.existsSync(identities)) {
+    for (const id of fs.readdirSync(identities)) {
+      if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(id)) continue
+      const root = path.join(identities, id)
+      for (const name of ['identity.json', 'system/etc/machine-id', 'system/etc/hostname', 'system/hardware/mac', 'system/hardware/boot_id', 'system/hardware/cpuinfo', 'system/hardware/cpu_brand', 'system/hardware/logical_cpus', 'system/hardware/kernel_release']) {
+        const file = path.join(root, name)
+        if (fs.existsSync(file)) copy(file, path.join(projectRoot, 'vms', id, 'kvm', 'fingerprint', name))
+      }
+    }
+  }
+  const store = path.join(source, 'store')
+  if (fs.existsSync(store)) {
+    const targetStore = path.resolve(process.env.KIN_SHARED_STORE_DIR || path.join(projectRoot, 'store'))
+    for (const name of ['magpie', 'agy']) {
+      const family = path.join(store, name)
+      if (!fs.existsSync(family)) continue
+      for (const version of fs.readdirSync(family)) {
+        if (!/^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?$/.test(version)) continue
+        const file = path.join(family, version, 'manifest.json')
+        if (fs.existsSync(file)) copy(file, path.join(targetStore, name, version, 'manifest.json'))
+      }
+    }
+  }
+}
+
+async function validateRestoredManagedMagpie(projectRoot) {
+  const [{ listVms, getVm, patchVmRecord, markUnschedulable }, { checkMagpieIdentity }, { magpieEgressReady }, { managedMagpieBackend, managedMagpieConfig, validateManagedMagpiePayload }] = await Promise.all([
+    import('../vm/vm-registry.mjs'),
+    import('../vm/magpie-identity.mjs'),
+    import('../vm/magpie-egress.mjs'),
+    import('../vm/magpie-managed.mjs'),
+  ])
+  const slots = listVms(projectRoot)
+    .map((summary) => getVm(projectRoot, summary.id) || summary)
+    .filter((vm) => (vm.managed === true || vm.magpie_managed === true) && vm.magpie_deleted !== true)
+  const accountSlots = new Map()
+  for (const vm of slots) {
+    const account = String(vm.magpie_account || '').trim().toLowerCase()
+    if (account) accountSlots.set(account, [...(accountSlots.get(account) || []), vm.id])
+  }
+  const invalid = []
+  for (const vm of slots) {
+    const errors = []
+    const checkedIdentity = checkMagpieIdentity(projectRoot, vm)
+    if (checkedIdentity.duplicates.length) errors.push('magpie_identity_duplicate')
+    if (!checkedIdentity.identity.machine_id || !checkedIdentity.identity.mac || !checkedIdentity.identity.product_uuid || !checkedIdentity.identity.boot_id) {
+      errors.push('magpie_identity_invalid')
+    }
+    const payload = validateManagedMagpiePayload(projectRoot, vm)
+    if (!payload.ok) errors.push(payload.code || 'magpie_store_version_missing')
+    try {
+      const backend = managedMagpieBackend(vm)
+      const config = managedMagpieConfig(vm)
+      const modelPattern = new RegExp(`^${backend}/(?:\\*|[A-Za-z0-9._~+@/-]+)$`)
+      if (!modelPattern.test(config.model) || config.models.some((model) => !modelPattern.test(model))) errors.push('magpie_model_not_allowed')
+      const limits = config.limits
+      if (!Number.isInteger(limits.max_concurrency) || limits.max_concurrency < 1 || limits.max_concurrency > 1000 ||
+          !Number.isInteger(limits.max_rpm) || limits.max_rpm < 0 || limits.max_rpm > 10000 ||
+          !Number.isInteger(limits.queue_limit) || limits.queue_limit < 0 || limits.queue_limit > 10000 ||
+          !Number.isInteger(limits.queue_wait_seconds) || limits.queue_wait_seconds < 1 || limits.queue_wait_seconds > 3600 ||
+          !Number.isInteger(limits.min_interval_ms) || limits.min_interval_ms < 0 || limits.min_interval_ms > 600000) {
+        errors.push('magpie_concurrency_invalid')
+      }
+    } catch (error) {
+      errors.push(error.code || 'magpie_backend_mismatch')
+    }
+    if (!magpieEgressReady(vm) || vm.magpie_login_egress_mismatch === true ||
+        (vm.login_egress_ip && vm.login_egress_ip !== vm.egress_ip)) errors.push('magpie_login_egress_mismatch')
+    if (vm.schedulable === true && vm.magpie_account_verified !== true) errors.push('magpie_account_unverified')
+    const duplicateAccounts = accountSlots.get(String(vm.magpie_account || '').trim().toLowerCase()) || []
+    if (duplicateAccounts.length > 1) errors.push('duplicate_magpie_account')
+    const uniqueErrors = [...new Set(errors)]
+    const validation = { ok: uniqueErrors.length === 0, errors: uniqueErrors, checked_at: new Date().toISOString() }
+    if (uniqueErrors.length) {
+      markUnschedulable(projectRoot, vm.id, 'magpie_restore_invalid')
+      patchVmRecord(projectRoot, vm.id, {
+        schedulable: false,
+        magpie_error: uniqueErrors[0],
+        magpie_restore_validation: validation,
+        magpie_enable_status: 'pending_enable',
+      })
+      invalid.push({ id: vm.id, errors: uniqueErrors })
+    } else {
+      patchVmRecord(projectRoot, vm.id, { magpie_restore_validation: validation })
+    }
+  }
+  return { checked: slots.length, valid: slots.length - invalid.length, invalid }
+}
+
 export const DEFAULT_SCHEDULE = {
   enabled: true,
   interval_hours: 24,
@@ -390,6 +509,7 @@ export class BackupService {
         try {
           manifest = JSON.parse(fs.readFileSync(path.join(tmp, 'manifest.json'), 'utf8'))
         } catch {}
+        verifyMagpieArchive(tmp, manifest)
 
         if (isPg) {
           const pgDumpFile = path.join(tmp, 'db', 'kin.pgdump')
@@ -573,6 +693,7 @@ export class BackupService {
           invalidateReadCache(dest)
         }
       }
+      if (this.projectRoot && tmp) restoreMagpieArchive(tmp, this.projectRoot)
 
       // 4. db-only backups: rebuild vm files from the credential mirror
       if (this.projectRoot) {
@@ -591,6 +712,8 @@ export class BackupService {
         } catch {}
       }
 
+      const magpieValidation = this.projectRoot ? await validateRestoredManagedMagpie(this.projectRoot) : null
+
       // 6. the ledger itself rolled back with the DB — re-register the
       //    pre_restore snapshot (and any other on-disk archives) so the
       //    user can still see/undo from the panel.
@@ -603,7 +726,7 @@ export class BackupService {
       //    the restore fail instead of reporting a false success.
       if (this._rebindStores) await this._rebindStores(db)
 
-      return { ok: true, restored: rec.id, pre_restore: pre.id }
+      return { ok: true, restored: rec.id, pre_restore: pre.id, ...(magpieValidation ? { magpie_validation: magpieValidation } : {}) }
     } finally {
       this.isRestoring = false
       if (tmp) {

@@ -217,4 +217,13 @@ describe('managed Magpie setup', () => {
     expect(magpieWebLoginURL('http://127.0.0.1:3435/?k=bad')).toBeNull()
     expect(magpieWebLoginURL('javascript:alert(1)')).toBeNull()
   })
+
+  it('accepts only a same-origin one-time managed Web login link', () => {
+    const token = 'a'.repeat(43)
+    expect(magpieWebLoginURL('/api/panel/magpie/web-login?token=' + token)).toBe(
+      '/api/panel/magpie/web-login?token=' + token
+    )
+    expect(magpieWebLoginURL('/api/panel/magpie/web-login?token=short')).toBeNull()
+    expect(magpieWebLoginURL('/api/panel/magpie/web-login?token=' + token + '&key=secret')).toBeNull()
+  })
 })

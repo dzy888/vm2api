@@ -794,6 +794,29 @@ export function recordManagedMagpieVerification(
   return true
 }
 
+export function recordManagedMagpieLoginEgress(projectRoot, observed, { loginIp, loginGeo = null, at = Date.now() } = {}) {
+  if (!projectRoot || !isManagedMagpieVm(observed)) return { ok: false, code: 'magpie_login_egress_mismatch' }
+  const current = getVm(projectRoot, observed.id)
+  const ip = String(loginIp || '').trim()
+  if (!current || current.status !== 'running' || !magpieEgressReady(current) || !ip || ip !== current.egress_ip) {
+    if (current) patchVmRecord(projectRoot, current.id, (record) => {
+      record.schedulable = false
+      record.magpie_login_egress_mismatch = true
+      record.login_egress_error = 'magpie_login_egress_mismatch'
+      record.magpie_verified_at = at
+    })
+    return { ok: false, code: 'magpie_login_egress_mismatch', error: '登录出口与推理出口不一致' }
+  }
+  patchVmRecord(projectRoot, current.id, (record) => {
+    record.login_at = new Date(at).toISOString()
+    record.login_egress_ip = ip
+    record.login_egress_geo = loginGeo || record.egress_geo || null
+    delete record.magpie_login_egress_mismatch
+    delete record.login_egress_error
+  })
+  return { ok: true, login_egress_ip: ip }
+}
+
 /**
  * Credential presence for whichever platform the slot actually runs.
  *

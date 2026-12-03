@@ -1274,8 +1274,12 @@ async function runGeminiApiInference({
     rawCacheWrite != null && Number.isFinite(Number(rawCacheWrite)) ? Math.max(0, Number(rawCacheWrite)) : null
   const usage = collected.usage
     ? {
-        input_tokens: collected.usage.input_tokens || 0,
-        output_tokens: collected.usage.output_tokens || 0,
+        ...(Number.isSafeInteger(collected.usage.input_tokens) && collected.usage.input_tokens >= 0
+          ? { input_tokens: collected.usage.input_tokens }
+          : {}),
+        ...(Number.isSafeInteger(collected.usage.output_tokens) && collected.usage.output_tokens >= 0
+          ? { output_tokens: collected.usage.output_tokens }
+          : {}),
         ...(collected.usage.cache_read_tokens
           ? {
               cache_read_input_tokens: collected.usage.cache_read_tokens,
@@ -1290,6 +1294,10 @@ async function runGeminiApiInference({
           : {}),
         ...(collected.usage.reasoning_tokens ? { reasoning_tokens: collected.usage.reasoning_tokens } : {}),
         ...(webSearches > 0 ? { web_search_requests: webSearches } : {}),
+        ...(!(Number.isSafeInteger(collected.usage.input_tokens) && collected.usage.input_tokens >= 0 &&
+          Number.isSafeInteger(collected.usage.output_tokens) && collected.usage.output_tokens >= 0)
+          ? { usage_unavailable: true }
+          : {}),
       }
     : null
 

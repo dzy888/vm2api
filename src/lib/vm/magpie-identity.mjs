@@ -1,7 +1,8 @@
-import { createHash, randomUUID } from 'node:crypto'
+import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { fingerprintDir } from '../identity/slot-computer.mjs'
+import { PC_DMI_CATALOG } from '../identity/slot-machine-profile.mjs'
 import { isVmRecordFile, writeJsonIfChanged } from './vm-file.mjs'
 import { magpieEgressReady, magpieSlotsSharingExit } from './magpie-egress.mjs'
 import { isManagedMagpieVm } from './vm-kind.mjs'
@@ -74,6 +75,15 @@ function writeIdentityFile(file, value) {
   fs.chmodSync(file, 0o644)
 }
 
+function stableUuid(seed, identity) {
+  const namespace = Buffer.from('26d04dbab86752a7b919ad8a9e7acb88', 'hex')
+  const digest = createHash('sha1').update(namespace).update(seed).update('\0').update(identity).digest()
+  digest[6] = (digest[6] & 0x0f) | 0x50
+  digest[8] = (digest[8] & 0x3f) | 0x80
+  const hex = digest.subarray(0, 16).toString('hex')
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`
+}
+
 export function prepareMagpieIdentity(projectRoot, vm, computer) {
   const base = computer.dir
   const hardware = path.join(base, 'system', 'hardware')
@@ -81,19 +91,20 @@ export function prepareMagpieIdentity(projectRoot, vm, computer) {
   const dmi = path.join(base, 'system', 'dmi', 'id')
   const identity = identityFromDisk(projectRoot, vm.id)
   const seed = createHash('sha256').update(computer.guest_machine_id).digest('hex').toUpperCase()
-  const vendor = read(path.join(dmi, 'sys_vendor')) || 'VM2API'
-  const product = read(path.join(dmi, 'product_name')) || 'Linux Workstation'
+  const profile = PC_DMI_CATALOG[Number.parseInt(seed.slice(0, 8), 16) % PC_DMI_CATALOG.length]
+  const vendor = read(path.join(dmi, 'sys_vendor')) || profile.manufacturer
+  const product = read(path.join(dmi, 'product_name')) || profile.product
   const defaults = {
     sys_vendor: vendor,
     product_name: product,
-    product_family: product,
-    product_version: '1.0',
+    product_family: read(path.join(dmi, 'product_family')) || profile.family,
+    product_version: read(path.join(dmi, 'product_version')) || profile.bios_version,
     product_sku: 'SKU-' + seed.slice(0, 12),
-    product_uuid: randomUUID(),
+    product_uuid: stableUuid(computer.guest_machine_id, 'product_uuid'),
     product_serial: 'SYS-' + seed.slice(0, 16),
     board_vendor: vendor,
-    board_name: product,
-    board_version: '1.0',
+    board_name: read(path.join(dmi, 'board_name')) || profile.board_name,
+    board_version: profile.bios_version,
     board_serial: 'BRD-' + seed.slice(0, 16),
     board_asset_tag: 'BRD-' + seed.slice(16, 28),
     chassis_vendor: vendor,
@@ -102,26 +113,32 @@ export function prepareMagpieIdentity(projectRoot, vm, computer) {
     chassis_serial: 'CHS-' + seed.slice(0, 16),
     chassis_asset_tag: 'CHS-' + seed.slice(16, 28),
     bios_vendor: vendor,
-    bios_version: '1.0',
+    bios_version: read(path.join(dmi, 'bios_version')) || profile.bios_version,
     bios_date: '01/01/2024',
   }
   for (const field of MAGPIE_DMI_FIELDS) {
     const file = path.join(dmi, field)
     writeIdentityFile(file, read(file) || defaults[field])
   }
-  writeIdentityFile(path.join(hardware, 'boot_id'), identity.boot_id || randomUUID())
-  const cpuCount = Math.max(1, Math.min(64, Number(vm.machine?.vcpus) || 2))
-  const cpuModel = String(computer.cpu_model_id || vm.fingerprint?.hardware?.cpu_model || 'Virtual CPU').replace(
+  writeIdentityFile(path.join(hardware, 'boot_id'), identity.boot_id || stableUuid(computer.guest_machine_id, 'boot_id'))
+  const cpuCount = Math.max(1, Math.min(64, Number(vm.machine?.vcpus) || Number(profile.cpu_cores) || 2))
+  const cpuModel = String(vm.fingerprint?.hardware?.cpu_model || profile.cpu_model || computer.cpu_model_id || 'Virtual CPU').replace(
     /[\r\n]/g,
     ' ',
   )
-  const cpuVendor = String(computer.cpuid_vendor || 'GenuineIntel').replace(/[\r\n]/g, ' ')
+  const cpuVendor = String(vm.fingerprint?.hardware?.cpu_vendor || (profile.cpu_vendor === 'amd' ? 'AuthenticAMD' : 'GenuineIntel')).replace(/[\r\n]/g, ' ')
   const processors = Array.from({ length: cpuCount }, (_, cpu) =>
     ['processor\t: ' + cpu, 'vendor_id\t: ' + cpuVendor, 'model name\t: ' + cpuModel, 'cpu cores\t: ' + cpuCount].join(
       '\n',
     ),
   )
   writeIdentityFile(path.join(hardware, 'cpuinfo'), processors.join('\n\n'))
+  writeIdentityFile(path.join(hardware, 'cpu_brand'), cpuModel)
+  writeIdentityFile(path.join(hardware, 'logical_cpus'), String(cpuCount))
+  const kernelRelease = String(
+    computer.kernel_profile?.release || vm.fingerprint?.guest_kernel_release || vm.fingerprint?.linux_kernel || '6.8.0-57-generic',
+  ).trim()
+  writeIdentityFile(path.join(hardware, 'kernel_release'), kernelRelease)
   if (!read(path.join(etc, 'os-release'))) {
     const configured = Object.entries(computer.os_release || {})
       .map(([key, value]) => [key.toUpperCase(), value])
@@ -154,7 +171,7 @@ export function checkMagpieIdentity(projectRoot, vm) {
       }
     }
   }
-  return { identity, duplicates }
+  return { identity, duplicates, code: duplicates.length ? 'magpie_identity_duplicate' : null }
 }
 
 export function managedMagpieIdentityMatrix(projectRoot, vms) {

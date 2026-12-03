@@ -42,6 +42,7 @@ type Config struct {
 	VerifyIsolatedSlots              bool            `json:"verify_isolated_slots,omitempty"`
 	StrictIsolation                  bool            `json:"strict_isolation,omitempty"`
 	StrictIsolationFailOnUnavailable bool            `json:"strict_isolation_fail_on_unavailable,omitempty"`
+	MagpieStoreVersion               string          `json:"magpie_store_version,omitempty"`
 	IsolationStartupGraceSeconds     int             `json:"isolation_startup_grace_seconds,omitempty"`
 	IsolationRetryInitialSeconds     int             `json:"isolation_retry_initial_seconds,omitempty"`
 	IsolationRetryMaxSeconds         int             `json:"isolation_retry_max_seconds,omitempty"`
@@ -126,13 +127,18 @@ type slotMetrics struct {
 	inflight             atomic.Int64
 	queueFull            atomic.Uint64
 	queueTimeout         atomic.Uint64
+	queueWaitCount       atomic.Uint64
+	queueWaitSumNanos    atomic.Uint64
+	queueWaitBuckets     [6]atomic.Uint64
 	restRejected         atomic.Uint64
 	configInvalid        atomic.Uint64
+	loginEgressMismatch  atomic.Uint64
 	isolationRejected    atomic.Uint64
 	isolationMismatches  atomic.Uint64
 	isolationUnavailable atomic.Uint64
 	statusMu             sync.Mutex
 	upstreamCodes        map[int]uint64
+	modelRejected        map[string]uint64
 }
 
 type egressCheck struct {
@@ -214,6 +220,22 @@ func (m *slotMetrics) status(code int) {
 		m.upstreamCodes = make(map[int]uint64)
 	}
 	m.upstreamCodes[code]++
+	m.statusMu.Unlock()
+}
+
+func (m *slotMetrics) rejectModel(model string) {
+	model = strings.TrimSpace(model)
+	if len(model) > 128 {
+		model = model[:128]
+	}
+	m.statusMu.Lock()
+	if m.modelRejected == nil {
+		m.modelRejected = make(map[string]uint64)
+	}
+	if _, exists := m.modelRejected[model]; !exists && len(m.modelRejected) >= 128 {
+		model = "<other>"
+	}
+	m.modelRejected[model]++
 	m.statusMu.Unlock()
 }
 
@@ -926,6 +948,33 @@ func (k *Kernel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		k.writeMetrics(w)
 		return
 	}
+	if strings.HasPrefix(r.URL.Path, "/internal/v1/login-egress/") && r.Method == http.MethodPost {
+		if !authorized {
+			writeError(w, http.StatusUnauthorized, "unauthorized", "invalid internal token")
+			return
+		}
+		slotID := strings.TrimPrefix(r.URL.Path, "/internal/v1/login-egress/")
+		if !slotIDPattern.MatchString(slotID) {
+			writeError(w, http.StatusBadRequest, "slot_required", "a valid slot id is required")
+			return
+		}
+		if _, exists := k.config.Slots[slotID]; !exists {
+			writeError(w, http.StatusNotFound, "magpie_slot_not_configured", "slot is not configured")
+			return
+		}
+		var body struct {
+			Verified *bool `json:"verified"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024)).Decode(&body); err != nil || body.Verified == nil {
+			writeError(w, http.StatusBadRequest, "invalid_login_egress_report", "report must contain a verified boolean")
+			return
+		}
+		if !*body.Verified {
+			k.metricsForSlot(slotID).loginEgressMismatch.Add(1)
+		}
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
 	if r.Method != http.MethodPost || !authorized {
 		status := http.StatusUnauthorized
 		code := "unauthorized"
@@ -1093,6 +1142,7 @@ func (k *Kernel) proxyTurn(w http.ResponseWriter, r *http.Request, slotID string
 			model = slot.Backend + "/" + model
 		}
 		if !slot.allowsModel(model) {
+			k.metricsForSlot(slotID).rejectModel(model)
 			writeError(w, http.StatusForbidden, "magpie_model_not_allowed", "the requested model is outside this slot's backend model scope")
 			return
 		}
@@ -1475,9 +1525,12 @@ func (k *Kernel) acquireUpstream(ctx context.Context, key string, settings limit
 
 func (k *Kernel) acquireUpstreamLimiter(ctx context.Context, key string, settings limiterSettings) (*upstreamLimiter, error) {
 	limiter := k.getLimiter(key, settings)
+	waitStarted := time.Now()
 	if err := limiter.acquire(ctx, settings.queueLimit, settings.queueWait); err != nil {
+		k.observeConcurrencyWait(key, time.Since(waitStarted))
 		return nil, err
 	}
+	k.observeConcurrencyWait(key, time.Since(waitStarted))
 	if err := limiter.waitRest(ctx, settings.queueWait); err != nil {
 		k.releaseLimiter(limiter)
 		return nil, err
@@ -1538,6 +1591,25 @@ func (k *Kernel) acquireUpstreamLimiter(ctx context.Context, key string, setting
 		}
 	}
 	return limiter, nil
+}
+
+func (k *Kernel) observeConcurrencyWait(key string, elapsed time.Duration) {
+	slotID, ok := strings.CutPrefix(key, "slot:")
+	if !ok || slotID == "" {
+		return
+	}
+	metrics := k.metricsForSlot(slotID)
+	nanos := uint64(max(time.Duration(0), elapsed).Nanoseconds())
+	if elapsed > 0 {
+		k.metrics.queueWaits.Add(1)
+	}
+	metrics.queueWaitCount.Add(1)
+	metrics.queueWaitSumNanos.Add(nanos)
+	for index, bound := range [...]time.Duration{10 * time.Millisecond, 50 * time.Millisecond, 100 * time.Millisecond, 500 * time.Millisecond, time.Second, 5 * time.Second} {
+		if elapsed <= bound {
+			metrics.queueWaitBuckets[index].Add(1)
+		}
+	}
 }
 
 // waitRest waits for a resting upstream account, bounded by the queue wait.
@@ -2091,6 +2163,7 @@ func (k *Kernel) writeMetrics(w http.ResponseWriter) {
 		fmt.Fprintf(w, "magpie_kernel_upstream_responses_total{status=\"%d\"} %d\n", code, count)
 	}
 	k.metrics.statusMu.Unlock()
+	writeGatewayWorkerMetrics(w)
 	k.limiterMu.Lock()
 	fmt.Fprint(w, "# TYPE magpie_kernel_limiter_waiters gauge\n")
 	for key, limiter := range k.limiters {
@@ -2100,15 +2173,17 @@ func (k *Kernel) writeMetrics(w http.ResponseWriter) {
 	}
 	k.limiterMu.Unlock()
 	k.slotMetricsMu.Lock()
-	fmt.Fprint(w, "# TYPE magpie_kernel_slot_requests_total counter\n# TYPE magpie_kernel_slot_inflight gauge\n# TYPE magpie_kernel_slot_turns_total counter\n# TYPE magpie_kernel_slot_up gauge\n# TYPE magpie_kernel_slot_queue_full_total counter\n# TYPE magpie_kernel_slot_queue_timeouts_total counter\n# TYPE magpie_kernel_slot_rest_rejections_total counter\n# TYPE magpie_kernel_slot_config_invalid_total counter\n# TYPE magpie_kernel_slot_isolation_rejected_total counter\n# TYPE magpie_kernel_slot_isolation_mismatch_total counter\n# TYPE magpie_kernel_slot_isolation_unavailable_total counter\n# TYPE magpie_kernel_slot_upstream_responses_total counter\n")
+	fmt.Fprint(w, "# TYPE magpie_kernel_slot_requests_total counter\n# TYPE magpie_kernel_slot_inflight gauge\n# TYPE magpie_kernel_slot_turns_total counter\n# TYPE magpie_kernel_slot_up gauge\n# TYPE magpie_kernel_slot_queue_full_total counter\n# TYPE magpie_kernel_slot_queue_timeouts_total counter\n# TYPE magpie_kernel_slot_rest_rejections_total counter\n# TYPE magpie_kernel_slot_config_invalid_total counter\n# TYPE magpie_kernel_slot_isolation_rejected_total counter\n# TYPE magpie_kernel_slot_isolation_mismatch_total counter\n# TYPE magpie_kernel_slot_isolation_unavailable_total counter\n# TYPE magpie_kernel_slot_upstream_responses_total counter\n# TYPE magpie_model_pattern_rejected_total counter\n# TYPE magpie_concurrency_wait_seconds histogram\n# TYPE magpie_queue_full_total counter\n# TYPE magpie_login_egress_mismatch_total counter\n# TYPE magpie_store_version gauge\n")
 	for slotID := range k.config.Slots {
 		metrics := k.slotMetrics[slotID]
-		var requests, okCount, failed, queueFull, queueTimeout, restRejected, configInvalid, isolationRejected, isolationMismatches, isolationUnavailable uint64
+		var requests, okCount, failed, queueFull, queueTimeout, restRejected, configInvalid, isolationRejected, isolationMismatches, isolationUnavailable, loginMismatch, waitCount, waitSumNanos uint64
 		var inflightCount int64
 		if metrics != nil {
 			requests, okCount, failed, inflightCount = metrics.requests.Load(), metrics.ok.Load(), metrics.failed.Load(), metrics.inflight.Load()
 			queueFull, queueTimeout, restRejected = metrics.queueFull.Load(), metrics.queueTimeout.Load(), metrics.restRejected.Load()
 			configInvalid = metrics.configInvalid.Load()
+			loginMismatch = metrics.loginEgressMismatch.Load()
+			waitCount, waitSumNanos = metrics.queueWaitCount.Load(), metrics.queueWaitSumNanos.Load()
 			isolationRejected = metrics.isolationRejected.Load()
 			isolationMismatches = metrics.isolationMismatches.Load()
 			isolationUnavailable = metrics.isolationUnavailable.Load()
@@ -2118,6 +2193,21 @@ func (k *Kernel) writeMetrics(w http.ResponseWriter) {
 		fmt.Fprintf(w, "magpie_kernel_slot_turns_total{slot=%q,result=\"ok\"} %d\n", slotID, okCount)
 		fmt.Fprintf(w, "magpie_kernel_slot_turns_total{slot=%q,result=\"failed\"} %d\n", slotID, failed)
 		fmt.Fprintf(w, "magpie_kernel_slot_queue_full_total{slot=%q} %d\n", slotID, queueFull)
+		fmt.Fprintf(w, "magpie_queue_full_total{slot=%q} %d\n", slotID, queueFull)
+		fmt.Fprintf(w, "magpie_login_egress_mismatch_total{slot=%q} %d\n", slotID, loginMismatch)
+		for index, bound := range [...]string{"0.01", "0.05", "0.1", "0.5", "1", "5"} {
+			var count uint64
+			if metrics != nil {
+				count = metrics.queueWaitBuckets[index].Load()
+			}
+			fmt.Fprintf(w, "magpie_concurrency_wait_seconds_bucket{slot=%q,le=%q} %d\n", slotID, bound, count)
+		}
+		fmt.Fprintf(w, "magpie_concurrency_wait_seconds_bucket{slot=%q,le=\"+Inf\"} %d\n", slotID, waitCount)
+		fmt.Fprintf(w, "magpie_concurrency_wait_seconds_sum{slot=%q} %.9f\n", slotID, float64(waitSumNanos)/float64(time.Second))
+		fmt.Fprintf(w, "magpie_concurrency_wait_seconds_count{slot=%q} %d\n", slotID, waitCount)
+		if version := k.config.MagpieStoreVersion; version != "" {
+			fmt.Fprintf(w, "magpie_store_version{slot=%q,version=%q} 1\n", slotID, version)
+		}
 		fmt.Fprintf(w, "magpie_kernel_slot_queue_timeouts_total{slot=%q} %d\n", slotID, queueTimeout)
 		fmt.Fprintf(w, "magpie_kernel_slot_rest_rejections_total{slot=%q} %d\n", slotID, restRejected)
 		fmt.Fprintf(w, "magpie_kernel_slot_config_invalid_total{slot=%q} %d\n", slotID, configInvalid)
@@ -2126,6 +2216,9 @@ func (k *Kernel) writeMetrics(w http.ResponseWriter) {
 		fmt.Fprintf(w, "magpie_kernel_slot_isolation_unavailable_total{slot=%q} %d\n", slotID, isolationUnavailable)
 		if metrics != nil {
 			metrics.statusMu.Lock()
+			for model, count := range metrics.modelRejected {
+				fmt.Fprintf(w, "magpie_model_pattern_rejected_total{slot=%q,model=%q} %d\n", slotID, model, count)
+			}
 			for code, count := range metrics.upstreamCodes {
 				fmt.Fprintf(w, "magpie_kernel_slot_upstream_responses_total{slot=%q,status=\"%d\"} %d\n", slotID, code, count)
 			}

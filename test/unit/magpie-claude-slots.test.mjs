@@ -156,7 +156,7 @@ test('managed HTTP VM creation accepts the agy-cli model namespace', async (t) =
   assert.ok(record, JSON.stringify(response.body))
   const hardwareDir = path.join(project, 'vms', record.id, 'kvm', 'fingerprint', 'system', 'hardware')
   const bootId = fs.readFileSync(path.join(hardwareDir, 'boot_id'), 'utf8').trim()
-  assert.match(bootId, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i)
+  assert.match(bootId, /^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i)
   assert.ok(fs.statSync(hardwareDir).isDirectory())
 })
 

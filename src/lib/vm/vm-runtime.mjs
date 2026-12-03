@@ -1584,7 +1584,15 @@ export function computerDockerArgs({ dir, mac, hostOf = (p) => p, regularEtcTarg
   // Docker exposes /sys/class/dmi as a read-only kernel hierarchy, so binding
   // individual files there is rejected by runc. The guest identity reader uses
   // the per-slot /etc/kin-dmi directory mounted above instead.
-  void mountDmi
+  if (mountDmi) {
+    for (const [name, target] of [
+      ['boot_id', '/proc/sys/kernel/random/boot_id'],
+      ['cpuinfo', '/proc/cpuinfo'],
+    ]) {
+      const source = path.join(dir, 'system', 'hardware', name)
+      if (regularNonSymlinkFile(source)) args.push('-v', `${hostOf(source)}:${target}:ro`)
+    }
+  }
   if (regularEtcTargets) {
     for (const name of ['os-release', 'localtime', 'timezone']) {
       const src = path.join(etc, name)
@@ -2086,12 +2094,23 @@ async function startVmRuntimeAdmitted(
       return {
         ok: false,
         status: 409,
-        code: 'magpie_identity_conflict',
+        code: 'magpie_identity_duplicate',
         error: `Duplicate slot identity: ${checked.duplicates.map(({ field, slot }) => field + '=' + slot).join(', ')}`,
       }
     }
     try {
+      const previousMagpieVersion = vm.magpie_version || null
+      const previousAgYVersion = vm.magpie_agy_version || null
       magpieFiles = prepareManagedMagpie(projectRoot, vm, { uid: runtimeUidNum(vm), gid: Number(GID) })
+      const pin = {
+        ...(!previousMagpieVersion && magpieFiles.payload.version !== 'current' ? { magpie_version: magpieFiles.payload.version } : {}),
+        ...(!previousAgYVersion && magpieFiles.payload.agy_version !== 'current' ? { magpie_agy_version: magpieFiles.payload.agy_version } : {}),
+      }
+      if (Object.keys(pin).length) {
+        Object.assign(vm, pin)
+        const { patchVmRecord } = await import('./vm-registry.mjs')
+        patchVmRecord(projectRoot, vm.id, pin)
+      }
     } catch (error) {
       return { ok: false, code: error.code || 'magpie_prepare_failed', error: error.message }
     }

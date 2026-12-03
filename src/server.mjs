@@ -142,6 +142,7 @@ import {
   bindVmProxy,
   patchVmRecord,
   recordManagedMagpieVerification,
+  recordManagedMagpieLoginEgress,
   listVms,
   getVm,
   getActiveVmId,
@@ -154,7 +155,7 @@ import {
 import { createCragSubscription } from './lib/vm/crag-subscription.mjs'
 import { configureManagedMagpieEgress } from './lib/vm/magpie-egress.mjs'
 import { managedMagpieLoginPlan, managedMagpieLoginPin } from './lib/vm/magpie-managed-login.mjs'
-import { reloadManagedMagpie, readManagedMagpieWebURL } from './lib/vm/magpie-managed.mjs'
+import { reloadManagedMagpie, readManagedMagpieWebURL, reportManagedMagpieLoginEgress, rotateManagedMagpieKey } from './lib/vm/magpie-managed.mjs'
 import { startMagpieEgressMonitor, stopMagpieEgressMonitor } from './lib/vm/magpie-egress-monitor.mjs'
 import { isManagedMagpieVm } from './lib/vm/vm-kind.mjs'
 import { probeManagedMagpieEgress } from './lib/vm/magpie-egress.mjs'
@@ -2193,6 +2194,17 @@ const handlePanel = createPanelHandler({
       return result
     }
     if (action === 'login') return magpieSlotsService.action(latest.magpie_slot || latest.id, 'login', body)
+    if (action === 'version') {
+      if (latest.status !== 'running') throw Object.assign(new Error('只有运行中的托管槽才能切换版本'), { code: 'managed_magpie_not_running', status: 409 })
+      const result = await reloadManagedMagpie(cfg.paths.project, latest, {
+        magpieVersion: body.magpie_version,
+        patchVmRecord,
+        getVm,
+        syncConfig: (reason) => schedulerRuntime.syncConfigNow(reason),
+        reload: (target) => reloadSlotReady(target, cfg.paths.project, { routing: routingConfig }),
+      })
+      return { ok: true, id: latest.id, magpie_version: result.magpie_version, magpie_agy_version: result.magpie_agy_version }
+    }
     if (action === 'concurrency') {
       const value = body.max_concurrency ?? body.concurrency
       if (!Number.isInteger(value) || value < 1 || value > 1000) throw Object.assign(new Error('max_concurrency 必须是 1 到 1000 的整数'), { code: 'invalid_magpie_concurrency', status: 400 })
@@ -2332,21 +2344,41 @@ magpieSlotsService = createMagpieSlotsService({
     return await handlePanel.removeManagedSlot(latest, options)
   },
   actionManaged: async (vm, action, body = {}) => {
-    if (action !== 'login') return await handlePanel.actionManagedSlot(vm, action, body)
     const latest = vm?.id ? getVm(cfg.paths.project, vm.id) : null
     if (!latest || !(latest.managed === true || latest.magpie_managed === true)) {
       throw Object.assign(new Error('托管 Magpie VM 不存在'), { code: 'managed_magpie_vm_not_found', status: 404 })
     }
+    const rotation = /^rotate-(web|gateway|admin)-key$/.exec(action)
+    if (rotation) {
+      if (latest.status !== 'running') throw Object.assign(new Error('只能轮换运行中托管槽的密钥'), { code: 'managed_magpie_not_running', status: 409 })
+      if (!magpieEgressReady(latest)) throw Object.assign(new Error('请先校准槽位出口，再轮换 Magpie 密钥'), { code: 'magpie_egress_unverified', status: 409 })
+      const rotated = await rotateManagedMagpieKey(cfg.paths.project, latest, rotation[1], {
+        reload: () => reloadSlotReady(latest, cfg.paths.project, { routing: routingConfig }),
+        onRollbackFailure: () => patchVmRecord(cfg.paths.project, latest.id, { schedulable: false, magpie_error: 'managed_magpie_key_rollback_failed' }),
+      })
+      return { ...rotated, restarted: true }
+    }
+    if (action !== 'login') return await handlePanel.actionManagedSlot(vm, action, body)
     if (action === 'login') {
       const plan = managedMagpieLoginPlan(cfg.paths.project, latest)
       if (body.complete === true || body.status === true) {
+        const egress = await probeManagedMagpieEgress(cfg.paths.project, latest, { expectedIp: latest.egress_ip || undefined })
+        if (!egress?.ok) {
+          recordManagedMagpieVerification(cfg.paths.project, latest, false, Date.now(), { authFailed: true })
+          void reportManagedMagpieLoginEgress(cfg.paths.project, latest, false)
+          return { ok: false, backend: plan.backend, authenticated: false, verified: false, reason: egress?.code || 'magpie_login_egress_mismatch', method: plan.method }
+        }
         const health = await rustKernelHealth(slotExec(cfg.paths.project, latest), { timeoutMs: 2000 })
         const accountPin = health?.account_pin || null
         const verified = health?.ok === true && health?.ready !== false && typeof accountPin === 'string' && accountPin.trim().length > 0
         const pin = verified ? managedMagpieLoginPin(latest, accountPin) : null
         recordManagedMagpieVerification(cfg.paths.project, latest, verified, Date.now(), { authFailed: !verified, pin })
+        const loginEgress = verified
+          ? recordManagedMagpieLoginEgress(cfg.paths.project, latest, { loginIp: egress.geo?.ip, loginGeo: egress.geo })
+          : { ok: false, code: 'magpie_login_egress_mismatch' }
+        if (verified) void reportManagedMagpieLoginEgress(cfg.paths.project, latest, loginEgress.ok)
         const persisted = getVm(cfg.paths.project, latest.id)
-        const accepted = verified && persisted?.magpie_account_verified === true && persisted?.magpie_account_pin === pin
+        const accepted = verified && loginEgress.ok && persisted?.magpie_account_verified === true && persisted?.magpie_account_pin === pin
         return { ok: accepted, backend: plan.backend, authenticated: verified, verified: accepted, reason: accepted ? null : health?.error || 'magpie_account_or_egress_unverified', method: plan.method, ...(plan.method === 'deployment-credential' ? { message: accepted ? 'AgY CLI 的部署凭据已通过内核账号和出口校验。' : 'AgY CLI 使用部署凭据，等待账号和出口校验通过。' } : {}) }
       }
       return { ok: true, ...plan, ...(plan.method === 'magpie-web' ? { login_url: readManagedMagpieWebURL(cfg.paths.project, latest) } : {}) }

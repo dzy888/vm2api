@@ -20,7 +20,7 @@ export function buildMagpieCreateRequest({
   queueLimit,
   queueWaitSeconds,
   minIntervalMs,
-  createGeminiEnv = false,
+  createGeminiEnv = true,
   name,
 }: {
   backend: MagpieBackend
@@ -82,7 +82,7 @@ export function buildMagpieCreateRequest({
     ...(queueLimit != null ? { queue_limit: queueLimit } : {}),
     ...(queueWaitSeconds != null ? { queue_wait_seconds: queueWaitSeconds } : {}),
     ...(minIntervalMs != null ? { min_interval_ms: minIntervalMs } : {}),
-    ...(createGeminiEnv ? { create_gemini_env: true } : {}),
+    ...(mode === 'managed' ? { create_gemini_env: createGeminiEnv } : {}),
     ...(name?.trim() ? { name: name.trim() } : {}),
   }
 }

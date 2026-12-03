@@ -68,7 +68,9 @@ export const READ_IDENTITY = `
 set -eu
 if [ -r /etc/os-release ]; then . /etc/os-release; fi
 host="$(hostname 2>/dev/null || uname -n)"
-printf '%s\\000' "$host" "\${ID:-}" "\${PRETTY_NAME:-}" "$(uname -r)" "$(uname -m)"
+kernel_release=$(cat /etc/kin-hardware/kernel_release 2>/dev/null || true)
+[ -n "$kernel_release" ] || kernel_release=$(uname -r)
+printf '%s\\000' "$host" "\${ID:-}" "\${PRETTY_NAME:-}" "$kernel_release" "$(uname -m)"
 printf '%s\\000' "$(cat /etc/machine-id 2>/dev/null || true)" "\${TZ:-$(cat /etc/timezone 2>/dev/null || true)}" "\${LC_ALL:-\${LANG:-}}"
 jesc() {
   awk -v s="$1" 'BEGIN{gsub(/\\\\/,"\\\\\\\\",s); gsub(/"/,"\\\\042",s); printf "%s", s}' 2>/dev/null || printf '%s' "$1"
@@ -105,6 +107,7 @@ cg_mem() {
   [ \${#_m} -lt 19 ] && printf '%s' "$_m"
 }
 hw_cpu_model=$(trim "$(read_sys "$KIN_HW_DIR/cpu_brand")")
+[ -n "$hw_cpu_model" ] || hw_cpu_model=$(trim "$(awk -F': ' '/^model name[ \\t]*:/{print $2; exit} /^Hardware[ \\t]*:/{print $2; exit}' "$KIN_HW_DIR/cpuinfo" 2>/dev/null)")
 [ -n "$hw_cpu_model" ] || hw_cpu_model=$(trim "$(awk -F': ' '/^model name[ \\t]*:/{print $2; exit} /^Hardware[ \\t]*:/{print $2; exit}' /proc/cpuinfo 2>/dev/null)")
 hw_cpu_cores=$(cg_cpus)
 [ -n "$hw_cpu_cores" ] || hw_cpu_cores=$(read_num "$KIN_HW_DIR/logical_cpus")
@@ -120,7 +123,8 @@ hw_root_disk=$(trim "$(awk '$2=="/"{print $1; exit}' /proc/mounts 2>/dev/null)")
 case $hw_root_disk in *docker*|*containerd*|*podman*) hw_root_disk=overlay ;; esac
 hw_mac=$(trim "$(read_sys "$KIN_HW_DIR/mac")")
 [ "$hw_mac" = "00:00:00:00:00:00" ] && hw_mac=""
-hw_boot_id=$(trim "$(read_sys /proc/sys/kernel/random/boot_id)")
+hw_boot_id=$(trim "$(read_sys "$KIN_HW_DIR/boot_id")")
+[ -n "$hw_boot_id" ] || hw_boot_id=$(trim "$(read_sys /proc/sys/kernel/random/boot_id)")
 for _n in /sys/class/net/*; do
   [ -z "$hw_mac" ] || break
   [ -e "\$_n" ] || continue

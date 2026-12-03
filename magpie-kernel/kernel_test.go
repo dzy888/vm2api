@@ -568,7 +568,9 @@ func TestPerSlotMetricsArePresentBeforeRequestsAndTrackSlotTraffic(t *testing.T)
 		`magpie_kernel_slot_up{slot="slot-claude"} 1`,
 		`magpie_kernel_slot_upstream_responses_total{slot="slot-agy",status="200"} 1`,
 		`magpie_kernel_slot_queue_full_total{slot="slot-agy"} 0`,
+		`magpie_queue_full_total{slot="slot-agy"} 0`,
 		`magpie_kernel_slot_queue_timeouts_total{slot="slot-agy"} 0`,
+		`magpie_concurrency_wait_seconds_count{slot="slot-agy"} 1`,
 		`magpie_kernel_slot_egress_check{slot="slot-agy"} 1`,
 		`magpie_kernel_slot_egress_ip_info{slot="slot-agy",ip="203.0.113.10"} 1`,
 		`magpie_kernel_slot_egress_check{slot="slot-claude"} 0`,
@@ -604,6 +606,22 @@ func TestMetricsHTTPHandlerServesOnlyGetScrapes(t *testing.T) {
 	handler.ServeHTTP(unknown, httptest.NewRequest(http.MethodGet, "/internal/health", nil))
 	if unknown.Code != http.StatusNotFound {
 		t.Fatalf("GET /internal/health over metrics listener status=%d", unknown.Code)
+	}
+}
+
+func TestLoginEgressMismatchMetricUsesAuthenticatedInternalReport(t *testing.T) {
+	f := newSlotFixture(t)
+	req := httptest.NewRequest(http.MethodPost, "/internal/v1/login-egress/slot-agy", strings.NewReader(`{"verified":false}`))
+	req.Header.Set("x-kin-internal-token", string(f.kernel.token))
+	res := httptest.NewRecorder()
+	f.kernel.ServeHTTP(res, req)
+	if res.Code != http.StatusNoContent {
+		t.Fatalf("login egress report status=%d body=%s", res.Code, res.Body.String())
+	}
+	metrics := httptest.NewRecorder()
+	f.kernel.writeMetrics(metrics)
+	if !strings.Contains(metrics.Body.String(), `magpie_login_egress_mismatch_total{slot="slot-agy"} 1`) {
+		t.Fatalf("login mismatch metric missing: %s", metrics.Body.String())
 	}
 }
 
@@ -740,6 +758,15 @@ func TestBackendModelScopeRoutesMultipleModelsAndRejectsOtherBackend(t *testing.
 	}
 	if len(f.seen["agy"]) != 2 {
 		t.Fatalf("cross-backend model reached Magpie: %+v", f.seen["agy"])
+	}
+	metrics := httptest.NewRecorder()
+	f.kernel.config.MagpieStoreVersion = "1.2.3"
+	f.kernel.writeMetrics(metrics)
+	if !strings.Contains(metrics.Body.String(), `magpie_model_pattern_rejected_total{slot="slot-agy",model="claude/claude-sonnet-5-5"} 1`) {
+		t.Fatalf("model rejection metric missing: %s", metrics.Body.String())
+	}
+	if !strings.Contains(metrics.Body.String(), `magpie_store_version{slot="slot-agy",version="1.2.3"} 1`) {
+		t.Fatalf("store version metric missing: %s", metrics.Body.String())
 	}
 }
 

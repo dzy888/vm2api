@@ -232,6 +232,34 @@ function emptyCost(extra = {}) {
   }
 }
 
+function hasCompleteTokenUsage(usage) {
+  const normalized = normalizeUsage(usage)
+  return tokenCount(normalized.input_tokens) != null && tokenCount(normalized.output_tokens) != null
+}
+
+function usageUnavailableCost(model = null, at) {
+  const resolved = resolvePrice(model, at)
+  return emptyCost({
+    model: model || null,
+    pricing_key: resolved?.id || null,
+    input_tokens: null,
+    output_tokens: null,
+    cache_read_tokens: null,
+    cache_creation_5m_tokens: null,
+    cache_creation_1h_tokens: null,
+    web_search_requests: null,
+    input_cost: null,
+    output_cost: null,
+    cache_read_cost: null,
+    cache_creation_cost: null,
+    cache_creation_5m_cost: null,
+    cache_creation_1h_cost: null,
+    web_search_cost: null,
+    total_cost: null,
+    usage_unavailable: true,
+  })
+}
+
 function openaiBillingMode(usage) {
   const tier = normalizeOpenaiServiceTier(usage.service_tier)
   if (!tier) return { tier: null, mode: null }
@@ -410,6 +438,7 @@ export function advisorCostFromUsage(usage = {}, at) {
  * and added to `total_cost`.
  */
 export function calculateCost(usage = {}, model = null, at) {
+  if (!hasCompleteTokenUsage(usage)) return usageUnavailableCost(model || usage?.model || usage?.upstream_model, at)
   const u = normalizeUsage(usage)
   const base = calculateSingleModelCost(u, model, at)
   const adv = advisorCostFromUsage(u, at)
@@ -540,6 +569,24 @@ export function costColumnsFromUsage(usage, model, image = null, at) {
       price_version: known ? img.price_version : null,
       ...band,
       long_context: known ? 0 : null,
+    }
+  }
+  if (!hasCompleteTokenUsage(usage)) {
+    return {
+      input_cost: null,
+      output_cost: null,
+      cache_read_cost: null,
+      cache_creation_cost: null,
+      web_search_cost: null,
+      image_cost: null,
+      advisor_cost: null,
+      total_cost: null,
+      pricing_model: resolvePrice(model, at)?.id || UNPRICED_MODEL,
+      price_source: null,
+      price_version: null,
+      ...band,
+      long_context: null,
+      usage_unavailable: true,
     }
   }
   const c = calculateCost(normalized, model, at)

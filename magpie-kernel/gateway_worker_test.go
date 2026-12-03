@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -44,6 +45,7 @@ func writeGatewayFixture(t *testing.T, path string, raw gatewayWorkerConfig) {
 
 func TestGatewayWorkerStandardConfig(t *testing.T) {
 	raw, path := gatewayFixture(t)
+	raw.Magpie.StoreVersion = "1.2.3"
 	zero, three := 0, 3
 	raw.ListenVsockPort = 7070
 	raw.Magpie.Limits = gatewayLimits{MaxConcurrency: &three, MinIntervalMS: &zero}
@@ -54,6 +56,9 @@ func TestGatewayWorkerStandardConfig(t *testing.T) {
 	}
 	if config.Socket != "/run/kin/kernel.sock" || string(token) != reloadTestToken || config.InternalTokenFile != "" {
 		t.Fatalf("incorrect standard config: %+v", config)
+	}
+	if config.MagpieStoreVersion != "1.2.3" {
+		t.Fatalf("Magpie store version lost: %q", config.MagpieStoreVersion)
 	}
 	k, err := newKernel(config, token)
 	if err != nil {
@@ -110,6 +115,7 @@ func TestGatewayBootstrapSetsBackendModelScopeAndProviderLimitsIdempotently(t *t
 	raw.Magpie.MagpieBin = filepath.Join(dir, "magpie")
 	logFile := filepath.Join(dir, "commands.log")
 	script := "#!/bin/sh\n" +
+		"if [ \"$1\" = 'version' ]; then echo 'magpie v0.1.1200'; exit 0; fi\n" +
 		"if [ \"$1 $2\" = 'gateway-key list' ]; then\n" +
 		"  printf 'ID NAME ADMIN KEY\\nadmin vm2api-admin local masked-012345\\nslot vm2api-slot none masked-012345\\n'\n" +
 		"fi\n" +
@@ -130,13 +136,44 @@ func TestGatewayBootstrapSetsBackendModelScopeAndProviderLimitsIdempotently(t *t
 	text := string(commands)
 	for _, want := range []string{
 		"gateway-key models slot agy-cli/*",
-		"provider queue agy-cli 11 1",
-		"provider rpm agy-cli 7",
-		"provider account-concurrency agy-cli one@example.test 4",
+		"provider queue antigravity 11 1",
+		"provider rpm antigravity 7",
+		"provider account-concurrency antigravity one@example.test 4",
 	} {
 		if count := strings.Count(text, want); count != 2 {
 			t.Fatalf("command %q count=%d log=%s", want, count, text)
 		}
+	}
+}
+
+func TestGatewayBootstrapRejectsUnsupportedVersionAndExportsStableMetric(t *testing.T) {
+	raw, _ := gatewayFixture(t)
+	dir := t.TempDir()
+	raw.Magpie.MagpieBin = filepath.Join(dir, "magpie")
+	if err := os.WriteFile(raw.Magpie.MagpieBin, []byte("#!/bin/sh\necho 'unknown option version'\nexit 0\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	before := gatewayCLIIncompatibleTotal.Load()
+	err := bootstrapGateway(context.Background(), raw.Magpie, os.Environ())
+	if err == nil || err.Error() != "magpie_cli_incompatible" {
+		t.Fatalf("incompatible CLI error=%v", err)
+	}
+	if gatewayCLIIncompatibleTotal.Load() != before+1 {
+		t.Fatalf("CLI incompatibility metric=%d, want %d", gatewayCLIIncompatibleTotal.Load(), before+1)
+	}
+	var metrics bytes.Buffer
+	writeGatewayWorkerMetrics(&metrics)
+	if !strings.Contains(metrics.String(), "magpie_cli_incompatible_total ") {
+		t.Fatalf("incompatibility metric missing: %s", metrics.String())
+	}
+}
+
+func TestMagpieProviderIDUsesUpstreamProviderNames(t *testing.T) {
+	if got := magpieProviderID("claude"); got != "claude" {
+		t.Fatalf("Claude provider ID = %q", got)
+	}
+	if got := magpieProviderID("agy-cli"); got != "antigravity" {
+		t.Fatalf("AgY provider ID = %q", got)
 	}
 }
 
@@ -177,6 +214,44 @@ func TestGatewayProviderLimitConfigurationChangesOnlyWhenValuesDiffer(t *testing
 	configureGatewayProviderLimits(context.Background(), m, run)
 	if sets["queue"] != 1 || sets["rpm"] != 1 || sets["account-concurrency"] != 1 {
 		t.Fatalf("repeated boot repeated settings: %+v", sets)
+	}
+}
+
+func TestGatewayProviderLimitSkipsHaveStableCodeAndMetric(t *testing.T) {
+	m := gatewayMagpieConfig{Backend: "claude", Account: "one@example.test", SlotID: "provider-limit-skipped-test"}
+	run := func(_ []byte, _ ...string) ([]byte, error) {
+		return nil, fmt.Errorf("unsupported provider command")
+	}
+	configureGatewayProviderLimits(context.Background(), m, run)
+	var metrics bytes.Buffer
+	writeGatewayWorkerMetrics(&metrics)
+	text := metrics.String()
+	if !strings.Contains(text, `magpie_provider_limit_sync_total{slot="provider-limit-skipped-test",result="skipped"} 3`) {
+		t.Fatalf("provider limit skip metric missing: %s", text)
+	}
+}
+
+func TestGatewayProviderLimitCommandFailuresDoNotBlockBootstrap(t *testing.T) {
+	raw, _ := gatewayFixture(t)
+	dir := t.TempDir()
+	raw.Magpie.Backend = "agy-cli"
+	raw.Magpie.SlotID = "provider-limit-bootstrap-test"
+	raw.Magpie.MagpieBin = filepath.Join(dir, "magpie")
+	script := "#!/bin/sh\n" +
+		"if [ \"$1\" = version ]; then echo 'magpie v0.1.1200'; exit 0; fi\n" +
+		"if [ \"$1 $2\" = 'gateway-key list' ]; then printf 'ID NAME ADMIN KEY\\nadmin vm2api-admin local masked-012345\\nslot vm2api-slot none masked-012345\\n'; exit 0; fi\n" +
+		"case \"$1 $2\" in 'provider queue'|'provider rpm'|'provider account-concurrency') exit 2;; esac\n" +
+		"exit 0\n"
+	if err := os.WriteFile(raw.Magpie.MagpieBin, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := bootstrapGateway(context.Background(), raw.Magpie, os.Environ()); err != nil {
+		t.Fatalf("provider limit command failure blocked bootstrap: %v", err)
+	}
+	var metrics bytes.Buffer
+	writeGatewayWorkerMetrics(&metrics)
+	if !strings.Contains(metrics.String(), `magpie_provider_limit_sync_total{slot="provider-limit-bootstrap-test",result="skipped"} 3`) {
+		t.Fatalf("provider limit failures were not reported: %s", metrics.String())
 	}
 }
 
@@ -311,7 +386,7 @@ func TestGatewaySupervisorRestartsExitedChildAndCancels(t *testing.T) {
 	raw.Magpie.Backend = "agy-cli"
 	raw.Magpie.MagpieBin = filepath.Join(dir, "magpie")
 	marker := filepath.Join(dir, "starts")
-	script := "#!/bin/sh\ncase \"$1 $2\" in\n  'gateway-key list') printf 'ID NAME ADMIN KEY\\nadmin vm2api-admin local masked\\nslot vm2api-slot none masked\\n';;\n  'serve '*) printf 'start\\n' >> \"$TEST_STARTS\";;\nesac\n"
+	script := "#!/bin/sh\ncase \"$1 $2\" in\n  'version '|'version') echo 'magpie v0.1.1200';;\n  'gateway-key list') printf 'ID NAME ADMIN KEY\\nadmin vm2api-admin local masked\\nslot vm2api-slot none masked\\n';;\n  'serve '*) printf 'start\\n' >> \"$TEST_STARTS\";;\nesac\n"
 	if err := os.WriteFile(raw.Magpie.MagpieBin, []byte(script), 0700); err != nil {
 		t.Fatal(err)
 	}

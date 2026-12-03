@@ -90,6 +90,14 @@ export function MagpieSlotsDialog({
     onSuccess: async () => { await invalidate(); toast.success('槽位操作已完成') },
     onError: (error: Error) => toast.error(error.message),
   })
+  const versionAction = useMutation({
+    mutationFn: ({ id, version }: { id: string; version: string }) => api(
+      `/api/panel/magpie/slots/${encodeURIComponent(id)}/version`,
+      { method: 'POST', body: JSON.stringify({ magpie_version: version }) },
+    ),
+    onSuccess: async () => { await invalidate(); toast.success('Magpie 版本已切换') },
+    onError: (error: Error) => toast.error(error.message),
+  })
   const sync = useMutation({
     mutationFn: () => api<{ synced?: number; warnings?: Array<{ account?: string; other_slot_id?: string }> }>('/api/panel/vms/magpie-slots', {
       method: 'POST',
@@ -118,6 +126,15 @@ export function MagpieSlotsDialog({
           <div className='flex flex-wrap items-center gap-2 text-sm font-medium'><span>{slot.account}</span><span className='rounded bg-muted px-1.5 py-0.5 text-xs'>{magpieSlotBackend(slot) === 'agy-cli' ? 'Gemini' : magpieSlotBackend(slot) === 'claude' ? 'Claude Code' : 'Backend 未知'}</span><span className='rounded bg-muted px-1.5 py-0.5 text-xs'>{slot.mode === 'managed' ? '托管' : '外部'}</span><span className='text-xs text-muted-foreground'>{slot.enable_status === 'pending_enable' ? '待启用 · 探测/身份/出口校验未通过' : statusLabels[slot.status]}</span></div>
           <p className='text-xs text-muted-foreground'>{slot.model}{slot.models?.length ? ` · 范围 ${slot.models.join('、')}` : ''} · {slot.source}{slot.last_error ? ` · ${typeof slot.last_error === 'string' ? slot.last_error : JSON.stringify(slot.last_error)}` : ''}</p>
           <p className='text-xs text-muted-foreground'>{slot.concurrency ? `并发：${slot.concurrency}` : ''}{slot.egress ? ` · 出口 ${JSON.stringify(slot.egress)}` : ''}</p>
+          {slot.mode === 'managed' && (slot.available_versions?.length || 0) > 1 ? <details className='mt-1 text-xs'>
+            <summary className='cursor-pointer text-muted-foreground'>版本 {slot.magpie_version || '未固定'}</summary>
+            <label className='mt-1 flex items-center gap-2'>
+              <span>切换托管版本</span>
+              <select aria-label={`Magpie 版本 ${slot.account}`} className='h-8 rounded-md border border-input bg-background px-2' value={slot.magpie_version || slot.available_versions?.find((item) => item.current)?.version || ''} disabled={slot.status !== 'running' || versionAction.isPending} onChange={(event) => versionAction.mutate({ id: slot.id, version: event.target.value })}>
+                {slot.available_versions?.map((item) => <option key={item.version} value={item.version}>{item.version}{item.current ? ' · 当前' : ''} · AgY {item.agy_version}</option>)}
+              </select>
+            </label>
+          </details> : null}
         </div>
         <div className='flex flex-wrap gap-1'>
           {(['start', 'stop', 'probe', 'reload', 'recalibrate', 'repair', 'login'] as const).map((verb) => <Button key={verb} size='sm' variant='outline' disabled={action.isPending || (verb === 'start' && slot.status === 'running') || (verb === 'stop' && slot.status !== 'running') || (verb === 'repair' && !['missing', 'drift', 'unregistered'].includes(slot.status)) || (verb === 'login' && !slot.login?.available)} onClick={async () => {

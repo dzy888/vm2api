@@ -9,6 +9,8 @@ export type UnifiedMagpieSlot = {
   models?: string[] | null
   account: string
   mode: 'managed' | 'external'
+  magpie_version?: string | null
+  available_versions?: Array<{ version: string; agy_version: string; current: boolean }>
   source: string
   status: 'running' | 'stopped' | 'missing' | 'drift' | 'unregistered' | string
   login?: { available?: boolean }
@@ -239,6 +241,13 @@ export function managedMagpieCreatePayload(
 export function magpieWebLoginURL(value?: string | null) {
   if (!value) return null
   try {
+    const relative = new URL(value, 'http://vm2api.local')
+    if (
+      relative.origin === 'http://vm2api.local' &&
+      relative.pathname === '/api/panel/magpie/web-login' &&
+      /^[A-Za-z0-9_-]{43}$/.test(relative.searchParams.get('token') || '') &&
+      [...relative.searchParams.keys()].every((key) => key === 'token')
+    ) return relative.pathname + relative.search
     const url = new URL(value)
     if (
       url.origin === `http://127.0.0.1:${url.port}` &&

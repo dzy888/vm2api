@@ -20,6 +20,23 @@ test('official family aliases resolve to current list prices', () => {
   assert.equal(resolvePrice('mythos').id, 'claude-mythos-5')
 })
 
+test('missing upstream token usage stays unpriced instead of being recorded as free usage', () => {
+  const missing = calculateCost({}, 'claude-sonnet-5-5')
+  assert.equal(missing.known, false)
+  assert.equal(missing.total_cost, null)
+  assert.equal(missing.usage_unavailable, true)
+
+  const row = costColumnsFromUsage({}, 'claude-sonnet-5-5')
+  assert.equal(row.total_cost, null)
+  assert.equal(row.input_cost, null)
+  assert.equal(row.output_cost, null)
+  assert.equal(row.usage_unavailable, true)
+
+  const measuredZero = calculateCost({ input_tokens: 0, output_tokens: 0 }, 'claude-sonnet-5-5')
+  assert.equal(measuredZero.known, true)
+  assert.equal(measuredZero.total_cost, 0)
+})
+
 test('dated and calling ids map to the official band', () => {
   assert.equal(resolvePrice('claude-sonnet-5').id, 'claude-sonnet-5')
   assert.equal(resolvePrice('claude-opus-5').id, 'claude-opus-5')
@@ -149,11 +166,11 @@ test('Fable 5 official: $10 / $50', () => {
 })
 
 test('Fable 5.1 and Mythos 5.1 cache read is $0.25 per MTok', () => {
-  const fable = calculateCost({ cache_read_tokens: 1_000_000 }, 'claude-fable-5-1')
+  const fable = calculateCost({ input_tokens: 0, output_tokens: 0, cache_read_tokens: 1_000_000 }, 'claude-fable-5-1')
   assert.equal(fable.cache_read_cost, 0.25)
-  const dotted = calculateCost({ cache_read_tokens: 1_000_000 }, 'claude-fable-5.1')
+  const dotted = calculateCost({ input_tokens: 0, output_tokens: 0, cache_read_tokens: 1_000_000 }, 'claude-fable-5.1')
   assert.equal(dotted.cache_read_cost, 0.25)
-  const mythos = calculateCost({ cache_read_tokens: 1_000_000 }, 'claude-mythos-5-1')
+  const mythos = calculateCost({ input_tokens: 0, output_tokens: 0, cache_read_tokens: 1_000_000 }, 'claude-mythos-5-1')
   assert.equal(mythos.cache_read_cost, 0.25)
 })
 
@@ -202,7 +219,7 @@ test('Gemini bills cache writes at 1× input, including the over-200K band', () 
   assert.equal(carbon.cache_creation_cost, 8)
   assert.equal(carbon.total_cost, 56.4)
 
-  const longNeon = calculateCost({ input_tokens: 300_000, cache_creation_tokens: 100_000 }, 'gemini-4-neon')
+  const longNeon = calculateCost({ input_tokens: 300_000, output_tokens: 0, cache_creation_tokens: 100_000 }, 'gemini-4-neon')
   assert.equal(longNeon.long_context, true)
   assert.equal(longNeon.input_cost, 1.2)
   assert.equal(longNeon.cache_creation_cost, 0.4)
@@ -498,7 +515,7 @@ test('GPT tier the model does not offer, or unknown tier, stays unpriced', () =>
   assert.equal(calculateCost({ input_tokens: 10, service_tier: 'flex' }, 'gpt-6.2-sol').known, false)
   assert.equal(calculateCost({ input_tokens: 300_000, service_tier: 'flex' }, 'gpt-6.2-sol').known, false)
   // The tiers it does publish stay priced, so this is not the whole mode table going missing.
-  assert.equal(calculateCost({ input_tokens: 100_000, service_tier: 'priority' }, 'gpt-6.2-sol').total_cost, 0.4)
+  assert.equal(calculateCost({ input_tokens: 100_000, output_tokens: 0, service_tier: 'priority' }, 'gpt-6.2-sol').total_cost, 0.4)
 })
 
 test('GPT-5.6-sol fast long context keeps 1.25x cache write on the long-fast input', () => {
@@ -519,7 +536,7 @@ test('GPT-5.6-sol fast long context keeps 1.25x cache write on the long-fast inp
 
 test('GPT-5.6-cyber above 272K is left unpriced (no reliable official column)', () => {
   assert.equal(calculateCost({ input_tokens: 300_000 }, 'gpt-5.6-cyber').known, false)
-  assert.equal(calculateCost({ input_tokens: 100_000 }, 'gpt-5.6-cyber').known, true)
+  assert.equal(calculateCost({ input_tokens: 100_000, output_tokens: 0 }, 'gpt-5.6-cyber').known, true)
 })
 
 test('models without a long column keep standard rates above 272K', () => {
@@ -578,7 +595,7 @@ test('Anthropic fast mode: unsupported models stay on standard rates', () => {
     const c = calculateCost({ input_tokens: 1_000_000, output_tokens: 0, speed: 'fast' }, model)
     assert.equal(c.speed, 'standard', model)
   }
-  assert.equal(calculateCost({ input_tokens: 1_000_000, speed: 'fast' }, 'claude-opus-4-7').input_cost, 5)
+  assert.equal(calculateCost({ input_tokens: 1_000_000, output_tokens: 0, speed: 'fast' }, 'claude-opus-4-7').input_cost, 5)
 })
 
 test('Anthropic fast mode on 1M context is not double-charged as long context', () => {
@@ -595,7 +612,7 @@ test('web search 3 calls bills $0.03 on Anthropic', () => {
   assert.equal(c.web_search_requests, 3)
   assert.equal(c.web_search_cost, 0.03)
   assert.equal(c.total_cost, 0.03)
-  const cols = costColumnsFromUsage({ input_tokens: 0, web_search_requests: 3 }, 'claude-sonnet-5-5')
+  const cols = costColumnsFromUsage({ input_tokens: 0, output_tokens: 0, web_search_requests: 3 }, 'claude-sonnet-5-5')
   assert.equal(cols.web_search_cost, 0.03)
 })
 

@@ -15,8 +15,11 @@ import (
 	"os/signal"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -35,6 +38,8 @@ type gatewayMagpieConfig struct {
 	Backend        string        `json:"backend"`
 	Model          string        `json:"model"`
 	Models         []string      `json:"models,omitempty"`
+	StoreVersion   string        `json:"store_version,omitempty"`
+	SlotID         string        `json:"-"`
 	Account        string        `json:"account"`
 	StoreRoot      string        `json:"store_root"`
 	AdapterBin     string        `json:"adapter_bin"`
@@ -46,6 +51,40 @@ type gatewayMagpieConfig struct {
 	AdminKeyFile   string        `json:"admin_key_file"`
 	WebKeyFile     string        `json:"web_key_file"`
 	Limits         gatewayLimits `json:"limits"`
+}
+
+var gatewayCLIIncompatibleTotal atomic.Uint64
+
+var gatewayProviderLimitMetrics = struct {
+	sync.Mutex
+	counts map[string]map[string]uint64
+}{}
+
+func recordGatewayProviderLimitResult(slot, result string) {
+	if slot == "" {
+		return
+	}
+	gatewayProviderLimitMetrics.Lock()
+	if gatewayProviderLimitMetrics.counts == nil {
+		gatewayProviderLimitMetrics.counts = make(map[string]map[string]uint64)
+	}
+	if gatewayProviderLimitMetrics.counts[slot] == nil {
+		gatewayProviderLimitMetrics.counts[slot] = make(map[string]uint64)
+	}
+	gatewayProviderLimitMetrics.counts[slot][result]++
+	gatewayProviderLimitMetrics.Unlock()
+}
+
+func writeGatewayWorkerMetrics(w interface{ Write([]byte) (int, error) }) {
+	fmt.Fprintf(w, "# TYPE magpie_cli_incompatible_total counter\nmagpie_cli_incompatible_total %d\n", gatewayCLIIncompatibleTotal.Load())
+	fmt.Fprint(w, "# TYPE magpie_provider_limit_sync_total counter\n")
+	gatewayProviderLimitMetrics.Lock()
+	for slot, results := range gatewayProviderLimitMetrics.counts {
+		for result, count := range results {
+			fmt.Fprintf(w, "magpie_provider_limit_sync_total{slot=%q,result=%q} %d\n", slot, result, count)
+		}
+	}
+	gatewayProviderLimitMetrics.Unlock()
 }
 
 type gatewayLimits struct {
@@ -80,6 +119,7 @@ func readGatewayWorkerConfig(path string) (gatewayWorkerConfig, Config, []byte, 
 	if raw.SocketPath == "" {
 		raw.SocketPath = "/run/kin/kernel.sock"
 	}
+	raw.Magpie.SlotID = raw.VMID
 	if raw.Magpie.WebListen == "" {
 		raw.Magpie.WebListen = "127.0.0.1:3431"
 	}
@@ -164,7 +204,7 @@ func (raw gatewayWorkerConfig) adapterConfig() (Config, []byte, error) {
 		return Config{}, nil, errors.New("Magpie keys must be distinct")
 	}
 	base, _ := url.Parse("http://127.0.0.1:3425")
-	config := applyDefaults(Config{Socket: raw.SocketPath, Slots: map[string]Slot{raw.VMID: {
+	config := applyDefaults(Config{Socket: raw.SocketPath, MagpieStoreVersion: m.StoreVersion, Slots: map[string]Slot{raw.VMID: {
 		BaseURL: base.String(), baseURL: base, APIKeyFile: m.GatewayKeyFile, apiKey: key,
 		AdminKeyFile: m.AdminKeyFile, adminKey: admin, Backend: m.Backend, Model: model, Models: models, Account: m.Account,
 		Proxy: "direct", MaxConcurrency: m.Limits.MaxConcurrency, MaxRPM: m.Limits.MaxRPM,
@@ -367,6 +407,17 @@ func bootstrapGateway(ctx context.Context, m gatewayMagpieConfig, env []string) 
 		}
 		return out, nil
 	}
+	output, versionErr := run(nil, "version")
+	if versionErr != nil {
+		output, versionErr = run(nil, "--version")
+	}
+	version := strings.TrimSpace(string(output))
+	if versionErr != nil || strings.Contains(strings.ToLower(version), "unknown option") || strings.Contains(strings.ToLower(version), "unsupported") ||
+		!regexp.MustCompile(`(?i)v?\d+\.\d+\.\d+([+-][A-Za-z0-9.-]+)?`).MatchString(version) {
+		gatewayCLIIncompatibleTotal.Add(1)
+		return errors.New("magpie_cli_incompatible")
+	}
+	log.Printf("managed Magpie CLI version=%q slot=%s", version, m.SlotID)
 	if m.Backend == "claude" {
 		out, err := run(nil, "claude-code")
 		if err != nil {
@@ -454,10 +505,14 @@ func bootstrapGateway(ctx context.Context, m gatewayMagpieConfig, env []string) 
 
 type gatewayCommandRunner func(input []byte, args ...string) ([]byte, error)
 
-func configureGatewayProviderLimits(ctx context.Context, m gatewayMagpieConfig, run gatewayCommandRunner) {
-	if ctx.Err() != nil {
-		return
+func magpieProviderID(backend string) string {
+	if backend == "agy-cli" {
+		return "antigravity"
 	}
+	return backend
+}
+
+func configureGatewayProviderLimits(ctx context.Context, m gatewayMagpieConfig, run gatewayCommandRunner) {
 	concurrency := defaultMaxConcurrency
 	if m.Limits.MaxConcurrency != nil {
 		concurrency = *m.Limits.MaxConcurrency
@@ -472,17 +527,26 @@ func configureGatewayProviderLimits(ctx context.Context, m gatewayMagpieConfig, 
 	}
 	queueWait := 1 // the kernel owns the primary queue, Magpie is a short backup lane
 	syncIfChanged := func(kind, want string, show, set []string) {
+		if ctx.Err() != nil {
+			recordGatewayProviderLimitResult(m.SlotID, "skipped")
+			return
+		}
 		current, err := run(nil, show...)
 		if err != nil {
-			log.Printf("Magpie provider limit read deferred (%s): %v", kind, err)
+			log.Printf("code=magpie_provider_limit_skipped limit=%s reason=read_failed", kind)
+			recordGatewayProviderLimitResult(m.SlotID, "skipped")
 			return
 		}
 		if strings.Contains(string(current), want) {
+			recordGatewayProviderLimitResult(m.SlotID, "unchanged")
 			return
 		}
 		if _, err := run(nil, set...); err != nil {
-			log.Printf("Magpie provider limit sync deferred (%s): %v", kind, err)
+			log.Printf("code=magpie_provider_limit_skipped limit=%s reason=write_failed", kind)
+			recordGatewayProviderLimitResult(m.SlotID, "skipped")
+			return
 		}
+		recordGatewayProviderLimitResult(m.SlotID, "synced")
 	}
 	queueCount := fmt.Sprintf("%d waiting", queueLimit)
 	if queueLimit == 0 {
@@ -492,23 +556,24 @@ func configureGatewayProviderLimits(ctx context.Context, m gatewayMagpieConfig, 
 	if queueWait == 0 {
 		queueDuration = "as long as it takes"
 	}
+	providerID := magpieProviderID(m.Backend)
 	syncIfChanged("queue", fmt.Sprintf("%s, each for %s", queueCount, queueDuration),
-		[]string{"provider", "queue", m.Backend},
-		[]string{"provider", "queue", m.Backend, strconv.Itoa(queueLimit), strconv.Itoa(queueWait)})
+		[]string{"provider", "queue", providerID},
+		[]string{"provider", "queue", providerID, strconv.Itoa(queueLimit), strconv.Itoa(queueWait)})
 	rpmLabel := fmt.Sprintf("at most %d requests a minute", rpm)
 	if rpm == 0 {
 		rpmLabel = "no limit on requests a minute"
 	}
 	syncIfChanged("rpm", rpmLabel,
-		[]string{"provider", "rpm", m.Backend},
-		[]string{"provider", "rpm", m.Backend, strconv.Itoa(rpm)})
+		[]string{"provider", "rpm", providerID},
+		[]string{"provider", "rpm", providerID, strconv.Itoa(rpm)})
 	accountLabel := fmt.Sprintf("at most %d at once (its own)", concurrency)
 	if concurrency == 0 {
 		accountLabel = "no limit at once (its own)"
 	}
 	syncIfChanged("account concurrency", accountLabel,
-		[]string{"provider", "account-concurrency", m.Backend, m.Account},
-		[]string{"provider", "account-concurrency", m.Backend, m.Account, strconv.Itoa(concurrency)})
+		[]string{"provider", "account-concurrency", providerID, m.Account},
+		[]string{"provider", "account-concurrency", providerID, m.Account, strconv.Itoa(concurrency)})
 }
 
 func gatewayServeArgs(m gatewayMagpieConfig) []string {
@@ -559,6 +624,9 @@ func gatewayReloadLoader(path string, raw gatewayWorkerConfig) func() (Config, [
 			return c, token, err
 		}
 		before, after := raw.Magpie, next.Magpie
+		// SlotID is derived from vm_id while decoding kernel.json, so it is not
+		// a lifecycle change that should reject a limits-only reload.
+		before.SlotID, after.SlotID = "", ""
 		before.Limits, after.Limits = gatewayLimits{}, gatewayLimits{}
 		if !reflect.DeepEqual(before, after) || next.VMID != raw.VMID || next.ListenVsockPort != raw.ListenVsockPort {
 			return c, token, errors.New("Magpie lifecycle changes require worker restart")

@@ -5,6 +5,7 @@ import { atomicWriteJson, invalidateReadCache, isValidVmId, withVmLock } from '.
 import { getVm, listVms, patchVmRecord } from './vm-registry.mjs'
 import { randomUUID } from 'node:crypto'
 import { magpieEgressReady } from './magpie-egress.mjs'
+import { managedMagpieVersions } from './magpie-managed.mjs'
 
 const PROVIDERS = new Set(['claude', 'agy-cli'])
 const unavailable = (name) => new Error(`${name} callback is unavailable`)
@@ -31,7 +32,7 @@ function modelPatterns(provider, patterns) {
   if (!Array.isArray(patterns) || patterns.length === 0) return [`${provider}/*`]
   const normalized = patterns.map((item) => String(item || '').trim())
   if (normalized.some((item) => item !== `${provider}/*` && !modelMatches(provider, item))) {
-    throw new Error(`models must contain ${provider} model patterns`)
+    throw Object.assign(new Error(`models must contain ${provider} model patterns`), { code: 'magpie_backend_mismatch', status: 400 })
   }
   return [...new Set(normalized)]
 }
@@ -61,7 +62,7 @@ function validateSlot(slot) {
   if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(String(slot.id || ''))) throw new Error('slot id is invalid')
   const provider = providerOf(slot)
   if (!provider) throw new Error('provider must be claude or agy-cli')
-  if (!modelMatches(provider, slot.model)) throw new Error(`model must start with ${provider}/`)
+  if (!modelMatches(provider, slot.model)) throw Object.assign(new Error(`model must start with ${provider}/`), { code: 'magpie_backend_mismatch', status: 400 })
   if (typeof slot.account !== 'string' || !slot.account.trim()) throw new Error('account is required')
   for (const field of ['base_url', 'api_key_file', 'gateway_key', 'admin_key_file', 'proxy', 'egress_report_token_file']) {
     if (slot[field] != null && typeof slot[field] !== 'string') throw new Error(`${field} must be a string`)
@@ -193,6 +194,8 @@ export function createMagpieSlotsService({ projectRoot, config, createManaged, c
       egress: { ip: vm.egress_ip || null, geo: vm.egress_geo || null, verified: vm.egress_verified === true },
       last_error: vm.last_usage_error || vm.egress_error || vm.magpie_error || null,
       vm_id: vm.id,
+      magpie_version: vm.magpie_version || vm.magpie?.version || null,
+      magpie_agy_version: vm.magpie_agy_version || vm.magpie?.agy_version || null,
       _vm: vm,
     }
   }
@@ -202,6 +205,7 @@ export function createMagpieSlotsService({ projectRoot, config, createManaged, c
     const [kernel, manifest] = await Promise.all([kernelSlots(), Promise.resolve(readManifest())])
     const manifestSlots = manifestEntries(manifest)
     const vms = listVms(projectRoot).map((summary) => vmSlot(getVm(projectRoot, summary.id) || summary)).filter(Boolean)
+    const managedVersions = managedMagpieVersions(projectRoot)
     const ids = new Set([...manifestSlots.map((slot) => slot.id), ...kernel.slots.map((slot) => slot.id), ...vms.map((slot) => slot.id)])
     const slots = [...ids].map((id) => {
       const vm = vms.find((slot) => slot.id === id)
@@ -237,6 +241,7 @@ export function createMagpieSlotsService({ projectRoot, config, createManaged, c
         schedulable: Boolean(vm && registryStatus === 'registered' && vm.schedulable && (managed ? available && magpieEgressReady(vmConfig) : live?.isolation_ok === true && live?.egress_ok === true)), usage: vm?.usage || live?.usage || {},
         egress: vm?.egress || live?.egress || {}, egress_asn_policy: vm?._vm?.egress_asn_policy || null, last_error: vm?.last_error || kernel.error || null,
         ...(vm?._vm ? { vm_id: vm.vm_id } : {}),
+        ...(managed ? { available_versions: managedVersions } : {}),
       }
     })
     return { slots, revision: kernel.revision }
@@ -278,12 +283,12 @@ export function createMagpieSlotsService({ projectRoot, config, createManaged, c
       if (requested.hypervisor != null && !['docker', 'kvm'].includes(requested.hypervisor)) throw Object.assign(new Error('Magpie hypervisor 必须是 docker 或 kvm'), { status: 400, code: 'invalid_magpie_hypervisor' })
       requested.hypervisor ??= 'docker'
       const provider = String(requested.provider || requested.backend || '').toLowerCase()
-      if (!PROVIDERS.has(provider)) throw new Error('provider must be claude or agy-cli')
+      if (!PROVIDERS.has(provider)) throw Object.assign(new Error('provider must be claude or agy-cli'), { code: 'magpie_backend_mismatch', status: 400 })
       const model = requested.model || (provider === 'claude' ? 'claude/claude-sonnet-5-5' : 'agy-cli/gemini-4-flash')
       requested.model = model
       requested.models = modelPatterns(provider, requested.models || requested.magpie_models)
       if (!requested.models.length) throw new Error(`models must contain ${provider} model patterns`)
-      if (!modelMatches(provider, model)) throw new Error(`model must use ${provider}/ and valid path segments`)
+      if (!modelMatches(provider, model)) throw Object.assign(new Error(`model must use ${provider}/ and valid path segments`), { code: 'magpie_backend_mismatch', status: 400 })
       if (typeof requested.account !== 'string' || !requested.account.trim()) throw new Error('account is required')
       requested.runtime_type = requested.hypervisor
       requested.kernel = 'magpie'
@@ -325,7 +330,7 @@ export function createMagpieSlotsService({ projectRoot, config, createManaged, c
     requested.runtime_type = 'docker'
     requested.kernel = 'magpie'
     const provider = String(requested.provider || requested.backend || '').toLowerCase()
-    if (!PROVIDERS.has(provider)) throw new Error('provider must be claude or agy-cli')
+    if (!PROVIDERS.has(provider)) throw Object.assign(new Error('provider must be claude or agy-cli'), { code: 'magpie_backend_mismatch', status: 400 })
     requested.model ||= provider === 'claude' ? 'claude/claude-sonnet-5-5' : 'agy-cli/gemini-4-flash'
     requested.models ||= requested.magpie_models
     if (requested.concurrency != null && requested.max_concurrency == null) requested.max_concurrency = requested.concurrency
@@ -518,6 +523,69 @@ export function createMagpieSlotsService({ projectRoot, config, createManaged, c
     })
   }
 
+  async function reconcile() {
+    return locked(async () => {
+      const manifest = readManifest()
+      const kernel = await kernelSlots()
+      if (kernel.error) return { ok: false, code: 'magpie_reconcile_failed', error: kernel.error, checked: 0, repaired: 0, drift: [] }
+      const manifestSlots = manifestEntries(manifest)
+      const kernelSlotsById = new Map(kernel.slots.map((slot) => [slot.id, slot]))
+      const manifestById = new Map(manifestSlots.map((slot) => [slot.id, slot]))
+      const vmRecords = listVms(projectRoot).map((summary) => getVm(projectRoot, summary.id) || summary)
+      const vmBySlot = new Map(vmRecords.filter((vm) => vm.magpie_slot).map((vm) => [vm.magpie_slot, vm]))
+      const ids = new Set([...manifestById.keys(), ...kernelSlotsById.keys(), ...vmBySlot.keys()])
+      const drift = []
+      let repaired = 0
+      const equivalent = (left, right) => {
+        if (!left || !right) return false
+        const provider = providerOf(left) || providerOf(right)
+        const models = (value) => Array.isArray(value?.models) && value.models.length ? [...value.models].sort() : value?.model ? [value.model] : []
+        return provider && provider === (providerOf(right) || provider) && normalizeAccount(left.account) === normalizeAccount(right.account) &&
+          String(left.model || '') === String(right.model || '') && JSON.stringify(models(left)) === JSON.stringify(models(right))
+      }
+      const sourceFor = (id) => {
+        const spec = manifestById.get(id)
+        const live = kernelSlotsById.get(id)
+        if (spec && live && !equivalent(spec, live)) return { conflict: true, spec, live }
+        return { source: spec || live || null }
+      }
+      for (const id of ids) {
+        const vm = vmBySlot.get(id)
+        if (vm?.managed === true || vm?.magpie_managed === true) continue
+        const selected = sourceFor(id)
+        if (selected.conflict) {
+          drift.push({ id, reason: 'manifest_kernel_mismatch' })
+          if (vm) patchVmRecord(projectRoot, vm.id, { schedulable: false, magpie_registry_status: 'drift', magpie_error: 'magpie_reconcile_failed' })
+          atomicWriteJson(path.join(projectRoot, 'vms', `${id}.magpie-drift.json`), { version: 1, at: new Date().toISOString(), operation: 'reconcile', slot_id: id, reason: 'manifest_kernel_mismatch', manifest: selected.spec, kernel: selected.live }, { mode: 0o600 })
+          continue
+        }
+        const source = selected.source
+        if (!source) continue
+        const provider = providerOf(source)
+        if (!provider || !modelMatches(provider, source.model) || !source.account) {
+          drift.push({ id, reason: 'invalid_source' })
+          if (vm) patchVmRecord(projectRoot, vm.id, { schedulable: false, magpie_registry_status: 'drift', magpie_error: 'magpie_reconcile_failed' })
+          continue
+        }
+        const vmId = vm?.id || id
+        const next = {
+          ...(vm || {}), id: vmId, name: vm?.name || source.name || id, runtime_type: runtimeOf(vm), kernel: 'magpie', ...osKernelField(vm), managed: false,
+          magpie_slot: id, magpie_provider: provider, magpie_backend: provider, magpie_account: source.account, magpie_model: source.model,
+          magpie_models: source.models || [source.model], magpie_source: manifestById.has(id) ? 'manifest' : 'kernel', magpie_manifest_rev: kernel.revision,
+          runtime: { ...vm?.runtime, type: runtimeOf(vm), worker_socket: magpie.worker_socket, kernel_socket: magpie.worker_socket, worker_token_file: magpie.worker_token_file },
+          status: vm?.status || 'stopped', schedulable: vm?.schedulable === true,
+        }
+        if (!vm || JSON.stringify(vm) !== JSON.stringify(next)) {
+          atomicWriteJson(path.join(projectRoot, 'vms', `${vmId}.json`), next, { mode: 0o600 })
+          repaired += 1
+        }
+      }
+      invalidateReadCache()
+      audit('slot.reconcile', { checked: ids.size, repaired, drift: drift.length })
+      return { ok: drift.length === 0, checked: ids.size, repaired, drift, revision: kernel.revision }
+    })
+  }
+
   async function action(id, actionName, body = {}) {
     const slotView = (await list()).slots.find((item) => item.id === id)
     if (!slotView) throw Object.assign(new Error(`slot ${id} not found`), { code: 'magpie_slot_unavailable', status: 404 })
@@ -529,7 +597,7 @@ export function createMagpieSlotsService({ projectRoot, config, createManaged, c
       if (typeof body.schedulable !== 'boolean') throw new Error('schedulable must be a boolean')
       return patchVmRecord(projectRoot, vm.id, { schedulable: body.schedulable })
     }
-    if (['start', 'stop', 'reset', 'enable', 'disable', 'concurrency', 'probe', 'recalibrate', 'login', 'park', 'reload'].includes(actionName)) {
+    if (['start', 'stop', 'reset', 'enable', 'disable', 'concurrency', 'version', 'probe', 'recalibrate', 'login', 'park', 'reload', 'rotate-web-key', 'rotate-gateway-key', 'rotate-admin-key'].includes(actionName)) {
       if (vm.managed === true || vm.magpie_managed === true) {
         if (typeof actionManaged !== 'function') throw unavailable('actionManaged')
         return actionManaged(vm, actionName, body)
@@ -644,9 +712,9 @@ export function createMagpieSlotsService({ projectRoot, config, createManaged, c
 
   function start() {
     if (timer) return stop
-    timer = setInterval(() => { discover().catch(() => {}) }, 60_000)
+    timer = setInterval(() => { reconcile().catch(() => {}) }, 60_000)
     timer.unref?.()
-    discover().catch(() => {})
+    reconcile().catch(() => {})
     return stop
   }
 
@@ -657,5 +725,5 @@ export function createMagpieSlotsService({ projectRoot, config, createManaged, c
 
   function setConfig(next) { magpie = next || {} }
 
-  return { list, discover, create, remove, action, repair, reload, syncLegacy, start, stop, setConfig }
+  return { list, discover, reconcile, create, remove, action, repair, reload, syncLegacy, start, stop, setConfig }
 }

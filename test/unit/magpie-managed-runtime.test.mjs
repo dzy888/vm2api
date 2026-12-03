@@ -6,16 +6,19 @@ import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import {
-  managedMagpieConfig, managedMagpiePaths, prepareManagedMagpie,
-  reloadManagedMagpie, validateManagedMagpiePayload, waitManagedMagpie,
+  currentManagedMagpieVersion, managedMagpieBackend, managedMagpieConfig, managedMagpiePaths, managedMagpieVersions, prepareManagedMagpie,
+  consumeManagedMagpieWebLoginToken, issueManagedMagpieWebLoginToken,
+  reloadManagedMagpie, reportManagedMagpieLoginEgress, rotateManagedMagpieKey, validateManagedMagpiePayload, waitManagedMagpie,
 } from '../../src/lib/vm/magpie-managed.mjs'
 import { isManagedMagpieVm } from '../../src/lib/vm/vm-kind.mjs'
+import { prepareMagpieIdentity } from '../../src/lib/vm/magpie-identity.mjs'
+import { fingerprintDir } from '../../src/lib/identity/slot-computer.mjs'
 import { materializeResolvedKernel } from '../../src/lib/vm/wrap-cli-runtime.mjs'
 import { seedFreshCliHome, buildRecreatedVmRecord } from '../../src/lib/vm/vm-recreate.mjs'
 import { writeKernelConfig } from '../../src/lib/transport/rust-kernel-supervisor.mjs'
 import { rustKernelPaths } from '../../src/lib/transport/rust-kernel-client.mjs'
 import { resolveHopEngine } from '../../src/lib/transport/kernel-router.mjs'
-import { buildKvmRunArgs, cleanupFailedManagedMagpieBoot, destroyVmRuntime, slotContainerCommand } from '../../src/lib/vm/vm-runtime.mjs'
+import { buildKvmRunArgs, cleanupFailedManagedMagpieBoot, computerDockerArgs, destroyVmRuntime, slotContainerCommand } from '../../src/lib/vm/vm-runtime.mjs'
 
 const managedVm = (runtime = 'docker') => ({
   id: 'magpie-managed-1', managed: true, kernel: 'magpie', os_kernel: 'ubuntu-24.04',
@@ -148,6 +151,130 @@ test('manifest 缺失、越界、错误版本和 AgY 摘要有明确错误码', 
   assert.equal(validateManagedMagpiePayload(root, vm).code, 'magpie_payload_missing')
 })
 
+test('旧 current store 布局保持可用且不 pin 到不存在的版本目录', (t) => {
+  const { root, vm } = fixture(t)
+  assert.equal(currentManagedMagpieVersion(root), null)
+  const payload = validateManagedMagpiePayload(root, vm)
+  assert.equal(payload.ok, true)
+  assert.equal(payload.version, 'current')
+  assert.equal(payload.agy_version, 'current')
+  prepareManagedMagpie(root, vm)
+  assert.equal(vm.magpie_version, undefined)
+  assert.equal(vm.magpie_agy_version, undefined)
+  assert.equal(managedMagpieConfig(vm).adapter_bin, '/opt/kin/store/magpie/current/bin/magpie-kernel')
+  assert.equal(managedMagpieConfig(vm).agy_bin, '/opt/kin/store/agy/current/agy')
+})
+
+test('版本固定的托管槽使用自己的 Magpie 和 AgY release，并在版本缺失时失败关闭', (t) => {
+  const { root, dir, agy, vm } = fixture(t)
+  const magpieRelease = path.join(root, 'store', 'magpie', '1.0.0')
+  const agyRelease = path.join(root, 'store', 'agy', '1.0.0')
+  fs.cpSync(dir, magpieRelease, { recursive: true })
+  fs.cpSync(agy, agyRelease, { recursive: true })
+  fs.writeFileSync(path.join(agyRelease, 'manifest.json'), JSON.stringify({ version: '1.0.0', agy_sha256: createHash('sha256').update('agy').digest('hex') }))
+  const pinned = { ...vm, magpie_version: '1.0.0', magpie_agy_version: '1.0.0' }
+  assert.equal(validateManagedMagpiePayload(root, pinned).ok, true)
+  assert.deepEqual(managedMagpieVersions(root), [{ version: '1.0.0', agy_version: 'current', current: false }])
+  const config = managedMagpieConfig(pinned)
+  assert.equal(config.adapter_bin, '/opt/kin/store/magpie/1.0.0/bin/magpie-kernel')
+  assert.equal(config.agy_bin, '/opt/kin/store/agy/1.0.0/agy')
+  fs.rmSync(magpieRelease, { recursive: true })
+  assert.equal(validateManagedMagpiePayload(root, pinned).code, 'magpie_store_version_missing')
+})
+
+test('Docker Magpie slots keep seeded hardware identity stable and mount per-slot proc views', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mp-identity-'))
+  fs.mkdirSync(path.join(root, 'vms'), { recursive: true })
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const records = [
+    { id: 'magpie-hw-a', machineId: '11111111111111111111111111111111', mac: '02:11:11:11:11:11', kernel: '6.8.0-57-generic' },
+    { id: 'magpie-hw-b', machineId: '22222222222222222222222222222222', mac: '02:22:22:22:22:22', kernel: '6.6.0-31-generic' },
+  ]
+  const observed = []
+  for (const record of records) {
+    const dir = fingerprintDir(root, record.id)
+    for (const subdir of ['system/etc', 'system/hardware', 'system/dmi/id']) fs.mkdirSync(path.join(dir, subdir), { recursive: true })
+    fs.writeFileSync(path.join(dir, 'system/etc/machine-id'), record.machineId)
+    fs.writeFileSync(path.join(dir, 'system/etc/hostname'), record.id)
+    fs.writeFileSync(path.join(dir, 'system/hardware/mac'), record.mac)
+    fs.writeFileSync(path.join(root, 'vms', `${record.id}.json`), JSON.stringify({ id: record.id }))
+    const vm = { id: record.id, runtime_type: 'docker', machine: { vcpus: 4 }, fingerprint: { guest_machine_id: record.machineId, guest_kernel_release: record.kernel } }
+    const computer = { dir, guest_machine_id: record.machineId, cpu_model_id: 'host-cpu', cpuid_vendor: 'GenuineIntel' }
+    const checked = prepareMagpieIdentity(root, vm, computer)
+    const identity = checked.identity
+    const dmi = path.join(dir, 'system/dmi/id')
+    const hardware = path.join(dir, 'system/hardware')
+    const values = {
+      boot_id: fs.readFileSync(path.join(hardware, 'boot_id'), 'utf8').trim(),
+      cpuinfo: fs.readFileSync(path.join(hardware, 'cpuinfo'), 'utf8'),
+      kernel_release: fs.readFileSync(path.join(hardware, 'kernel_release'), 'utf8').trim(),
+      product_uuid: fs.readFileSync(path.join(dmi, 'product_uuid'), 'utf8').trim(),
+      product_serial: fs.readFileSync(path.join(dmi, 'product_serial'), 'utf8').trim(),
+    }
+    assert.equal(checked.duplicates.length, 0)
+    const again = prepareMagpieIdentity(root, vm, computer)
+    assert.deepEqual(again.identity, identity)
+    assert.equal(again.duplicates.length, 0)
+    assert.deepEqual({
+      boot_id: fs.readFileSync(path.join(hardware, 'boot_id'), 'utf8').trim(),
+      product_uuid: fs.readFileSync(path.join(dmi, 'product_uuid'), 'utf8').trim(),
+      product_serial: fs.readFileSync(path.join(dmi, 'product_serial'), 'utf8').trim(),
+    }, { boot_id: values.boot_id, product_uuid: values.product_uuid, product_serial: values.product_serial })
+    observed.push({ ...values, vm, dir })
+  }
+  for (const field of ['boot_id', 'cpuinfo', 'kernel_release', 'product_uuid', 'product_serial']) {
+    assert.notEqual(observed[0][field], observed[1][field], `${field} must differ between slots`)
+  }
+  const mounts = computerDockerArgs({ dir: observed[0].dir, mac: '02:11:11:11:11:11', mountDmi: true })
+  assert.ok(mounts.some((arg) => arg.endsWith(':/proc/sys/kernel/random/boot_id:ro')))
+  assert.ok(mounts.some((arg) => arg.endsWith(':/proc/cpuinfo:ro')))
+  assert.ok(mounts.some((arg) => arg.endsWith(':/etc/kin-dmi:ro')))
+})
+
+test('managed Web login links are short-lived, scoped to one slot, and single-use', (t) => {
+  const vm = { ...managedVm(), runtime: { type: 'docker', magpie_web_port: 23456 } }
+  const url = issueManagedMagpieWebLoginToken('/project', vm, 1000)
+  assert.match(url, /^\/api\/panel\/magpie\/web-login\?token=[A-Za-z0-9_-]{43}$/)
+  const token = new URL(url, 'http://localhost').searchParams.get('token')
+  assert.deepEqual(consumeManagedMagpieWebLoginToken('/project', token, 2000), { id: vm.id, port: 23456 })
+  assert.equal(consumeManagedMagpieWebLoginToken('/project', token, 2000), null)
+  const expired = issueManagedMagpieWebLoginToken('/project', vm, 1000)
+  assert.equal(consumeManagedMagpieWebLoginToken('/project', new URL(expired, 'http://localhost').searchParams.get('token'), 61_001), null)
+  assert.equal(consumeManagedMagpieWebLoginToken('/other', new URL(issueManagedMagpieWebLoginToken('/project', vm), 'http://localhost').searchParams.get('token')), null)
+})
+
+test('managed gateway, admin, and web keys rotate independently and revoke outstanding login links', async (t) => {
+  const { root, vm } = fixture(t)
+  vm.runtime.magpie_web_port = 23456
+  const paths = prepareManagedMagpie(root, vm)
+  const files = { gateway: paths.key, admin: paths.adminKey, web: paths.webKey }
+  const values = Object.fromEntries(Object.entries(files).map(([key, file]) => [key, fs.readFileSync(file, 'utf8').trim()]))
+  const tokenUrl = issueManagedMagpieWebLoginToken(root, vm)
+  const token = new URL(tokenUrl, 'http://localhost').searchParams.get('token')
+
+  for (const kind of ['web', 'gateway', 'admin']) {
+    const result = await rotateManagedMagpieKey(root, vm, kind)
+    assert.deepEqual(result, { ok: true, rotated: true, key: kind })
+    const updated = Object.fromEntries(Object.entries(files).map(([key, file]) => [key, fs.readFileSync(file, 'utf8').trim()]))
+    for (const key of Object.keys(files)) assert.equal(updated[key] !== values[key], key === kind)
+    assert.equal(new Set(Object.values(updated)).size, 3)
+    values[kind] = updated[kind]
+  }
+  assert.equal(consumeManagedMagpieWebLoginToken(root, token), null)
+})
+
+test('failed managed key reload restores the old key and retries the previous runtime state', async (t) => {
+  const { root, vm } = fixture(t)
+  const paths = prepareManagedMagpie(root, vm)
+  const before = fs.readFileSync(paths.webKey, 'utf8')
+  let reloads = 0
+  await assert.rejects(rotateManagedMagpieKey(root, vm, 'web', {
+    reload: async () => (++reloads === 1 ? { ok: false, code: 'reload_failed', error: 'failed' } : { ok: true }),
+  }), { code: 'reload_failed' })
+  assert.equal(fs.readFileSync(paths.webKey, 'utf8'), before)
+  assert.equal(reloads, 2)
+})
+
 test('host 生成稳定 0600 密钥且拒绝槽目录中的密钥软链', (t) => {
   const { root, vm } = fixture(t)
   const paths = prepareManagedMagpie(root, vm)
@@ -205,7 +332,19 @@ test('配置兼容 magpie 子对象、backend/model/account 及 limits', () => {
   assert.equal(config.cli_bin, '/opt/kin/store/claude/current/claude')
   assert.equal(config.web_listen, '0.0.0.0:3431')
   assert.equal(managedMagpieConfig({ ...vm, magpie: { ...vm.magpie, web_listen: '' } }).web_listen, '')
-  assert.throws(() => managedMagpieConfig({ ...vm, magpie: { backend: 'claude', model: 'agy-cli/gemini' } }), /match the model prefix/)
+  assert.throws(() => managedMagpieConfig({ ...vm, magpie: { backend: 'claude', model: 'agy-cli/gemini' } }), {
+    code: 'magpie_backend_mismatch',
+    message: /match the model prefix/,
+  })
+})
+
+test('精简托管配置使用 backend 通配范围并保留各类默认队列参数', () => {
+  const config = managedMagpieConfig({ ...managedVm(), magpie_model: undefined, magpie: { backend: 'agy-cli' } })
+  assert.equal(config.model, 'agy-cli/gemini-4-flash')
+  assert.deepEqual(config.models, ['agy-cli/*'])
+  assert.deepEqual(config.limits, { max_concurrency: 2, max_rpm: 0, queue_limit: 16, queue_wait_seconds: 30, min_interval_ms: 250 })
+  const override = managedMagpieConfig({ ...managedVm(), magpie_queue_limit: 9, magpie_queue_wait_seconds: 12, magpie_min_interval_ms: 500 })
+  assert.deepEqual(override.limits, { max_concurrency: 2, max_rpm: 0, queue_limit: 9, queue_wait_seconds: 12, min_interval_ms: 500 })
 })
 
 test('健康等待通过标准 kernel.sock 并使用内部 token', async (t) => {
@@ -220,6 +359,23 @@ test('健康等待通过标准 kernel.sock 并使用内部 token', async (t) => 
   assert.equal((await waitManagedMagpie(paths, vm.id)).ok, true)
 })
 
+test('登录出口失败会向托管内核上报受认证的指标事件', async (t) => {
+  const { root, vm } = fixture(t)
+  const paths = prepareManagedMagpie(root, vm)
+  let body = ''
+  const server = http.createServer((req, res) => {
+    assert.equal(req.url, `/internal/v1/login-egress/${vm.id}`)
+    assert.equal(req.headers['x-kin-internal-token'], fs.readFileSync(paths.token, 'utf8').trim())
+    req.setEncoding('utf8')
+    req.on('data', (chunk) => { body += chunk })
+    req.on('end', () => { res.writeHead(204).end() })
+  })
+  await new Promise((resolve) => server.listen(paths.socket, resolve))
+  t.after(() => new Promise((resolve) => server.close(resolve)))
+  assert.equal(await reportManagedMagpieLoginEgress(root, vm, false), true)
+  assert.deepEqual(JSON.parse(body), { verified: false })
+})
+
 test('reload 复用标准运行时并回滚未确认的配置', async (t) => {
   const { root, vm } = fixture(t)
   prepareManagedMagpie(root, vm)
@@ -228,14 +384,51 @@ test('reload 复用标准运行时并回滚未确认的配置', async (t) => {
   await assert.rejects(reloadManagedMagpie(root, vm, {
     maxConcurrency: 9,
     getVm: () => vm,
-    patchVmRecord: (_root, _id, patch) => Object.assign(vm, patch),
+    patchVmRecord: (_root, _id, patch) => typeof patch === 'function' ? patch(vm) : Object.assign(vm, patch),
     reload: async () => (++calls === 1 ? { ok: false, code: 'reload_failed', error: 'failed' } : { ok: true }),
   }), { code: 'reload_failed' })
   assert.equal(calls, 2)
-  assert.equal(vm.magpie_max_concurrency, previous.magpie_max_concurrency ?? null)
+  assert.equal(vm.magpie_max_concurrency, previous.magpie_max_concurrency)
   const config = JSON.parse(fs.readFileSync(managedMagpiePaths(root, vm.id).config, 'utf8'))
   assert.equal(config.magpie.limits.max_concurrency, 2)
   assert.equal(config.magpie.limits.max_rpm, 0)
+})
+
+test('托管版本可单槽切换并在重载失败时恢复原版本', async (t) => {
+  const { root, dir, vm } = fixture(t)
+  for (const version of ['1.0.0', '2.0.0']) {
+    const release = path.join(root, 'store', 'magpie', version)
+    fs.cpSync(dir, release, { recursive: true })
+    const manifestPath = path.join(release, 'manifest.json')
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'))
+    manifest.version = version
+    fs.writeFileSync(manifestPath, JSON.stringify(manifest))
+  }
+  const paths = prepareManagedMagpie(root, vm)
+  const server = http.createServer((_req, res) => res.end(JSON.stringify({ ok: true, ready: true })))
+  await new Promise((resolve) => server.listen(paths.socket, resolve))
+  t.after(() => new Promise((resolve) => server.close(resolve)))
+  const record = structuredClone(vm)
+  const patchVmRecordForTest = (_root, _id, patch) => typeof patch === 'function' ? patch(record) : Object.assign(record, patch)
+  const switched = await reloadManagedMagpie(root, vm, {
+    magpieVersion: '1.0.0',
+    getVm: () => record,
+    patchVmRecord: patchVmRecordForTest,
+    reload: async () => ({ ok: true }),
+  })
+  assert.equal(switched.magpie_version, '1.0.0')
+  assert.equal(record.magpie_version, '1.0.0')
+  assert.match(fs.readFileSync(path.join(root, 'vms', vm.id, 'cli-home', '.kin', 'kin-kernel'), 'utf8'), /magpie\/1\.0\.0\/bin\/magpie-kernel/)
+
+  let reloads = 0
+  await assert.rejects(reloadManagedMagpie(root, vm, {
+    magpieVersion: '2.0.0',
+    getVm: () => record,
+    patchVmRecord: patchVmRecordForTest,
+    reload: async () => (++reloads === 1 ? { ok: false, code: 'reload_failed', error: 'failed' } : { ok: true }),
+  }), { code: 'reload_failed' })
+  assert.equal(record.magpie_version, '1.0.0')
+  assert.match(fs.readFileSync(path.join(root, 'vms', vm.id, 'cli-home', '.kin', 'kin-kernel'), 'utf8'), /magpie\/1\.0\.0\/bin\/magpie-kernel/)
 })
 
 test('托管配置使用每槽模型范围和全局调度值', () => {

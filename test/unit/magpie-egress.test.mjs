@@ -16,7 +16,7 @@ import {
   probeManagedMagpieEgress,
 } from '../../src/lib/vm/magpie-egress.mjs'
 import { startMagpieEgressMonitor, tickMagpieEgressMonitor } from '../../src/lib/vm/magpie-egress-monitor.mjs'
-import { bindVmProxy, getVm, patchVmRecord } from '../../src/lib/vm/vm-registry.mjs'
+import { bindVmProxy, getVm, patchVmRecord, recordManagedMagpieLoginEgress } from '../../src/lib/vm/vm-registry.mjs'
 import { withVmLock } from '../../src/lib/vm/vm-file.mjs'
 
 function fixture(t) {
@@ -91,6 +91,22 @@ test('guest mismatch returns 503, clears the prior verification and rejects infe
   assert.equal(current().magpie_account_verified, false)
   assert.equal(current().egress_verified, false)
   assert.equal(managedMagpieTurnEgress(project, current()).ok, false)
+})
+
+test('login egress must match the calibrated inference exit before it is recorded', async (t) => {
+  const { project, vm, state, current } = fixture(t)
+  assert.equal((await probeManagedMagpieEgress(project, vm)).ok, true)
+  const mismatch = recordManagedMagpieLoginEgress(project, current(), { loginIp: '203.0.113.8' })
+  assert.equal(mismatch.code, 'magpie_login_egress_mismatch')
+  assert.equal(current().schedulable, false)
+  assert.equal(current().magpie_login_egress_mismatch, true)
+
+  patchVmRecord(project, vm.id, { schedulable: true })
+  const matched = recordManagedMagpieLoginEgress(project, current(), { loginIp: state.guestIp, loginGeo: { country: 'JP' } })
+  assert.equal(matched.ok, true)
+  assert.equal(current().login_egress_ip, state.guestIp)
+  assert.equal(current().login_egress_geo.country, 'JP')
+  assert.equal(current().magpie_login_egress_mismatch, undefined)
 })
 
 test('same-id edit blocks the previous calibration and explicit rebinding forces the new timezone', async (t) => {

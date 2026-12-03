@@ -43,6 +43,37 @@ test('aggregates manifest and kernel slots and reports provider/source drift', a
   assert.equal(result.slots[0].status, 'drift')
 })
 
+test('reconcile imports consistent kernel inventory into missing VM records', async (t) => {
+  const live = slot('kernel-only', 'agy-cli', { models: ['agy-cli/*'] })
+  const { projectRoot, service } = fixture(t, { kernelSlots: [live] })
+  const result = await service.reconcile()
+  assert.deepEqual({ ok: result.ok, checked: result.checked, repaired: result.repaired, drift: result.drift }, { ok: true, checked: 1, repaired: 1, drift: [] })
+  const imported = JSON.parse(fs.readFileSync(path.join(projectRoot, 'vms', 'kernel-only.json'), 'utf8'))
+  assert.equal(imported.magpie_backend, 'agy-cli')
+  assert.equal(imported.magpie_account, live.account)
+  assert.equal(imported.schedulable, false)
+  const inode = fs.statSync(path.join(projectRoot, 'vms', 'kernel-only.json')).ino
+  assert.equal((await service.reconcile()).repaired, 0)
+  assert.equal(fs.statSync(path.join(projectRoot, 'vms', 'kernel-only.json')).ino, inode)
+})
+
+test('reconcile preserves conflicting source data and records fail-closed drift', async (t) => {
+  const manifest = slot('conflicted')
+  const kernel = { ...manifest, account: 'other@example.test' }
+  const { projectRoot, service } = fixture(t, {
+    manifestSlots: { conflicted: (({ id, ...rest }) => rest)(manifest) },
+    kernelSlots: [kernel],
+    vms: [{ id: 'conflicted', magpie_slot: 'conflicted', magpie_backend: 'claude', magpie_model: manifest.model, magpie_account: manifest.account, status: 'running', schedulable: true }],
+  })
+  const result = await service.reconcile()
+  assert.equal(result.ok, false)
+  assert.deepEqual(result.drift, [{ id: 'conflicted', reason: 'manifest_kernel_mismatch' }])
+  const vm = JSON.parse(fs.readFileSync(path.join(projectRoot, 'vms', 'conflicted.json'), 'utf8'))
+  assert.equal(vm.schedulable, false)
+  assert.equal(vm.magpie_account, manifest.account)
+  assert.equal(fs.existsSync(path.join(projectRoot, 'vms', 'conflicted.magpie-drift.json')), true)
+})
+
 test('managed login is available before account verification when its Web port is ready', async (t) => {
   const { service } = fixture(t, {
     vms: [{ id: 'managed-vm', magpie_slot: 'managed-slot', magpie_backend: 'claude', magpie_model: 'claude/sonnet', magpie_account: 'managed@example.test', managed: true, status: 'running', runtime: { magpie_web_port: 12345 }, magpie_account_verified: false }],
@@ -144,7 +175,13 @@ test('external create probes eligibility and reports pending enable until all ga
 
 test('create validates provider model and rejects duplicate accounts', async (t) => {
   const { service, calls } = fixture(t, { manifestSlots: { existing: (({ id, ...rest }) => rest)(slot('existing')) } })
-  await assert.rejects(service.create({ id: 'bad-model', mode: 'external', provider: 'claude', model: 'agy-cli/coder', account: 'x@test' }), /model must/)
+  await assert.rejects(service.create({ id: 'bad-model', mode: 'external', provider: 'claude', model: 'agy-cli/coder', account: 'x@test' }), {
+    code: 'magpie_backend_mismatch',
+    message: /model must/,
+  })
+  await assert.rejects(service.create({ id: 'bad-backend', mode: 'managed', provider: 'unknown', account: 'x@test' }), {
+    code: 'magpie_backend_mismatch',
+  })
   await assert.rejects(service.create({ id: 'duplicate', mode: 'external', provider: 'claude', model: 'claude/sonnet', account: 'existing@example.test' }), /duplicate account/)
   assert.equal(calls.length, 0)
 })

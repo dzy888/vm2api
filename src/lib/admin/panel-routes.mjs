@@ -239,6 +239,7 @@ import {
   persistVmTimezone,
   parseSubscriptionExpiresAt,
 } from '../vm/vm-registry.mjs'
+import { currentManagedMagpieVersion } from '../vm/magpie-managed.mjs'
 import {
   HOLD_MAINTENANCE,
   HOLD_PROXY,
@@ -252,7 +253,13 @@ import { validTimezone } from '../core/timezone.mjs'
 import { stampVmKind, isCodexVm, isManagedMagpieVm } from '../vm/vm-kind.mjs'
 import { checkMagpieIdentity, managedMagpieIdentityMatrix, prepareMagpieIdentity } from '../vm/magpie-identity.mjs'
 import { magpieEgressReady, magpieProxyFingerprint, probeManagedMagpieEgress } from '../vm/magpie-egress.mjs'
-import { managedMagpiePaths, readManagedMagpieWebURL } from '../vm/magpie-managed.mjs'
+import {
+  consumeManagedMagpieWebLoginToken,
+  managedMagpieWebCookieName,
+  managedMagpiePaths,
+  readManagedMagpieWebKey,
+  readManagedMagpieWebURL,
+} from '../vm/magpie-managed.mjs'
 import { parseAllowedModelsPatch } from '../pool/slot-model-gate.mjs'
 import { parseScheduleLevelInput, manualScheduleLevelOf } from '../pool/credential-weight.mjs'
 import { parseActiveHoursInput } from '../pool/active-hours.mjs'
@@ -2567,13 +2574,19 @@ export function createPanelHandler(ctx) {
         error: { code: 'invalid_magpie_slot', message: `托管槽需要 magpie_account 和 ${magpieModelPrefix}/ 模型` },
       } })
     }
-    if (managedMagpieCreate && (nodeId || codexCreate || selectedCrag || body.placement === 'auto')) {
+    if (managedMagpieCreate && nodeId) {
+      throw Object.assign(new Error('托管 Magpie 目前仅支持本机节点'), { status: 400, body: {
+        ok: false,
+        error: { code: 'managed_magpie_local_only', message: '托管 Magpie 目前仅支持本机节点，请清除远程节点选择后重试' },
+      } })
+    }
+    if (managedMagpieCreate && (codexCreate || selectedCrag || body.placement === 'auto')) {
       throw Object.assign(new Error({
         ok: false,
-        error: { code: 'magpie_placement_unsupported', message: '托管 Magpie 槽需要显式本机放置' },
+          error: { code: 'magpie_placement_unsupported', message: '托管 Magpie 槽不能使用自动放置或 CRAG 内核' },
       }.error?.message || 'VM 创建失败'), { status: 400, body: {
         ok: false,
-        error: { code: 'magpie_placement_unsupported', message: '托管 Magpie 槽需要显式本机放置' },
+          error: { code: 'magpie_placement_unsupported', message: '托管 Magpie 槽不能使用自动放置或 CRAG 内核' },
       } })
     }
     let runtime
@@ -2923,6 +2936,7 @@ export function createPanelHandler(ctx) {
             magpie_model: magpieModel,
             magpie_models: magpieModels,
             magpie: { backend: magpieBackend, model: magpieModel, models: magpieModels, account: magpieAccount, limits: magpieLimits },
+            ...(managedMagpieCreate ? { magpie_version: body.magpie_version || currentManagedMagpieVersion(cfg.paths.project) || undefined } : {}),
             email: magpieAccount,
             account_uuid: `magpie:${magpieAccount.toLowerCase()}`,
             claude: { account_uuid: `magpie:${magpieAccount.toLowerCase()}` },
@@ -3092,7 +3106,7 @@ export function createPanelHandler(ctx) {
         }
         const { duplicates } = checkMagpieIdentity(cfg.paths.project, vm)
         if (duplicates.length)
-          return { code: 'magpie_identity_conflict', message: '托管槽设备身份重复', duplicates }
+          return { code: 'magpie_identity_duplicate', message: '托管槽设备身份重复', duplicates }
         const row = proxyPool.snapshot().proxies.find((proxy) => proxy.id === pickedProxyId)
         const bindings = Array.isArray(row?.bound_vm_ids) ? row.bound_vm_ids : row?.bound_vm_id ? [row.bound_vm_id] : []
         if (!row || bindings.length || isLocalEgressProxy(row) || row.kind === 'local' || row.kind === 'http' || proxyScheme(row.scheme) !== 'socks5') return { code: 'proxy_unavailable', message: '出口不是可用的独立 SOCKS5 出口' }
@@ -3262,6 +3276,42 @@ export function createPanelHandler(ctx) {
   async function handlePanelInner(req, res, url) {
     const p = url.pathname
     if (!p.startsWith('/admin') && !p.startsWith('/api/panel')) return false
+
+    if (p === '/api/panel/magpie/web-login' && req.method === 'GET') {
+      const token = consumeManagedMagpieWebLoginToken(cfg.paths.project, url.searchParams.get('token'))
+      const vm = token ? getVm(cfg.paths.project, token.id) : null
+      if (!token || !isManagedMagpieVm(vm) || vm.status !== 'running' || vm.runtime?.magpie_web_port !== token.port || !magpieEgressReady(vm)) {
+        res.setHeader?.('Cache-Control', 'no-store')
+        res.setHeader?.('Referrer-Policy', 'no-referrer')
+        return json(res, 410, { ok: false, error: { code: 'magpie_web_login_token_expired', message: 'Magpie 登录链接已过期或已使用，请重新获取' } })
+      }
+      const host = String(req.headers?.host || '').trim()
+      const forwardedProto = String(req.headers?.['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase()
+      const secure = Boolean(req.socket?.encrypted) || forwardedProto === 'https'
+      let target
+      try {
+        target = new URL(`${secure ? 'https' : 'http'}://${host}`)
+        if (target.username || target.password || target.hostname === '') throw new Error('invalid host')
+        target.port = String(token.port)
+        target.pathname = '/'
+        target.search = ''
+        target.hash = ''
+      } catch {
+        return json(res, 400, { ok: false, error: { code: 'magpie_web_login_host_invalid', message: '无法确定 Magpie 登录地址' } })
+      }
+      let secret
+      try { secret = readManagedMagpieWebKey(cfg.paths.project, vm) } catch {
+        return json(res, 503, { ok: false, error: { code: 'magpie_web_key_unavailable', message: 'Magpie Web key 不可用' } })
+      }
+      const cookie = `${managedMagpieWebCookieName(vm)}=${encodeURIComponent(secret)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=28800${secure ? '; Secure' : ''}; Priority=High`
+      res.setHeader?.('Cache-Control', 'no-store')
+      res.setHeader?.('Referrer-Policy', 'no-referrer')
+      res.setHeader?.('Set-Cookie', cookie)
+      res.setHeader?.('Location', target.toString())
+      res.writeHead?.(303)
+      res.end?.()
+      return true
+    }
 
     if (p.startsWith('/admin')) {
       if (!requireAuth(req, res)) return true
@@ -3632,7 +3682,7 @@ export function createPanelHandler(ctx) {
           }).body,
         )
       }
-      const unifiedMagpieRoute = /^\/api\/panel\/magpie\/slots(?:\/([^/]+)(?:\/(probe|reload|recalibrate|repair|login|schedulable|start|stop|reset|disable|enable|concurrency))?)?$/.exec(p)
+      const unifiedMagpieRoute = /^\/api\/panel\/magpie\/slots(?:\/([^/]+)(?:\/(probe|reload|recalibrate|repair|reconcile|login|schedulable|start|stop|reset|disable|enable|concurrency|version|rotate-web-key|rotate-gateway-key|rotate-admin-key))?)?$/.exec(p)
       if (unifiedMagpieRoute && panelIdentity(req).role !== 'admin') {
         return json(res, 403, { ok: false, error: { code: 'forbidden', message: '只有管理员可以管理 Magpie 槽位' } })
       }
@@ -3648,6 +3698,10 @@ export function createPanelHandler(ctx) {
         const service = ctx.getMagpieSlotsService?.() || ctx.magpieSlotsService
         if (!service) return json(res, 503, { ok: false, error: { code: 'magpie_service_unavailable', message: 'Magpie 槽位服务不可用' } })
         const [, slotId, action] = unifiedMagpieRoute
+        if (req.method === 'POST' && slotId === 'reconcile' && !action) {
+          try { return json(res, 200, panel.ok(await service.reconcile())) }
+          catch (error) { return json(res, Number(error?.status) || 409, { ok: false, error: { code: error?.code || 'magpie_reconcile_failed', message: error?.message || String(error) } }) }
+        }
         if (req.method === 'GET' && !slotId) {
           const result = await service.list({ refresh: url.searchParams.get('refresh') === '1' })
           return json(res, 200, panel.ok(result))
@@ -3667,7 +3721,8 @@ export function createPanelHandler(ctx) {
           try {
             if (selectedAction === 'remove' || selectedAction === 'delete') return json(res, 200, panel.ok(await service.remove(slotId)))
             if (selectedAction === 'repair') return json(res, 200, panel.ok(await service.repair(slotId)))
-            if (['reload', 'probe', 'recalibrate', 'login', 'schedulable'].includes(selectedAction)) return json(res, 200, panel.ok(await service.action(slotId, selectedAction, body)))
+            if (selectedAction === 'reconcile') return json(res, 200, panel.ok(await service.reconcile()))
+            if (['reload', 'probe', 'recalibrate', 'login', 'schedulable', 'version', 'rotate-web-key', 'rotate-gateway-key', 'rotate-admin-key'].includes(selectedAction)) return json(res, 200, panel.ok(await service.action(slotId, selectedAction, body)))
             if (selectedAction === 'start' || selectedAction === 'stop') {
               const vm = listVms(cfg.paths.project).map((item) => getVm(cfg.paths.project, item.id) || item).find((item) => item.magpie_slot === slotId)
               if (!vm) return json(res, 404, { ok: false, error: { code: 'vm_not_found', message: '槽位不存在' } })
@@ -7427,10 +7482,10 @@ export function createPanelHandler(ctx) {
             const { duplicates } = checkMagpieIdentity(cfg.paths.project, vm)
             if (duplicates.length) {
               recordManagedMagpieVerification(cfg.paths.project, vm, false)
-              notifySchedulerConfigChanged('magpie_identity_conflict')
+              notifySchedulerConfigChanged('magpie_identity_duplicate')
               return json(res, 409, {
                 ok: false,
-                error: { code: 'magpie_identity_conflict', message: '托管槽设备身份重复', duplicates },
+                error: { code: 'magpie_identity_duplicate', message: '托管槽设备身份重复', duplicates },
               })
             }
             const egress = await probeManagedMagpieEgress(cfg.paths.project, vm)
@@ -9194,8 +9249,7 @@ export function createPanelHandler(ctx) {
         const openaiPolicy = normalizeOpenAIQuotaPolicy(ctx.routingConfig?.codex?.quota)
         const explicitConcurrency =
           Object.prototype.hasOwnProperty.call(body, 'max_concurrency') ||
-      Object.prototype.hasOwnProperty.call(body, 'maxConcurrency') ||
-      (magpieCreate && Object.prototype.hasOwnProperty.call(body, 'concurrency'))
+          Object.prototype.hasOwnProperty.call(body, 'maxConcurrency')
         const explicitRpm =
           Object.prototype.hasOwnProperty.call(body, 'max_rpm') ||
           Object.prototype.hasOwnProperty.call(body, 'maxRpm') ||
@@ -9205,14 +9259,7 @@ export function createPanelHandler(ctx) {
           Object.prototype.hasOwnProperty.call(body, snake) ? body[snake] : body[camel]
         const hasField = (snake, camel) =>
           Object.prototype.hasOwnProperty.call(body, snake) || Object.prototype.hasOwnProperty.call(body, camel)
-    const rawConcurrency =
-      Object.prototype.hasOwnProperty.call(body, 'max_concurrency')
-        ? body.max_concurrency
-        : Object.prototype.hasOwnProperty.call(body, 'maxConcurrency')
-          ? body.maxConcurrency
-          : magpieCreate
-            ? body.concurrency
-            : undefined
+    const rawConcurrency = readField('max_concurrency', 'maxConcurrency')
         const rawRpm = Object.prototype.hasOwnProperty.call(body, 'max_rpm')
           ? body.max_rpm
           : Object.prototype.hasOwnProperty.call(body, 'maxRpm')

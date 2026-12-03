@@ -7,6 +7,7 @@ import { runtimeFileOwner } from '../oauth/oauth-credentials.mjs'
 import { invalidateReadCache, withVmLock } from './vm-file.mjs'
 
 const GUEST_STORE = '/opt/kin/store'
+const webLoginTokens = new Map()
 
 function failure(code, message) {
   return Object.assign(new Error(message), { code })
@@ -39,6 +40,49 @@ export function managedKvmMagpieArtifactDir(projectRoot) {
   return path.join(managedKvmMagpieSharedStoreRoot(projectRoot), 'magpie', 'current')
 }
 
+export function managedMagpieVersion(vm = {}) {
+  const version = vm.magpie_version ?? vm.magpie?.version ?? ''
+  return String(version || '').trim()
+}
+
+export function currentManagedMagpieVersion(projectRoot) {
+  try {
+    const store = fs.realpathSync(managedKvmMagpieSharedStoreRoot(projectRoot))
+    const magpieRoot = path.join(store, 'magpie')
+    const current = fs.realpathSync(path.join(magpieRoot, 'current'))
+    const manifest = JSON.parse(fs.readFileSync(path.join(current, 'manifest.json'), 'utf8'))
+    const version = typeof manifest.version === 'string' ? manifest.version.trim() : ''
+    return path.dirname(current) === magpieRoot && path.basename(current) === version ? version : null
+  } catch {
+    return null
+  }
+}
+
+export function managedMagpieVersions(projectRoot) {
+  try {
+    const store = fs.realpathSync(managedKvmMagpieSharedStoreRoot(projectRoot))
+    const root = path.join(store, 'magpie')
+    const current = currentManagedMagpieVersion(projectRoot)
+    return fs.readdirSync(root, { withFileTypes: true })
+      .filter((entry) => entry.isDirectory() && /^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?$/.test(entry.name))
+      .map((entry) => {
+        const payload = validateManagedMagpiePayload(projectRoot, { managed: true, magpie_version: entry.name })
+        return payload.ok ? { version: entry.name, agy_version: payload.agy_version, current: entry.name === current } : null
+      })
+      .filter(Boolean)
+      .sort((left, right) => right.version.localeCompare(left.version, undefined, { numeric: true }))
+  } catch {
+    return []
+  }
+}
+
+function releaseName(version) {
+  const value = String(version || 'current').trim()
+  if (value === 'current') return value
+  if (!/^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?$/.test(value)) throw failure('magpie_store_version_missing', `Invalid Magpie store version: ${value}`)
+  return value
+}
+
 function contained(root, file) {
   const relative = path.relative(root, file)
   return relative !== '' && relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative)
@@ -65,9 +109,11 @@ function digest(file) {
   })
 }
 
-function releaseManifest(store, name) {
-  const root = fs.realpathSync(path.join(store, name, 'current'))
-  if (!contained(store, root)) throw failure('magpie_payload_path_escape', `${name}/current escapes shared store`)
+function releaseManifest(store, name, version = 'current') {
+  const selected = releaseName(version)
+  const releasePath = path.join(store, name, selected)
+  const root = fs.realpathSync(releasePath)
+  if (!contained(store, root)) throw failure('magpie_payload_path_escape', `${name}/${selected} escapes shared store`)
   const manifest = withPrivateFile(payloadFile(store, root, 'manifest.json'), (fd) => {
     if (fs.fstatSync(fd).size > 1024 * 1024) throw failure('magpie_manifest_invalid', 'Manifest exceeds 1 MiB')
     return JSON.parse(fs.readFileSync(fd, 'utf8'))
@@ -75,7 +121,12 @@ function releaseManifest(store, name) {
   if (!manifest || Array.isArray(manifest) || typeof manifest.version !== 'string' || !manifest.version.trim()) {
     throw failure('magpie_manifest_invalid', `${name} manifest requires a nonempty version`)
   }
-  return { root, manifest }
+  if (selected !== 'current' && manifest.version.trim() !== selected) {
+    throw failure('magpie_store_version_missing', `${name} release manifest version does not match ${selected}`)
+  }
+  const manifestVersion = manifest.version.trim()
+  const releaseVersion = selected === 'current' && path.basename(root) !== manifestVersion ? 'current' : manifestVersion
+  return { root, manifest, version: releaseVersion, selected }
 }
 
 function verifyDigest(file, expected, label) {
@@ -86,7 +137,7 @@ function verifyDigest(file, expected, label) {
 export function validateManagedMagpiePayload(projectRoot, vm = {}) {
   try {
     const store = fs.realpathSync(managedKvmMagpieSharedStoreRoot(projectRoot))
-    const { root, manifest } = releaseManifest(store, 'magpie')
+    const { root, manifest, version } = releaseManifest(store, 'magpie', managedMagpieVersion(vm) || 'current')
     if (!/^\d+\.\d+\.\d+$/.test(manifest.claude_version || '')) throw failure('magpie_manifest_invalid', 'Missing/invalid claude_version')
     const files = {
       kernel: payloadFile(store, root, 'bin/magpie-kernel', { executable: true }),
@@ -119,14 +170,15 @@ export function validateManagedMagpiePayload(projectRoot, vm = {}) {
       if (path.isAbsolute(name) || name.split(/[\\/]/).includes('..')) throw failure('magpie_manifest_invalid', `Invalid digest path: ${name}`)
       verifyDigest(payloadFile(store, name === 'claude/current/claude' ? store : root, name), expected, name)
     }
-    const release = releaseManifest(store, 'agy')
+    const agyVersion = vm.magpie_agy_version || vm.magpie?.agy_version || manifest.agy_version || 'current'
+    const release = releaseManifest(store, 'agy', agyVersion)
     const agy = payloadFile(store, release.root, 'agy', { executable: true })
     verifyDigest(agy, manifest.agy_sha256, 'magpie manifest agy_sha256')
     verifyDigest(agy, release.manifest.agy_sha256, 'agy manifest agy_sha256')
     managedMagpieBackend(vm)
-    return { ok: true, store, root, manifest, files, agy }
+    return { ok: true, store, root, manifest, files, agy, version, agy_version: release.version }
   } catch (error) {
-    return { ok: false, code: error.code === 'ENOENT' ? 'magpie_payload_missing' : error.code?.startsWith('magpie_') ? error.code : 'magpie_manifest_invalid', error: error.message }
+    return { ok: false, code: error.code === 'ENOENT' ? (managedMagpieVersion(vm) ? 'magpie_store_version_missing' : 'magpie_payload_missing') : error.code?.startsWith('magpie_') ? error.code : 'magpie_manifest_invalid', error: error.message }
   }
 }
 
@@ -147,12 +199,98 @@ export function managedMagpiePaths(projectRoot, id) {
   }
 }
 
+export function issueManagedMagpieWebLoginToken(projectRoot, vm, now = Date.now()) {
+  const port = vm.runtime?.magpie_web_port
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return null
+  for (const [token, value] of webLoginTokens) if (value.expiresAt <= now) webLoginTokens.delete(token)
+  const token = randomBytes(32).toString('base64url')
+  webLoginTokens.set(token, { projectRoot: path.resolve(projectRoot), id: vm.id, port, expiresAt: now + 60_000 })
+  return `/api/panel/magpie/web-login?token=${token}`
+}
+
+export function consumeManagedMagpieWebLoginToken(projectRoot, token, now = Date.now()) {
+  const value = webLoginTokens.get(String(token || ''))
+  if (!value) return null
+  webLoginTokens.delete(String(token))
+  if (value.expiresAt <= now || value.projectRoot !== path.resolve(projectRoot)) return null
+  return { id: value.id, port: value.port }
+}
+
+function invalidateManagedMagpieWebLoginTokens(projectRoot, id) {
+  const root = path.resolve(projectRoot)
+  for (const [token, value] of webLoginTokens) {
+    if (value.projectRoot === root && value.id === id) webLoginTokens.delete(token)
+  }
+}
+
+export function readManagedMagpieWebKey(projectRoot, vm) {
+  return readSecret(managedMagpiePaths(projectRoot, vm.id).webKey)
+}
+
+function replaceManagedMagpieSecret(file, value, vm, options) {
+  const temp = path.join(path.dirname(file), `.${path.basename(file)}.${randomBytes(8).toString('hex')}.tmp`)
+  const { uid, gid } = { ...runtimeFileOwner(vm), ...options }
+  try {
+    fs.writeFileSync(temp, `${value}\n`, { mode: 0o600, flag: 'wx' })
+    fs.chmodSync(temp, 0o600)
+    if (process.getuid?.() === 0) fs.chownSync(temp, uid, gid)
+    fs.renameSync(temp, file)
+  } finally {
+    fs.rmSync(temp, { force: true })
+  }
+}
+
+export async function rotateManagedMagpieKey(projectRoot, vm, kind, options = {}) {
+  if (!vm?.id || !(vm.managed === true || vm.magpie_managed === true)) throw failure('magpie_web_key_unavailable', 'Managed Magpie Web key is unavailable')
+  const field = { gateway: 'key', admin: 'adminKey', web: 'webKey' }[kind]
+  if (!field) throw failure('magpie_key_kind_invalid', 'Managed Magpie key type is invalid')
+  return withVmLock(`managed-magpie-key:${projectRoot}:${vm.id}:${kind}`, async () => {
+    const file = managedMagpiePaths(projectRoot, vm.id)[field]
+    const previous = readSecret(file)
+    const next = randomBytes(32).toString('hex')
+    try {
+      replaceManagedMagpieSecret(file, next, vm, options)
+      invalidateManagedMagpieWebLoginTokens(projectRoot, vm.id)
+      if (typeof options.reload === 'function') {
+        const result = await options.reload()
+        if (result?.ok === false) throw failure(result.code || `magpie_${kind}_key_reload_failed`, result.error || 'Magpie key reload failed')
+      }
+    } catch (error) {
+      try {
+        replaceManagedMagpieSecret(file, previous, vm, options)
+        invalidateManagedMagpieWebLoginTokens(projectRoot, vm.id)
+        if (typeof options.reload === 'function') {
+          const restored = await options.reload()
+          if (restored?.ok === false) throw failure(restored.code || 'managed_magpie_key_rollback_failed', restored.error || 'Magpie key rollback failed')
+        }
+      } catch (rollbackError) {
+        error.rollbackError = rollbackError
+        error.code = 'managed_magpie_key_rollback_failed'
+        try { options.onRollbackFailure?.(rollbackError) } catch {}
+      }
+      throw error
+    }
+    return { ok: true, rotated: true, key: kind }
+  })
+}
+
+export function rotateManagedMagpieWebKey(projectRoot, vm, options = {}) {
+  return rotateManagedMagpieKey(projectRoot, vm, 'web', options)
+}
+
+export function managedMagpieWebCookieName(vm) {
+  const listen = String(vm.magpie?.web_listen || '0.0.0.0:3431')
+  const port = Number(listen.slice(listen.lastIndexOf(':') + 1))
+  if (!Number.isInteger(port) || port < 1 || port > 65535) throw failure('magpie_web_listen_invalid', 'Managed Magpie Web listen port is invalid')
+  return `magpie_web_${port}`
+}
+
 export function managedMagpieBackend(vm) {
   const model = vm.magpie?.model ?? vm.magpie_model ?? ''
   const prefix = String(model).split('/', 1)[0]
   const backend = String(vm.magpie?.backend || vm.magpie_backend || vm.magpie_provider || prefix || 'claude').trim()
   if (!['claude', 'agy-cli'].includes(backend)) throw failure('magpie_backend_invalid', 'Managed Magpie backend must be claude or agy-cli')
-  if (prefix && prefix !== backend) throw failure('magpie_backend_invalid', 'Managed Magpie backend must match the model prefix')
+  if (prefix && prefix !== backend) throw failure('magpie_backend_mismatch', 'Managed Magpie backend must match the model prefix')
   return backend
 }
 
@@ -160,18 +298,24 @@ export function managedMagpieConfig(vm) {
   const supplied = vm.magpie || {}
   const backend = managedMagpieBackend(vm)
   const model = supplied.model ?? vm.magpie_model ?? (backend === 'agy-cli' ? 'agy-cli/gemini-4-flash' : 'claude/claude-sonnet-5-5')
-  const models = supplied.models ?? vm.magpie_models ?? [model]
+  const models = supplied.models ?? vm.magpie_models ?? ((supplied.model != null || vm.magpie_model != null) ? [model] : [`${backend}/*`])
+  const magpieRelease = managedMagpieVersion(vm) ? `${GUEST_STORE}/magpie/${managedMagpieVersion(vm)}` : `${GUEST_STORE}/magpie/current`
+  const agyRelease = vm.magpie_agy_version || vm.magpie?.agy_version
+    ? `${GUEST_STORE}/agy/${vm.magpie_agy_version || vm.magpie?.agy_version}`
+    : `${GUEST_STORE}/agy/current`
+  const suppliedLimits = supplied.limits || {}
   return {
     ...supplied,
     backend,
+    store_version: vm.magpie_store_version || managedMagpieVersion(vm) || 'current',
     model,
     models,
     account: supplied.account ?? vm.magpie_account,
     store_root: GUEST_STORE,
-    adapter_bin: `${GUEST_STORE}/magpie/current/bin/magpie-kernel`,
-    magpie_bin: `${GUEST_STORE}/magpie/current/magpie`,
+    adapter_bin: `${magpieRelease}/bin/magpie-kernel`,
+    magpie_bin: `${magpieRelease}/magpie`,
     cli_bin: supplied.cli_bin || `${GUEST_STORE}/claude/current/claude`,
-    agy_bin: `${GUEST_STORE}/agy/current/agy`,
+    agy_bin: `${agyRelease}/agy`,
     // Managed slots run in a dedicated container or guest: bind the container
     // interface so the published loopback port (Docker) and QEMU hostfwd (KVM)
     // can reach it. A loopback-only listener would be unreachable through the
@@ -183,10 +327,10 @@ export function managedMagpieConfig(vm) {
     limits: {
       max_concurrency: vm.magpie_max_concurrency ?? vm.policy?.maxConcurrency ?? 2,
       max_rpm: vm.magpie_max_rpm ?? vm.policy?.maxRpm ?? 0,
-      queue_limit: 16,
-      queue_wait_seconds: 30,
-      min_interval_ms: 250,
-      ...supplied.limits,
+      queue_limit: vm.magpie_queue_limit ?? suppliedLimits.queue_limit ?? 16,
+      queue_wait_seconds: vm.magpie_queue_wait_seconds ?? suppliedLimits.queue_wait_seconds ?? 30,
+      min_interval_ms: vm.magpie_min_interval_ms ?? suppliedLimits.min_interval_ms ?? 250,
+      ...suppliedLimits,
     },
   }
 }
@@ -198,6 +342,9 @@ export function validateManagedMagpieDependencies(vm, { projectRoot } = {}) {
 export function prepareManagedMagpie(projectRoot, vm, options = {}) {
   const payload = validateManagedMagpiePayload(projectRoot, vm)
   if (!payload.ok) throw failure(payload.code, payload.error)
+  if (!managedMagpieVersion(vm) && payload.version !== 'current') vm.magpie_version = payload.version
+  if (!vm.magpie_agy_version && payload.agy_version !== 'current') vm.magpie_agy_version = payload.agy_version
+  if (/^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?$/.test(payload.manifest.version || '')) vm.magpie_store_version = payload.manifest.version
   const paths = managedMagpiePaths(projectRoot, vm.id)
   const { uid, gid } = { ...runtimeFileOwner(vm), ...options }
   const privileged = process.getuid?.() === 0
@@ -224,14 +371,20 @@ export function prepareManagedMagpie(projectRoot, vm, options = {}) {
 }
 
 export function readManagedMagpieWebURL(projectRoot, vm) {
-  const port = vm.runtime?.magpie_web_port
-  if (!Number.isInteger(port) || port < 1 || port > 65535) return null
-  try { return `http://127.0.0.1:${port}/?k=${readSecret(managedMagpiePaths(projectRoot, vm.id).webKey)}` } catch { return null }
+  try { return issueManagedMagpieWebLoginToken(projectRoot, vm) } catch { return null }
 }
 
-function request(paths, endpoint, method = 'GET', timeoutMs = 2500) {
+function request(paths, endpoint, method = 'GET', timeoutMs = 2500, payload = null) {
   return new Promise((resolve, reject) => {
-    const req = http.request({ socketPath: paths.socket, path: endpoint, method, headers: { 'x-kin-internal-token': readSecret(paths.token) } }, (res) => {
+    const req = http.request({
+      socketPath: paths.socket,
+      path: endpoint,
+      method,
+      headers: {
+        'x-kin-internal-token': readSecret(paths.token),
+        ...(payload ? { 'content-type': 'application/json' } : {}),
+      },
+    }, (res) => {
       let body = ''
       res.setEncoding('utf8')
       res.on('data', (chunk) => {
@@ -241,14 +394,26 @@ function request(paths, endpoint, method = 'GET', timeoutMs = 2500) {
       res.on('error', reject)
       res.on('aborted', () => reject(failure('magpie_response_invalid', 'Kernel response interrupted')))
       res.on('end', () => {
+        if (res.statusCode === 204) return resolve({})
         if (res.statusCode !== 200) return reject(failure('magpie_kernel_unhealthy', `Kernel returned HTTP ${res.statusCode}`))
         try { resolve(JSON.parse(body)) } catch { reject(failure('magpie_response_invalid', 'Kernel returned invalid JSON')) }
       })
     })
     req.on('error', reject)
     req.setTimeout(timeoutMs, () => req.destroy(failure('magpie_kernel_timeout', 'Kernel request timed out')))
+    if (payload) req.write(JSON.stringify(payload))
     req.end()
   })
+}
+
+export async function reportManagedMagpieLoginEgress(projectRoot, vm, verified) {
+  if (!(vm?.managed === true || vm?.magpie_managed === true) || typeof verified !== 'boolean') return false
+  try {
+    await request(managedMagpiePaths(projectRoot, vm.id), `/internal/v1/login-egress/${encodeURIComponent(vm.id)}`, 'POST', 800, { verified })
+    return true
+  } catch {
+    return false
+  }
 }
 
 export async function waitManagedMagpie(paths, id, { timeoutMs = 25000, requestTimeoutMs = 2500, retryDelayMs = 400 } = {}) {
@@ -267,33 +432,58 @@ export async function waitManagedMagpie(paths, id, { timeoutMs = 25000, requestT
   return last
 }
 
-export async function reloadManagedMagpie(projectRoot, vm, { patchVmRecord, getVm, maxConcurrency, syncConfig, reload } = {}) {
+export async function reloadManagedMagpie(projectRoot, vm, { patchVmRecord, getVm, maxConcurrency, magpieVersion, syncConfig, reload } = {}) {
   return withVmLock(`managed-magpie:${projectRoot}:${vm.id}`, async () => {
     const previous = structuredClone(getVm?.(projectRoot, vm.id) || vm)
     if (maxConcurrency != null && (!Number.isInteger(maxConcurrency) || maxConcurrency < 1 || maxConcurrency > 128)) throw failure('magpie_reload_invalid', 'maxConcurrency must be an integer from 1 to 128')
-    const next = maxConcurrency == null ? previous : { ...previous, magpie_max_concurrency: maxConcurrency, magpie: { ...previous.magpie, limits: { ...previous.magpie?.limits, max_concurrency: maxConcurrency } } }
+    const changes = {}
+    if (maxConcurrency != null) changes.magpie_max_concurrency = maxConcurrency
+    if (magpieVersion != null) {
+      const version = releaseName(magpieVersion)
+      if (version === 'current') throw failure('magpie_store_version_missing', 'Choose a versioned Magpie release')
+      const candidate = validateManagedMagpiePayload(projectRoot, { ...previous, magpie_version: version, magpie_agy_version: undefined })
+      if (!candidate.ok) throw failure(candidate.code, candidate.error)
+      changes.magpie_version = candidate.version
+      changes.magpie_agy_version = candidate.agy_version === 'current' ? undefined : candidate.agy_version
+      changes.magpie_store_version = candidate.manifest.version
+    }
+    const next = { ...previous, ...changes }
+    if (maxConcurrency != null) next.magpie = { ...previous.magpie, limits: { ...previous.magpie?.limits, max_concurrency: maxConcurrency } }
+    if (magpieVersion != null) next.magpie = { ...next.magpie, version: next.magpie_version, agy_version: next.magpie_agy_version }
     const { writeKernelConfig } = await import('../transport/rust-kernel-supervisor.mjs')
+    const { materializeResolvedKernel } = await import('./wrap-cli-runtime.mjs')
     const reloadKernel = reload || (async (target) => {
       const { reloadSlotWorker } = await import('./vm-runtime.mjs')
       return reloadSlotWorker(target, projectRoot)
     })
     let patched = false
     try {
-      if (maxConcurrency != null) {
-        if (!patchVmRecord) throw failure('magpie_reload_invalid', 'patchVmRecord is required when changing concurrency')
-        patchVmRecord(projectRoot, vm.id, { magpie_max_concurrency: maxConcurrency, magpie: next.magpie })
+      if (Object.keys(changes).length) {
+        if (!patchVmRecord) throw failure('magpie_reload_invalid', 'patchVmRecord is required when changing managed settings')
+        patchVmRecord(projectRoot, vm.id, { ...changes, ...(next.magpie ? { magpie: next.magpie } : {}) })
         patched = true
       }
+      const materialized = materializeResolvedKernel(projectRoot, next)
+      if (!materialized.ok) throw failure(materialized.code || 'magpie_prepare_failed', materialized.error || 'Magpie kernel could not be materialized')
       writeKernelConfig(projectRoot, next)
       const result = await reloadKernel(next)
       if (!result.ok) throw failure(result.code || 'magpie_reload_failed', result.error || 'Kernel reload failed')
       const ready = await waitManagedMagpie(managedMagpiePaths(projectRoot, vm.id), vm.id)
       if (!ready.ok) throw failure(ready.code, ready.error)
-      if (patched) await syncConfig?.('magpie_concurrency')
-      return { ok: true, ...result }
+      if (patched) await syncConfig?.(magpieVersion != null ? 'magpie_version' : 'magpie_concurrency')
+      return { ok: true, ...result, ...(magpieVersion != null ? { magpie_version: next.magpie_version, magpie_agy_version: next.magpie_agy_version || null } : {}) }
     } catch (error) {
       try {
-        if (patched) patchVmRecord(projectRoot, vm.id, { magpie_max_concurrency: previous.magpie_max_concurrency ?? null, magpie: previous.magpie ?? null })
+        if (patched) patchVmRecord(projectRoot, vm.id, (record) => {
+          for (const field of Object.keys(changes)) {
+            if (Object.hasOwn(previous, field)) record[field] = previous[field]
+            else delete record[field]
+          }
+          if (Object.hasOwn(previous, 'magpie')) record.magpie = previous.magpie
+          else delete record.magpie
+        })
+        const restoredWrapper = materializeResolvedKernel(projectRoot, previous)
+        if (!restoredWrapper.ok) throw failure(restoredWrapper.code || 'magpie_prepare_failed', restoredWrapper.error || 'Previous Magpie kernel could not be materialized')
         writeKernelConfig(projectRoot, previous)
         const restored = await reloadKernel(previous)
         if (!restored.ok) throw failure('magpie_rollback_failed', restored.error)

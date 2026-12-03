@@ -308,6 +308,58 @@ function stageVmsAndConfig(ctx, tmp, includes, sha256s) {
       } catch {}
     }
   }
+  stageMagpieArtifacts(ctx, tmp, includes, sha256s)
+}
+
+function copyBackupFile(src, dest, rel, sha256s) {
+  try {
+    if (!fs.statSync(src).isFile()) return false
+    fs.mkdirSync(path.dirname(dest), { recursive: true, mode: 0o700 })
+    fs.copyFileSync(src, dest)
+    fs.chmodSync(dest, 0o600)
+    sha256s[rel] = sha256File(src)
+    return true
+  } catch {
+    return false
+  }
+}
+
+function stageMagpieArtifacts(ctx, tmp, includes, sha256s) {
+  if (!ctx.projectRoot) return
+  const root = ctx.projectRoot
+  const magpie = includes.magpie ||= { manifest: 0, keys: 0, identities: 0, store_manifests: 0 }
+  const manifest = path.join(root, 'vms', 'magpie-slots.json')
+  if (copyBackupFile(manifest, path.join(tmp, 'magpie', 'magpie-slots.json'), 'magpie/magpie-slots.json', sha256s)) magpie.manifest += 1
+  const vmsDir = path.join(root, 'vms')
+  if (fs.existsSync(vmsDir)) {
+    for (const file of fs.readdirSync(vmsDir)) {
+      if (!file.endsWith('.json') || file.includes('.magpie-drift')) continue
+      let vm
+      try { vm = JSON.parse(fs.readFileSync(path.join(vmsDir, file), 'utf8')) } catch { continue }
+      if (!(vm?.managed === true || vm?.magpie_managed === true)) continue
+      const id = String(vm.id || file.slice(0, -5))
+      const run = path.join(vmsDir, id, 'run')
+      for (const name of ['internal.token', 'adapter/gateway.key', 'adapter/admin.key', 'adapter/web.key', 'kernel.json']) {
+        const rel = `magpie/slots/${id}/${name}`
+        if (copyBackupFile(path.join(run, name), path.join(tmp, rel), rel, sha256s)) magpie.keys += 1
+      }
+      const fingerprint = path.join(vmsDir, id, 'kvm', 'fingerprint')
+      for (const name of ['identity.json', 'system/etc/machine-id', 'system/etc/hostname', 'system/hardware/mac', 'system/hardware/boot_id', 'system/hardware/cpuinfo', 'system/hardware/cpu_brand', 'system/hardware/logical_cpus', 'system/hardware/kernel_release']) {
+        const rel = `magpie/identity/${id}/${name}`
+        if (copyBackupFile(path.join(fingerprint, name), path.join(tmp, rel), rel, sha256s)) magpie.identities += 1
+      }
+    }
+  }
+  const store = path.resolve(process.env.KIN_SHARED_STORE_DIR || path.join(root, 'store'))
+  for (const name of ['magpie', 'agy']) {
+    const dir = path.join(store, name)
+    if (!fs.existsSync(dir)) continue
+    for (const version of fs.readdirSync(dir)) {
+      if (!/^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?$/.test(version)) continue
+      const rel = `magpie/store/${name}/${version}/manifest.json`
+      if (copyBackupFile(path.join(dir, version, 'manifest.json'), path.join(tmp, rel), rel, sha256s)) magpie.store_manifests += 1
+    }
+  }
 }
 
 /** Sort PostgreSQL tables in FK parent-before-child topological order. */
@@ -659,7 +711,7 @@ export async function runPgBackupJob(ctx, { id, createdAt, kind = 'manual', note
     }
 
     const dbBytes = fs.statSync(dbSnap).size
-    const includes = { db: true, engine: 'postgres', format: pgFormat, vms: 0, config: 0 }
+    const includes = { db: true, engine: 'postgres', format: pgFormat, vms: 0, config: 0, magpie: { manifest: 0, keys: 0, identities: 0, store_manifests: 0 } }
     const sha256s = { [dbRelPath]: sha256File(dbSnap) }
     stageVmsAndConfig(ctx, tmp, includes, sha256s)
 
@@ -758,7 +810,7 @@ export function runBackupJob(ctx, { id, createdAt, kind = 'manual', note = null,
     const dbBytes = fs.statSync(dbSnap).size
 
     // 2. vm files + config files
-    const includes = { db: true, vms: 0, config: 0 }
+    const includes = { db: true, vms: 0, config: 0, magpie: { manifest: 0, keys: 0, identities: 0, store_manifests: 0 } }
     const sha256s = { 'db/kin.db': sha256File(dbSnap) }
     stageVmsAndConfig(ctx, tmp, includes, sha256s)
 

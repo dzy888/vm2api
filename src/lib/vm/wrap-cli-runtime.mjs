@@ -16,7 +16,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { kernelBinPath } from '../transport/rust-kernel-supervisor.mjs'
 import { isCodexVm, isManagedMagpieVm } from './vm-kind.mjs'
-import { validateManagedMagpiePayload } from './magpie-managed.mjs'
+import { managedMagpieVersion, validateManagedMagpiePayload } from './magpie-managed.mjs'
 import { runtimeFileOwner } from '../oauth/oauth-credentials.mjs'
 import { isKvmRuntime } from './runtime-kind.mjs'
 import { nativeCliForVm, NATIVE_CLI_FILES } from './native-cli.mjs'
@@ -1993,7 +1993,8 @@ export function materializeResolvedKernel(projectRoot, vm, opts = {}) {
     fs.mkdirSync(dest, { recursive: true, mode: 0o700 })
     if (!fs.lstatSync(dest).isDirectory()) return { ok: false, code: 'magpie_path_invalid', error: 'Kernel destination must not be a symlink' }
     const wrapper = path.join(dest, 'kin-kernel')
-    const body = '#!/bin/sh\nexec /opt/kin/store/magpie/current/bin/magpie-kernel "$@"\n'
+    const release = managedMagpieVersion(vm) || 'current'
+    const body = `#!/bin/sh\nexec /opt/kin/store/magpie/${release}/bin/magpie-kernel "$@"\n`
     const temp = path.join(dest, `.kin-kernel.${crypto.randomBytes(8).toString('hex')}.tmp`)
     try {
       fs.writeFileSync(temp, body, { mode: 0o755, flag: 'wx' })

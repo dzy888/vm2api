@@ -3,196 +3,28 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
 import { Button } from '@/components/ui/button'
-import { Input } from '@/components/ui/input'
-import { Label } from '@/components/ui/label'
-import { KERNELS } from '@/features/vm/create-options'
 import {
-  buildMagpieCreateRequest,
-  MAGPIE_DEFAULT_MODELS,
-  type MagpieBackend,
-  type MagpieCreateMode,
-} from '@/features/vm/magpie-slots-contract'
-import { dashboardQueryOptions } from '@/features/overview/queries'
-import { proxiesQueryOptions } from '@/features/proxies/queries'
-import {
-  isManagedMagpieProxyCandidate,
   magpieLoginEgressStatus,
   magpieWebLoginURL,
   type MagpieSlotRecord,
 } from '@/features/vm/magpie-slots'
-import { vmsListQueryOptions } from '@/features/vm/queries'
-import { vmCreateOptionsQueryOptions } from '@/features/vm/queries'
-
-export function ManagedMagpieForm({ onDone }: { onDone: () => void }) {
-  const qc = useQueryClient()
-  const proxies = useQuery(proxiesQueryOptions())
-  const createOptions = useQuery(vmCreateOptionsQueryOptions())
-  const [name, setName] = useState('')
-  const [account, setAccount] = useState('')
-  const [backend, setBackend] = useState<MagpieBackend>('claude')
-  const [model, setModel] = useState(MAGPIE_DEFAULT_MODELS.claude)
-  const [models, setModels] = useState('claude/*')
-  const [proxyId, setProxyId] = useState('')
-  const [mode, setMode] = useState<MagpieCreateMode>('managed')
-  const [hypervisor, setHypervisor] = useState<'docker' | 'kvm'>('docker')
-  const [osKernel, setOsKernel] = useState('')
-  const [maxConcurrency, setMaxConcurrency] = useState('')
-  const [maxRpm, setMaxRpm] = useState('')
-  const [queueLimit, setQueueLimit] = useState('')
-  const [queueWaitSeconds, setQueueWaitSeconds] = useState('')
-  const [minIntervalMs, setMinIntervalMs] = useState('')
-  const [createGeminiEnv, setCreateGeminiEnv] = useState(false)
-  const usable = (proxies.data?.proxies || []).filter(isManagedMagpieProxyCandidate)
-  const valid = Boolean(
-    /^[!-~]{1,256}$/.test(account.trim()) &&
-      (!model.trim() || model.trim().startsWith(`${backend}/`)) &&
-      (mode === 'external' || (proxyId ? usable.some((proxy) => proxy.id === proxyId) : usable.length > 0)) &&
-      (!models.trim() || models.split(/[\s,]+/).every((pattern) => pattern === `${backend}/*` || pattern.startsWith(`${backend}/`))) &&
-      (!maxConcurrency || (Number.isInteger(Number(maxConcurrency)) && Number(maxConcurrency) > 0 && Number(maxConcurrency) <= 256)) &&
-      (!maxRpm || (Number.isInteger(Number(maxRpm)) && Number(maxRpm) >= 0 && Number(maxRpm) <= 10000)) &&
-      (!queueLimit || (Number.isInteger(Number(queueLimit)) && Number(queueLimit) >= 0 && Number(queueLimit) <= 10000)) &&
-      (!queueWaitSeconds || (Number.isInteger(Number(queueWaitSeconds)) && Number(queueWaitSeconds) >= 1 && Number(queueWaitSeconds) <= 3600)) &&
-      (!minIntervalMs || (Number.isInteger(Number(minIntervalMs)) && Number(minIntervalMs) >= 0 && Number(minIntervalMs) <= 600000))
-  )
-  const create = useMutation({
-    mutationFn: () =>
-      api<{ vm?: { id?: string }; id?: string; start_error?: string }>(
-        '/api/panel/magpie/slots',
-        {
-          method: 'POST',
-          body: JSON.stringify(buildMagpieCreateRequest({
-            backend,
-            account,
-            proxyId,
-            mode,
-            model,
-            models: models.split(/[\s,]+/).filter(Boolean),
-            hypervisor,
-            osKernel,
-            maxConcurrency: maxConcurrency ? Number(maxConcurrency) : undefined,
-            maxRpm: maxRpm ? Number(maxRpm) : undefined,
-            queueLimit: queueLimit ? Number(queueLimit) : undefined,
-            queueWaitSeconds: queueWaitSeconds ? Number(queueWaitSeconds) : undefined,
-            minIntervalMs: minIntervalMs ? Number(minIntervalMs) : undefined,
-            createGeminiEnv,
-            name,
-          })),
-        }
-      ),
-    onSuccess: async (result) => {
-      if (result.start_error)
-        toast.warning(`槽位已创建，开机失败：${result.start_error}`)
-      else
-        toast.success(
-          `Magpie 槽已创建${result.vm?.id || result.id ? `（${result.vm?.id || result.id}）` : ''}`
-        )
-      await Promise.all([
-        qc.invalidateQueries({ queryKey: dashboardQueryOptions().queryKey }),
-        qc.invalidateQueries({ queryKey: vmsListQueryOptions().queryKey }),
-        qc.invalidateQueries({ queryKey: proxiesQueryOptions().queryKey }),
-        qc.invalidateQueries({ queryKey: ['panel', 'magpie-slots'] }),
-      ])
-      onDone()
-    },
-    onError: (error) => toast.error(error.message),
-  })
-
-  return (
-    <form className='space-y-4' onSubmit={(event) => { event.preventDefault(); if (valid && !create.isPending) create.mutate() }}>
-      <div className='grid gap-4 sm:grid-cols-2'>
-        <div className='space-y-1.5'>
-          <Label htmlFor='magpie-backend'>Backend</Label>
-          <select id='magpie-backend' className='h-10 w-full rounded-md border border-input bg-background px-3 text-sm' value={backend} onChange={(event) => { const next = event.target.value as MagpieBackend; setBackend(next); setModel(MAGPIE_DEFAULT_MODELS[next]); setModels(`${next}/*`) }}>
-            <option value='claude'>Claude Code</option>
-            <option value='agy-cli'>Gemini</option>
-          </select>
-        </div>
-        <div className='space-y-1.5'>
-          <Label htmlFor='magpie-account'>账号</Label>
-          <Input id='magpie-account' value={account} onChange={(event) => setAccount(event.target.value)} placeholder='name@example.com' maxLength={256} required />
-        </div>
-        <div className='space-y-1.5 sm:col-span-2'>
-          <Label htmlFor='magpie-proxy'>出口</Label>
-          <select id='magpie-proxy' className='h-10 w-full rounded-md border border-input bg-background px-3 text-sm' value={proxyId} onChange={(event) => setProxyId(event.target.value)} disabled={mode === 'external' || proxies.isPending}>
-            <option value=''>{mode === 'external' ? '外部槽使用内核配置出口' : '自动分配独立 SOCKS5 出口'}</option>
-            {usable.map((proxy) => proxy.id && <option key={proxy.id} value={proxy.id}>{proxy.label || proxy.host || proxy.id}</option>)}
-          </select>
-          {proxies.isError ? <p role='alert' className='text-sm text-destructive'>出口列表读取失败。</p> : null}
-          {!proxies.isPending && !proxies.isError && mode === 'managed' && !usable.length ? <p role='alert' className='text-sm text-destructive'>代理池暂无可用的独立 SOCKS5 出口。</p> : null}
-        </div>
-      </div>
-      <details className='rounded-md border p-3'>
-        <summary className='cursor-pointer text-sm font-medium'>高级设置</summary>
-        <div className='mt-3 grid gap-4 sm:grid-cols-2'>
-          <div className='space-y-1.5'>
-            <Label htmlFor='magpie-model'>模型</Label>
-            <Input id='magpie-model' value={model} onChange={(event) => setModel(event.target.value)} placeholder={MAGPIE_DEFAULT_MODELS[backend]} maxLength={140} />
-          </div>
-          <div className='space-y-1.5'>
-            <Label htmlFor='magpie-models'>模型范围</Label>
-            <Input id='magpie-models' value={models} onChange={(event) => setModels(event.target.value)} placeholder={`${backend}/*`} />
-          </div>
-          <div className='space-y-1.5'>
-            <Label htmlFor='magpie-concurrency'>最大并发</Label>
-            <Input id='magpie-concurrency' type='number' min={1} max={256} step={1} value={maxConcurrency} onChange={(event) => setMaxConcurrency(event.target.value)} placeholder={`全局默认 ${createOptions.data?.concurrency?.default_max_per_account ?? 2}`} />
-          </div>
-          <div className='space-y-1.5'>
-            <Label htmlFor='magpie-rpm'>每分钟请求</Label>
-            <Input id='magpie-rpm' type='number' min={0} max={10000} step={1} value={maxRpm} onChange={(event) => setMaxRpm(event.target.value)} placeholder={`全局默认 ${createOptions.data?.concurrency?.default_max_rpm ?? 0}，0 表示不限`} />
-          </div>
-          <div className='space-y-1.5'>
-            <Label htmlFor='magpie-queue-limit'>排队上限</Label>
-            <Input id='magpie-queue-limit' type='number' min={0} max={10000} step={1} value={queueLimit} onChange={(event) => setQueueLimit(event.target.value)} placeholder='默认 16，0 表示不限' />
-          </div>
-          <div className='space-y-1.5'>
-            <Label htmlFor='magpie-queue-wait'>队列等待秒数</Label>
-            <Input id='magpie-queue-wait' type='number' min={1} max={3600} step={1} value={queueWaitSeconds} onChange={(event) => setQueueWaitSeconds(event.target.value)} placeholder='默认 30' />
-          </div>
-          <div className='space-y-1.5'>
-            <Label htmlFor='magpie-min-interval'>最小请求间隔毫秒</Label>
-            <Input id='magpie-min-interval' type='number' min={0} max={600000} step={1} value={minIntervalMs} onChange={(event) => setMinIntervalMs(event.target.value)} placeholder='默认 250' />
-          </div>
-          <div className='space-y-1.5'>
-            <Label htmlFor='magpie-mode'>模式</Label>
-            <select id='magpie-mode' className='h-10 w-full rounded-md border border-input bg-background px-3 text-sm' value={mode} onChange={(event) => { const next = event.target.value as MagpieCreateMode; setMode(next); if (next === 'external') setProxyId('') }}>
-              <option value='managed'>托管</option>
-              <option value='external'>外部</option>
-            </select>
-          </div>
-          {mode === 'managed' ? <div className='space-y-1.5'>
-            <Label htmlFor='magpie-isolation'>隔离方式</Label>
-            <select id='magpie-isolation' className='h-10 w-full rounded-md border border-input bg-background px-3 text-sm' value={hypervisor} onChange={(event) => setHypervisor(event.target.value as 'docker' | 'kvm')}>
-              <option value='docker'>Docker</option>
-              <option value='kvm'>KVM</option>
-            </select>
-          </div> : null}
-          {mode === 'managed' ? <div className='space-y-1.5'>
-            <Label htmlFor='magpie-os'>OS</Label>
-            <select id='magpie-os' className='h-10 w-full rounded-md border border-input bg-background px-3 text-sm' value={osKernel} onChange={(event) => setOsKernel(event.target.value)}>
-              <option value=''>使用 routingConfig.vm.default_kernel</option>
-              {KERNELS.map((kernel) => <option key={kernel.id} value={kernel.id}>{kernel.name}</option>)}
-            </select>
-          </div> : null}
-          <div className='space-y-1.5'>
-            <Label htmlFor='magpie-name'>槽位名称</Label>
-            <Input id='magpie-name' value={name} onChange={(event) => setName(event.target.value)} maxLength={80} placeholder='留空自动编号' />
-          </div>
-          <label className='flex items-center gap-2 text-sm sm:col-span-2'>
-            <input type='checkbox' checked={createGeminiEnv} onChange={(event) => setCreateGeminiEnv(event.target.checked)} />
-            创建 Gemini 环境
-          </label>
-        </div>
-      </details>
-      <div className='flex justify-end gap-2'>
-        <Button type='button' variant='outline' onClick={onDone}>取消</Button>
-        <Button type='submit' disabled={!valid || proxies.isPending || create.isPending} loading={create.isPending}>创建槽位</Button>
-      </div>
-    </form>
-  )
-}
 
 export function MagpieLogin({ id }: { id: string }) {
   const [loginURL, setLoginURL] = useState('')
+  const qc = useQueryClient()
+  const rotate = useMutation({
+    mutationFn: async (kind: 'web' | 'gateway' | 'admin') => api(
+      `/api/panel/magpie/slots/${encodeURIComponent(id)}/rotate-${kind}-key`,
+      { method: 'POST' }
+    ),
+    onSuccess: async (_result, kind) => {
+      const keyLabel = { web: 'Web', gateway: 'Gateway', admin: 'Admin' }[kind]
+      setLoginURL('')
+      toast.success(`${keyLabel} key 已轮换`)
+      await qc.invalidateQueries({ queryKey: ['panel', 'magpie-slots'] })
+    },
+    onError: (error) => toast.error(error.message),
+  })
   const load = useMutation({
     mutationFn: async () => {
       const data = await api<{ items: MagpieSlotRecord[] }>(
@@ -207,33 +39,48 @@ export function MagpieLogin({ id }: { id: string }) {
     onSuccess: setLoginURL,
     onError: (error) => toast.error(error.message),
   })
+  const keyManagement = (
+    <details>
+      <summary className='cursor-pointer text-xs text-muted-foreground'>密钥管理</summary>
+      <div className='mt-2 flex flex-wrap gap-2'>
+        {(['web', 'gateway', 'admin'] as const).map((kind) => (
+          <Button key={kind} type='button' variant='outline' size='sm' disabled={rotate.isPending} loading={rotate.isPending && rotate.variables === kind} onClick={() => rotate.mutate(kind)}>
+            轮换 {kind === 'web' ? 'Web' : kind === 'gateway' ? 'Gateway' : 'Admin'} key
+          </Button>
+        ))}
+      </div>
+    </details>
+  )
   if (!loginURL)
     return (
-      <Button
-        type='button'
-        variant='outline'
-        size='sm'
-        loading={load.isPending}
-        onClick={() => load.mutate()}
-      >
-        获取 Magpie 登录地址
-      </Button>
+      <div className='space-y-2'>
+        <Button
+          type='button'
+          variant='outline'
+          size='sm'
+          loading={load.isPending}
+          onClick={() => load.mutate()}
+        >
+          获取 Magpie 登录地址
+        </Button>
+        {keyManagement}
+      </div>
     )
   return (
-    <div className='flex flex-wrap items-center gap-2'>
-      <Button asChild variant='outline' size='sm'>
-        <a
-          href={loginURL}
-          target='_blank'
-          rel='noopener noreferrer'
-          referrerPolicy='no-referrer'
-        >
-          打开 Magpie 登录页
-        </a>
-      </Button>
-      <span className='text-xs text-muted-foreground'>
-        远程操作时先转发宿主机的 {new URL(loginURL).port} 端口。
-      </span>
+    <div className='space-y-2'>
+      <div className='flex flex-wrap items-center gap-2'>
+        <Button asChild variant='outline' size='sm'>
+          <a
+            href={loginURL}
+            target='_blank'
+            rel='noopener noreferrer'
+            referrerPolicy='no-referrer'
+          >
+            打开 Magpie 登录页
+          </a>
+        </Button>
+      </div>
+      {keyManagement}
     </div>
   )
 }
