@@ -178,11 +178,20 @@ active/suspended session maps, enforces `max_live_acp_sessions_per_account`
 during spawn, and exposes `new_session`, `prompt`, `close_session` and
 `observe_idle` for memory rotation.
 
+## Increment 9 — ACP update fan-out
+
+`classify_update` maps `session/update` notifications to
+text / thought / tool call / usage / stop events, and
+`acp_update_to_gemini_sse` renders them as Gemini SSE envelopes
+(`functionCall`, `thought: true`, `usageMetadata` with the recovered token
+counters, `finishReason`). `AcpAccountWorker::drain_updates_to_sse` flushes
+the buffered notifications after a turn.
+
 ## Verification
 
 - `cargo check --offline` on `rustc 1.100.0`: passes.
-- `cargo test --lib`: 36 passed (obfuscate, config validation, protocol
-  shapes, ACP client/rotation/lifecycle/reactor classification, MCP
+- `cargo test --lib`: 37 passed (obfuscate, config validation, protocol
+  shapes, ACP client/rotation/lifecycle/reactor/update mapping, MCP
   defer-ack/LRU, SHM chunks/strict read/kind gate, bridge envelope decode,
   agent rules, identity env).
 - The 0.6.7 license-free path is unchanged in principle: same payload key and
@@ -191,9 +200,9 @@ during spawn, and exposes `new_session`, `prompt`, `close_session` and
 
 ## Remaining work
 
-1. Fan the reactor's buffered `session/update` events into the public SSE
-   streams; the request/response matching and worker rotation are wired, but
-   the per-turn streaming adapter is not.
+1. Connect the ACP streaming adapter to the HTTP dispatch path (the
+   conversion exists; `server::dispatch_turn` still always takes the bridge
+   path).
 2. Route `/internal/mcp/{tools,listed,call,cancel,events}` through
    `SessionMcpRegistry` as well as the global coordinator; the global path and
    replay/LRU surfaces are done.

@@ -224,6 +224,35 @@ pub fn parse_acp_usage(update: &Value) -> (u64, u64, u64) {
     (g("promptTokenCount"), g("candidatesTokenCount"), g("totalTokenCount"))
 }
 
+/// Full 0.6.7 usage block: `inputTokens`, `outputTokens`, `thoughtTokens`,
+/// `totalTokens`, `candidatesTokenCount`, `thoughtsTokenCount`,
+/// `cachedContentTokenCount`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AcpUsage {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub thought_tokens: u64,
+    pub total_tokens: u64,
+    pub candidates_tokens: u64,
+    pub cached_tokens: u64,
+}
+
+pub fn parse_acp_usage_full(update: &Value) -> AcpUsage {
+    let g = |keys: &[&str]| {
+        keys.iter()
+            .find_map(|k| update.get(*k).and_then(Value::as_u64))
+            .unwrap_or(0)
+    };
+    AcpUsage {
+        input_tokens: g(&["inputTokens", "promptTokenCount"]),
+        output_tokens: g(&["outputTokens"]),
+        thought_tokens: g(&["thoughtTokens", "thoughtsTokenCount"]),
+        total_tokens: g(&["totalTokens", "totalTokenCount"]),
+        candidates_tokens: g(&["candidatesTokenCount"]),
+        cached_tokens: g(&["cachedContentTokenCount"]),
+    }
+}
+
 /// `acp_backend::build_session_base_params`.
 pub fn build_session_base_params(cfg: &AcpWorkerConfig) -> Value {
     json!({
@@ -335,26 +364,85 @@ pub fn select_model<'a>(models: &'a [String], requested: Option<&str>) -> Result
     }
 }
 
+/// Classified `session/update` notification.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AcpStreamEvent {
+    Text(String),
+    Thought(String),
+    ToolCall(Value),
+    Usage(AcpUsage),
+    Stop(String),
+    Ignore,
+}
+
+fn update_text(update: &Value) -> Option<String> {
+    let content = update.get("content")?;
+    if let Some(text) = content.get("text").and_then(Value::as_str) {
+        return Some(text.to_string());
+    }
+    if let Some(items) = content.as_array() {
+        let mut out = String::new();
+        for item in items {
+            if let Some(text) = item.get("text").and_then(Value::as_str) {
+                out.push_str(text);
+            }
+        }
+        if !out.is_empty() {
+            return Some(out);
+        }
+    }
+    None
+}
+
+pub fn classify_update(update: &Value) -> AcpStreamEvent {
+    match update.get("sessionUpdate").and_then(Value::as_str) {
+        Some("agent_message_chunk") => update_text(update)
+            .map(AcpStreamEvent::Text)
+            .unwrap_or(AcpStreamEvent::Ignore),
+        Some("agent_thought_chunk") => update_text(update)
+            .map(AcpStreamEvent::Thought)
+            .unwrap_or(AcpStreamEvent::Ignore),
+        Some("tool_call") | Some("tool_call_update") => {
+            AcpStreamEvent::ToolCall(update.clone())
+        }
+        Some("usage_update") => AcpStreamEvent::Usage(parse_acp_usage_full(update)),
+        Some("stop") | Some("turn_end") => update
+            .get("stopReason")
+            .and_then(Value::as_str)
+            .map(|s| AcpStreamEvent::Stop(s.to_string()))
+            .unwrap_or(AcpStreamEvent::Ignore),
+        _ => AcpStreamEvent::Ignore,
+    }
+}
+
 /// `acp_update_to_gemini_sse` / `acp_terminal_to_gemini_sse`: translate a
 /// `session/update` notification into the Gemini SSE envelope the core streams.
 pub fn acp_update_to_gemini_sse(update: &Value) -> Option<String> {
-    let kind = update.get("sessionUpdate").and_then(Value::as_str)?;
-    let text = match kind {
-        "agent_message_chunk" => update
-            .get("content")
-            .and_then(|c| c.get("text"))
-            .and_then(Value::as_str)?,
-        "agent_thought_chunk" => update
-            .get("content")
-            .and_then(|c| c.get("text"))
-            .and_then(Value::as_str)?,
-        _ => return None,
+    let event = classify_update(update);
+    let body = match event {
+        AcpStreamEvent::Text(text) => json!({
+            "response": { "candidates": [{ "content": { "role": "model", "parts": [{ "text": text }] } }] }
+        }),
+        AcpStreamEvent::Thought(text) => json!({
+            "response": { "candidates": [{ "content": { "role": "model", "parts": [{ "text": text, "thought": true }] } }] }
+        }),
+        AcpStreamEvent::ToolCall(call) => json!({
+            "response": { "candidates": [{ "content": { "role": "model", "parts": [{ "functionCall": call }] } }] }
+        }),
+        AcpStreamEvent::Usage(usage) => json!({
+            "usageMetadata": {
+                "promptTokenCount": usage.input_tokens,
+                "candidatesTokenCount": usage.candidates_tokens,
+                "totalTokenCount": usage.total_tokens,
+                "thoughtsTokenCount": usage.thought_tokens,
+                "cachedContentTokenCount": usage.cached_tokens,
+            }
+        }),
+        AcpStreamEvent::Stop(reason) => json!({
+            "response": { "candidates": [{ "finishReason": reason }] }
+        }),
+        AcpStreamEvent::Ignore => return None,
     };
-    let body = json!({
-        "response": {
-            "candidates": [{ "content": { "role": "model", "parts": [{ "text": text }] } }]
-        }
-    });
     Some(format!("data: {}\r\n\r\n", body))
 }
 
@@ -668,6 +756,17 @@ impl AcpAccountWorker {
         self.updates.pop_front()
     }
 
+    /// Convert all buffered `session/update` notifications into Gemini SSE frames.
+    pub fn drain_updates_to_sse(&mut self) -> Vec<String> {
+        let mut out = Vec::new();
+        while let Some(update) = self.updates.pop_front() {
+            if let Some(frame) = acp_update_to_gemini_sse(&update) {
+                out.push(frame);
+            }
+        }
+        out
+    }
+
     /// Idle RSS threshold above which the worker rotates out. Uses the soft
     /// limit, with the calibrated base RSS as a floor.
     pub fn rotation_threshold_bytes(&self) -> u64 {
@@ -822,6 +921,28 @@ mod tests {
         let params = build_prompt_params("s1", "hi", &[serde_json::json!({"mimeType": "image/png"})]);
         assert_eq!(params["sessionId"], "s1");
         assert_eq!(params["images"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn acp_updates_map_to_gemini_sse() {
+        let text = acp_update_to_gemini_sse(&serde_json::json!({
+            "sessionUpdate": "agent_message_chunk",
+            "content": [{"type": "text", "text": "hi"}]
+        }))
+        .unwrap();
+        assert!(text.contains("\"hi\""));
+        assert!(acp_update_to_gemini_sse(&serde_json::json!({
+            "sessionUpdate": "agent_thought_chunk",
+            "content": {"text": "think"}
+        }))
+        .unwrap()
+        .contains("thought"));
+        let usage = parse_acp_usage_full(&serde_json::json!({
+            "inputTokens": 3, "outputTokens": 4, "thoughtTokens": 5,
+            "totalTokens": 12, "candidatesTokenCount": 4, "cachedContentTokenCount": 1
+        }));
+        assert_eq!(usage.total_tokens, 12);
+        assert_eq!(usage.cached_tokens, 1);
     }
 
     #[test]
