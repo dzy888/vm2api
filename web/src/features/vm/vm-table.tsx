@@ -6,6 +6,7 @@ import { windowProbed } from '@/lib/pool-quota'
 import { subscriptionSortKey } from '@/lib/subscription-expiry'
 import {
   compareSlotOrder,
+  isGeminiVm,
   isCodexVm,
   platformLabel,
   slotCodeOf,
@@ -139,7 +140,7 @@ export type VmKindFilter = 'all' | 'claude' | 'gpt' | 'gemini'
 
 export function matchesKind(vm: Vm, kind: VmKindFilter): boolean {
   if (kind === 'all') return true
-  if (vm.gemini) return kind === 'gemini'
+  if (isGeminiVm(vm)) return kind === 'gemini'
   return isCodexVm(vm) ? kind === 'gpt' : kind === 'claude'
 }
 
@@ -158,7 +159,7 @@ export function KindFilterChips({
   let openai = 0
   let gemini = 0
   for (const vm of vms) {
-    if (vm.gemini) gemini += 1
+    if (isGeminiVm(vm)) gemini += 1
     else if (isCodexVm(vm)) openai += 1
     else claude += 1
   }
@@ -218,7 +219,7 @@ export function filterVms(
       vm.subscription_expires_at,
       vm.chatgpt_subscription_active_until,
       claudeTier(vm).label,
-      vm.gemini ? 'Gemini Google CRAGGemini craganti' : platformLabel(vm),
+      isGeminiVm(vm) ? 'Gemini Google CRAGGemini craganti' : platformLabel(vm),
       credTypeLabel(credTypeOf(vm)),
     ]
       .map((x) => String(x || '').toLowerCase())

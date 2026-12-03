@@ -46,11 +46,12 @@ func writeGatewayFixture(t *testing.T, path string, raw gatewayWorkerConfig) {
 func TestGatewayWorkerStandardConfig(t *testing.T) {
 	raw, path := gatewayFixture(t)
 	raw.Magpie.StoreVersion = "1.2.3"
+	raw.Magpie.MagpieCLIVersion = "0.1.5478"
 	zero, three := 0, 3
 	raw.ListenVsockPort = 7070
 	raw.Magpie.Limits = gatewayLimits{MaxConcurrency: &three, MinIntervalMS: &zero}
 	writeGatewayFixture(t, path, raw)
-	_, config, token, err := readGatewayWorkerConfig(path)
+	loaded, config, token, err := readGatewayWorkerConfig(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -59,6 +60,9 @@ func TestGatewayWorkerStandardConfig(t *testing.T) {
 	}
 	if config.MagpieStoreVersion != "1.2.3" {
 		t.Fatalf("Magpie store version lost: %q", config.MagpieStoreVersion)
+	}
+	if loaded.Magpie.MagpieCLIVersion != "0.1.5478" {
+		t.Fatalf("Magpie CLI version metadata was rejected or lost: version=%q err=%v", loaded.Magpie.MagpieCLIVersion, err)
 	}
 	k, err := newKernel(config, token)
 	if err != nil {

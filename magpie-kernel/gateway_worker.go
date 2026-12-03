@@ -35,22 +35,23 @@ type gatewayWorkerConfig struct {
 }
 
 type gatewayMagpieConfig struct {
-	Backend        string        `json:"backend"`
-	Model          string        `json:"model"`
-	Models         []string      `json:"models,omitempty"`
-	StoreVersion   string        `json:"store_version,omitempty"`
-	SlotID         string        `json:"-"`
-	Account        string        `json:"account"`
-	StoreRoot      string        `json:"store_root"`
-	AdapterBin     string        `json:"adapter_bin"`
-	MagpieBin      string        `json:"magpie_bin"`
-	CLIBin         string        `json:"cli_bin"`
-	AgYBin         string        `json:"agy_bin"`
-	WebListen      string        `json:"web_listen"`
-	GatewayKeyFile string        `json:"gateway_key_file"`
-	AdminKeyFile   string        `json:"admin_key_file"`
-	WebKeyFile     string        `json:"web_key_file"`
-	Limits         gatewayLimits `json:"limits"`
+	Backend          string        `json:"backend"`
+	Model            string        `json:"model"`
+	Models           []string      `json:"models,omitempty"`
+	StoreVersion     string        `json:"store_version,omitempty"`
+	MagpieCLIVersion string        `json:"magpie_cli_version,omitempty"`
+	SlotID           string        `json:"-"`
+	Account          string        `json:"account"`
+	StoreRoot        string        `json:"store_root"`
+	AdapterBin       string        `json:"adapter_bin"`
+	MagpieBin        string        `json:"magpie_bin"`
+	CLIBin           string        `json:"cli_bin"`
+	AgYBin           string        `json:"agy_bin"`
+	WebListen        string        `json:"web_listen"`
+	GatewayKeyFile   string        `json:"gateway_key_file"`
+	AdminKeyFile     string        `json:"admin_key_file"`
+	WebKeyFile       string        `json:"web_key_file"`
+	Limits           gatewayLimits `json:"limits"`
 }
 
 var gatewayCLIIncompatibleTotal atomic.Uint64

@@ -67,6 +67,21 @@ describe('filterVms fleet chips', () => {
   })
   const all = [pool, restricted, cool, off, leftover, warn]
 
+  it('classifies managed AgY Magpie slots as Gemini', () => {
+    const agy = vm({
+      id: 'gemini-1',
+      kernel: 'magpie',
+      magpie_provider: 'agy-cli',
+    })
+    expect(filterVms([agy], '', 'all', 'gemini').map((row) => row.id)).toEqual([
+      'gemini-1',
+    ])
+    expect(filterVms([agy], '', 'all', 'claude')).toEqual([])
+    expect(filterVms([agy], 'Gemini', 'all').map((row) => row.id)).toEqual([
+      'gemini-1',
+    ])
+  })
+
   it('keeps 在池 from counting restricted', () => {
     expect(filterVms(all, '', 'pool').map((row) => row.id)).toEqual([
       'pool',

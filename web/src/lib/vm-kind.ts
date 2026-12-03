@@ -35,6 +35,22 @@ export function isCodexVm(vm: Vm | undefined): boolean {
   return vmKindOf(vm) === 'codex'
 }
 
+export function isGeminiVm(vm: Vm | undefined): boolean {
+  if (vm?.gemini) return true
+  if (
+    String(vm?.kernel || '')
+      .trim()
+      .toLowerCase() !== 'magpie'
+  )
+    return false
+  return [vm.magpie_backend, vm.magpie_provider].some(
+    (backend) =>
+      String(backend || '')
+        .trim()
+        .toLowerCase() === 'agy-cli'
+  )
+}
+
 export function platformLabel(vm: Vm | undefined): 'Claude' | 'GPT' {
   return isCodexVm(vm) ? 'GPT' : 'Claude'
 }

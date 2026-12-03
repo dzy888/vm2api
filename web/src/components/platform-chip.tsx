@@ -15,6 +15,7 @@ import {
   slotRawEmail,
   slotUnboundLabel,
   type VmKind,
+  isGeminiVm,
   vmKindOf,
 } from '@/lib/vm-kind'
 
@@ -27,7 +28,7 @@ export function PlatformChip({
   kind?: VmKind | 'gemini'
   className?: string
 }) {
-  const resolved = kind ?? (vm?.gemini ? 'gemini' : vmKindOf(vm))
+  const resolved = kind ?? (isGeminiVm(vm) ? 'gemini' : vmKindOf(vm))
   const gpt = resolved === 'codex'
   const gemini = resolved === 'gemini'
   return (
@@ -69,7 +70,7 @@ export function SlotIdentity({
   showSlotCode?: boolean
   className?: string
 }) {
-  const kind: VmKind | 'gemini' = vm?.gemini
+  const kind: VmKind | 'gemini' = isGeminiVm(vm)
     ? 'gemini'
     : vm
       ? vmKindOf(vm)

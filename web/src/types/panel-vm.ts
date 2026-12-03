@@ -591,6 +591,8 @@ export type Vm = {
   /** docker | kvm。缺省按 docker 展示。 */
   runtime_type?: RuntimeType | null
   magpie_slot?: string | null
+  magpie_backend?: 'claude' | 'agy-cli' | string | null
+  magpie_provider?: 'claude' | 'agy-cli' | string | null
   magpie_account?: string | null
   magpie_model?: string | null
   magpie_models?: string[] | null
