@@ -7,6 +7,7 @@ import { execFileSync } from 'node:child_process'
 import test from 'node:test'
 import {
   managedMagpieInstallJob,
+  managedMagpieReleaseCatalog,
   managedMagpieStoreStatus,
   startManagedMagpieInstall,
 } from '../../src/lib/admin/magpie-store-manager.mjs'
@@ -113,6 +114,62 @@ function setup(t, { dockerPlatform } = {}) {
   })
   return { projectRoot, store, calls }
 }
+
+test('托管 Magpie 版本目录仅展示官方稳定版本并标识 Claude Stable 指针', async (t) => {
+  const previousFetch = globalThis.fetch
+  t.after(() => {
+    globalThis.fetch = previousFetch
+  })
+  globalThis.fetch = async (input) => {
+    const url = String(input)
+    if (url.endsWith('/yetone/magpie-releases/releases.atom')) {
+      return new Response(
+        '<feed><entry><id>tag:github.com/repo/v0.1.102</id></entry><entry><id>tag:github.com/repo/v0.1.101-beta.1</id></entry><entry><id>tag:github.com/repo/v0.1.100</id></entry></feed>',
+        { status: 200 },
+      )
+    }
+    if (url.endsWith('/google-antigravity/antigravity-cli/releases.atom')) {
+      return new Response(
+        '<feed><entry><id>tag:github.com/repo/1.5.23</id></entry><entry><id>tag:github.com/repo/1.5.22-rc.1</id></entry><entry><id>tag:github.com/repo/1.5.21</id></entry></feed>',
+        { status: 200 },
+      )
+    }
+    if (url.startsWith('https://registry.npmjs.org/')) {
+      return new Response(
+        JSON.stringify({
+          versions: {
+            '2.1.8': {},
+            '2.1.7': {},
+            '2.2.0-beta.1': {},
+          },
+          'dist-tags': { stable: '2.1.7', latest: '2.1.8' },
+        }),
+        { status: 200 },
+      )
+    }
+    throw new Error(`未预期的官方版本目录请求: ${url}`)
+  }
+
+  const catalog = await managedMagpieReleaseCatalog({ forceRefresh: true })
+  assert.deepEqual(catalog.versions, {
+    magpie: ['0.1.102', '0.1.100'],
+    agy: ['1.5.23', '1.5.21'],
+    claude: ['2.1.8', '2.1.7'],
+  })
+  assert.deepEqual(catalog.stable, { claude: '2.1.7' })
+  assert.deepEqual(catalog.recommended, {
+    magpie: '0.1.102',
+    agy: '1.5.23',
+    claude: '2.1.8',
+  })
+
+  globalThis.fetch = async () => {
+    throw new Error('上游暂时不可用')
+  }
+  const staleCatalog = await managedMagpieReleaseCatalog({ forceRefresh: true })
+  assert.equal(staleCatalog.stale, true)
+  assert.deepEqual(staleCatalog.versions, catalog.versions)
+})
 
 test('空 store 和损坏的已发布资源均不会显示为就绪', (t) => {
   const { projectRoot, store } = setup(t)

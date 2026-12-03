@@ -16,7 +16,12 @@ const MAX_AGY_BYTES = 300 * 1024 * 1024
 const MAX_CLAUDE_BYTES = 700 * 1024 * 1024
 const STALE_LOCK_MS = 2 * 60 * 60_000
 const ALLOWED_DOWNLOAD_HOSTS = new Set(['github.com', 'release-assets.githubusercontent.com', 'downloads.claude.ai'])
+const RELEASE_CATALOG_HOSTS = new Set([...ALLOWED_DOWNLOAD_HOSTS, 'registry.npmjs.org'])
+const RELEASE_CATALOG_TTL_MS = 10 * 60_000
+const MAX_RELEASE_CATALOG_BYTES = 6 * 1024 * 1024
 const jobs = new Map()
+let releaseCatalogCache = null
+let releaseCatalogRequest = null
 
 function managerError(code, message) {
   return Object.assign(new Error(message), { code })
@@ -78,9 +83,9 @@ function sha256File(file) {
   return hash.digest('hex')
 }
 
-async function fetchText(url, limit = MAX_TEXT_BYTES) {
+async function fetchText(url, limit = MAX_TEXT_BYTES, trustedHosts = ALLOWED_DOWNLOAD_HOSTS) {
   const response = await fetch(url, { signal: AbortSignal.timeout(30_000) })
-  assertTrustedResponse(response, url)
+  assertTrustedResponse(response, url, trustedHosts)
   if (!response.ok) throw managerError('magpie_release_unavailable', `发行源返回 HTTP ${response.status}`)
   const contentLength = Number(response.headers.get('content-length') || 0)
   if (contentLength > limit) throw managerError('magpie_release_invalid', '发行清单超过大小限制')
@@ -89,11 +94,102 @@ async function fetchText(url, limit = MAX_TEXT_BYTES) {
   return text
 }
 
-function assertTrustedResponse(response, originalUrl) {
+function assertTrustedResponse(response, originalUrl, trustedHosts = ALLOWED_DOWNLOAD_HOSTS) {
   const finalUrl = new URL(response.url || originalUrl)
-  if (finalUrl.protocol !== 'https:' || !ALLOWED_DOWNLOAD_HOSTS.has(finalUrl.hostname)) {
+  if (finalUrl.protocol !== 'https:' || !trustedHosts.has(finalUrl.hostname)) {
     throw managerError('magpie_release_untrusted', '发行源跳转到了不受信任的地址')
   }
+}
+
+function stableVersion(value) {
+  const version = typeof value === 'string' ? value.trim().replace(/^v/i, '') : ''
+  return /^\d+\.\d+\.\d+$/.test(version) ? version : null
+}
+
+function compareVersionsDescending(left, right) {
+  const a = left.split('.').map(Number)
+  const b = right.split('.').map(Number)
+  for (let index = 0; index < 3; index += 1) {
+    if (a[index] !== b[index]) return b[index] - a[index]
+  }
+  return 0
+}
+
+function versionsFromAtom(feed) {
+  const versions = []
+  for (const [, entry] of feed.matchAll(/<entry>([\s\S]*?)<\/entry>/g)) {
+    const id = /<id>([^<]+)<\/id>/.exec(entry)?.[1] || ''
+    const version = stableVersion(id.slice(id.lastIndexOf('/') + 1))
+    if (version) versions.push(version)
+  }
+  return [...new Set(versions)].sort(compareVersionsDescending).slice(0, 100)
+}
+
+async function fetchGitHubReleaseVersions(repository) {
+  const feed = await fetchText(`https://github.com/${repository}/releases.atom`, 256 * 1024)
+  const versions = versionsFromAtom(feed)
+  if (!versions.length) throw managerError('magpie_release_invalid', `${repository} 未返回稳定版本`)
+  return versions
+}
+
+async function fetchClaudeReleaseVersions() {
+  const metadata = JSON.parse(
+    await fetchText(
+      'https://registry.npmjs.org/@anthropic-ai%2Fclaude-code?fields=versions,dist-tags',
+      MAX_RELEASE_CATALOG_BYTES,
+      RELEASE_CATALOG_HOSTS,
+    ),
+  )
+  const publishedVersions = Object.keys(metadata.versions || {})
+    .map(stableVersion)
+    .filter(Boolean)
+    .sort(compareVersionsDescending)
+  const stable = stableVersion(metadata['dist-tags']?.stable)
+  const latest = stableVersion(metadata['dist-tags']?.latest)
+  if (!publishedVersions.length || !stable || !latest) {
+    throw managerError('magpie_release_invalid', 'Claude Code 官方版本目录无效')
+  }
+  const versions = [...new Set([latest, stable, ...publishedVersions])]
+    .sort(compareVersionsDescending)
+    .slice(0, 102)
+  return { versions, stable, latest }
+}
+
+export async function managedMagpieReleaseCatalog({ forceRefresh = false } = {}) {
+  if (!forceRefresh && releaseCatalogCache && releaseCatalogCache.expiresAt > Date.now()) {
+    return releaseCatalogCache.value
+  }
+  if (releaseCatalogRequest) return releaseCatalogRequest
+
+  releaseCatalogRequest = Promise.all([
+    fetchGitHubReleaseVersions('yetone/magpie-releases'),
+    fetchGitHubReleaseVersions('google-antigravity/antigravity-cli'),
+    fetchClaudeReleaseVersions(),
+  ])
+    .then(([magpie, agy, claude]) => {
+      const value = {
+        versions: { magpie, agy, claude: claude.versions },
+        stable: { claude: claude.stable },
+        recommended: {
+          magpie: magpie[0],
+          agy: agy[0],
+          claude: claude.latest,
+        },
+        fetched_at: new Date().toISOString(),
+      }
+      releaseCatalogCache = { value, expiresAt: Date.now() + RELEASE_CATALOG_TTL_MS }
+      return value
+    })
+    .catch((error) => {
+      if (releaseCatalogCache) {
+        return { ...releaseCatalogCache.value, stale: true }
+      }
+      throw error
+    })
+    .finally(() => {
+      releaseCatalogRequest = null
+    })
+  return releaseCatalogRequest
 }
 
 async function downloadFile(url, destination, { maxBytes, sha256, exactSize } = {}) {

@@ -21,7 +21,6 @@ import { cn } from '@/lib/utils'
 import { isCodexVm } from '@/lib/vm-kind'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
-import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Progress } from '@/components/ui/progress'
 import {
@@ -56,6 +55,7 @@ import {
   cancelKernelInstall,
   installManagedMagpieVersions,
   kernelCatalogQueryOptions,
+  managedMagpieReleaseCatalogQueryOptions,
   managedMagpieStoreQueryOptions,
   kernelVersionsQueryOptions,
   pullKernelRelease,
@@ -146,6 +146,10 @@ export function WrapSamplePage() {
     ...managedMagpieStoreQueryOptions(),
     enabled: canEdit,
   })
+  const managedMagpieReleases = useQuery({
+    ...managedMagpieReleaseCatalogQueryOptions(),
+    enabled: canEdit,
+  })
   const cragHost = useQuery({
     ...cragHostStatusQueryOptions(),
     enabled: canEdit,
@@ -183,22 +187,54 @@ export function WrapSamplePage() {
   const [createOpen, setCreateOpen] = useState(false)
   const [createMagpieOpen, setCreateMagpieOpen] = useState(false)
   useEffect(() => {
-    if (managedVersionsInitialized || !managedMagpieStore.data) return
+    if (
+      managedVersionsInitialized ||
+      !managedMagpieStore.data ||
+      !managedMagpieReleases.data
+    )
+      return
+    const chooseVersion = (
+      preferred: string,
+      recommended: string,
+      available: string[]
+    ) => (available.includes(preferred) ? preferred : recommended)
     if (managedMagpieStore.data.ready) {
       setManagedVersions({
         magpie_version:
           managedMagpieStore.data.versions.magpie ||
-          DEFAULT_MANAGED_MAGPIE_VERSIONS.magpie_version,
+          managedMagpieReleases.data.recommended.magpie,
         agy_version:
           managedMagpieStore.data.versions.agy ||
-          DEFAULT_MANAGED_MAGPIE_VERSIONS.agy_version,
+          managedMagpieReleases.data.recommended.agy,
         claude_version:
           managedMagpieStore.data.versions.claude ||
+          managedMagpieReleases.data.recommended.claude,
+      })
+    } else {
+      setManagedVersions({
+        magpie_version: chooseVersion(
+          DEFAULT_MANAGED_MAGPIE_VERSIONS.magpie_version,
+          managedMagpieReleases.data.recommended.magpie,
+          managedMagpieReleases.data.versions.magpie
+        ),
+        agy_version: chooseVersion(
+          DEFAULT_MANAGED_MAGPIE_VERSIONS.agy_version,
+          managedMagpieReleases.data.recommended.agy,
+          managedMagpieReleases.data.versions.agy
+        ),
+        claude_version: chooseVersion(
           DEFAULT_MANAGED_MAGPIE_VERSIONS.claude_version,
+          managedMagpieReleases.data.recommended.claude,
+          managedMagpieReleases.data.versions.claude
+        ),
       })
     }
     setManagedVersionsInitialized(true)
-  }, [managedMagpieStore.data, managedVersionsInitialized])
+  }, [
+    managedMagpieStore.data,
+    managedMagpieReleases.data,
+    managedVersionsInitialized,
+  ])
   const rows = useMemo<{ vm: Vm; kernel: KernelId }[]>(
     () =>
       (dashboard.data?.vms || [])
@@ -219,6 +255,15 @@ export function WrapSamplePage() {
     (product) => product.id === 'crag'
   )
   const cragOptions = cragProduct?.release_options
+  const managedVersionOptions = (component: 'magpie' | 'agy' | 'claude') => {
+    const available = managedMagpieReleases.data?.versions[component] || []
+    const installed = managedMagpieStore.data?.ready
+      ? managedMagpieStore.data.versions[component]
+      : null
+    return installed && !available.includes(installed)
+      ? [installed, ...available]
+      : available
+  }
 
   function cragReleaseLabel(tag?: string) {
     return formatCragReleaseLabel(tag, cragOptions)
@@ -565,6 +610,7 @@ export function WrapSamplePage() {
               void dashboard.refetch()
               if (canEdit) {
                 void managedMagpieStore.refetch()
+                void managedMagpieReleases.refetch()
                 void cragHost.refetch()
                 void qc.refetchQueries?.({
                   queryKey: maintenanceQueryOptions.queryKey,
@@ -643,60 +689,128 @@ export function WrapSamplePage() {
             <div className='grid gap-3 sm:grid-cols-3'>
               <div className='space-y-1.5'>
                 <Label htmlFor='managed-magpie-version'>Magpie CLI</Label>
-                <Input
-                  id='managed-magpie-version'
+                <Select
                   value={managedVersions.magpie_version}
-                  onChange={(event) => {
+                  onValueChange={(value) => {
                     setManagedVersionsInitialized(true)
                     setManagedVersions((previous) => ({
                       ...previous,
-                      magpie_version: event.target.value,
+                      magpie_version: value,
                     }))
                   }}
-                  disabled={!canEdit || installManagedMagpie.isPending}
-                  autoComplete='off'
-                  spellCheck={false}
-                />
+                  disabled={
+                    !canEdit ||
+                    installManagedMagpie.isPending ||
+                    !managedMagpieReleases.data
+                  }
+                >
+                  <SelectTrigger id='managed-magpie-version'>
+                    <SelectValue placeholder='选择版本' />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {managedVersionOptions('magpie').map((version) => (
+                      <SelectItem key={version} value={version}>
+                        {version}
+                        {managedMagpieStore.data?.versions.magpie === version
+                          ? '（当前已安装）'
+                          : ''}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
               </div>
               <div className='space-y-1.5'>
                 <Label htmlFor='managed-agy-version'>AgY CLI（Gemini）</Label>
-                <Input
-                  id='managed-agy-version'
+                <Select
                   value={managedVersions.agy_version}
-                  onChange={(event) => {
+                  onValueChange={(value) => {
                     setManagedVersionsInitialized(true)
                     setManagedVersions((previous) => ({
                       ...previous,
-                      agy_version: event.target.value,
+                      agy_version: value,
                     }))
                   }}
-                  disabled={!canEdit || installManagedMagpie.isPending}
-                  autoComplete='off'
-                  spellCheck={false}
-                />
+                  disabled={
+                    !canEdit ||
+                    installManagedMagpie.isPending ||
+                    !managedMagpieReleases.data
+                  }
+                >
+                  <SelectTrigger id='managed-agy-version'>
+                    <SelectValue placeholder='选择版本' />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {managedVersionOptions('agy').map((version) => (
+                      <SelectItem key={version} value={version}>
+                        {version}
+                        {managedMagpieStore.data?.versions.agy === version
+                          ? '（当前已安装）'
+                          : ''}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
               </div>
               <div className='space-y-1.5'>
                 <Label htmlFor='managed-claude-version'>Claude Code</Label>
-                <Input
-                  id='managed-claude-version'
+                <Select
                   value={managedVersions.claude_version}
-                  onChange={(event) => {
+                  onValueChange={(value) => {
                     setManagedVersionsInitialized(true)
                     setManagedVersions((previous) => ({
                       ...previous,
-                      claude_version: event.target.value,
+                      claude_version: value,
                     }))
                   }}
-                  disabled={!canEdit || installManagedMagpie.isPending}
-                  autoComplete='off'
-                  spellCheck={false}
-                />
+                  disabled={
+                    !canEdit ||
+                    installManagedMagpie.isPending ||
+                    !managedMagpieReleases.data
+                  }
+                >
+                  <SelectTrigger id='managed-claude-version'>
+                    <SelectValue placeholder='选择版本' />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {managedVersionOptions('claude').map((version) => (
+                      <SelectItem key={version} value={version}>
+                        {version}
+                        {managedMagpieStore.data?.versions.claude === version
+                          ? '（当前已安装）'
+                          : ''}
+                        {managedMagpieReleases.data?.stable.claude === version
+                          ? '（官方 Stable）'
+                          : ''}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
               </div>
             </div>
 
+            {managedMagpieReleases.isLoading ? (
+              <p role='status' className='text-sm text-muted-foreground'>
+                正在读取官方稳定版本列表
+              </p>
+            ) : null}
+            {managedMagpieReleases.data?.stale ? (
+              <p className='text-sm text-muted-foreground'>
+                上游暂时不可用，当前显示上次成功获取的官方版本列表
+              </p>
+            ) : null}
+            {managedMagpieReleases.error && canEdit ? (
+              <p role='alert' className='text-sm text-destructive'>
+                {managedMagpieReleases.error.message}
+              </p>
+            ) : null}
+
             <div className='flex flex-wrap items-center gap-3'>
               <Button
-                disabled={!canEdit || installManagedMagpie.isPending}
+                disabled={
+                  !canEdit ||
+                  !managedMagpieReleases.data ||
+                  installManagedMagpie.isPending
+                }
                 onClick={() =>
                   installManagedMagpie.mutate({
                     magpie_version: managedVersions.magpie_version.trim(),

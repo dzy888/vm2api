@@ -49,6 +49,14 @@ export type ManagedMagpieStore = {
   runtime_arch: string | null
 }
 
+export type ManagedMagpieReleaseCatalog = {
+  versions: { magpie: string[]; agy: string[]; claude: string[] }
+  stable: { claude: string }
+  recommended: { magpie: string; agy: string; claude: string }
+  fetched_at: string
+  stale?: boolean
+}
+
 type ManagedMagpieInstallJob = {
   state: 'running' | 'completed' | 'failed'
   stage: string
@@ -71,6 +79,16 @@ export function managedMagpieStoreQueryOptions() {
     queryKey: ['panel', 'managed-magpie-store'] as const,
     queryFn: () => api<ManagedMagpieStore>('/api/panel/kernels/magpie'),
     staleTime: 30_000,
+    retry: false,
+  })
+}
+
+export function managedMagpieReleaseCatalogQueryOptions() {
+  return queryOptions({
+    queryKey: ['panel', 'managed-magpie-release-catalog'] as const,
+    queryFn: () =>
+      api<ManagedMagpieReleaseCatalog>('/api/panel/kernels/magpie/releases'),
+    staleTime: 5 * 60_000,
     retry: false,
   })
 }

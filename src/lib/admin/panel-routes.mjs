@@ -242,6 +242,7 @@ import {
 import { currentManagedMagpieVersion } from '../vm/magpie-managed.mjs'
 import {
   managedMagpieInstallJob,
+  managedMagpieReleaseCatalog,
   managedMagpieStoreStatus,
   startManagedMagpieInstall,
 } from './magpie-store-manager.mjs'
@@ -5912,6 +5913,19 @@ export function createPanelHandler(ctx) {
       }
       if (req.method === 'GET' && p === '/api/panel/kernels/magpie') {
         return json(res, 200, panel.ok(managedMagpieStoreStatus(cfg.paths.project)))
+      }
+      if (req.method === 'GET' && p === '/api/panel/kernels/magpie/releases') {
+        try {
+          return json(res, 200, panel.ok(await managedMagpieReleaseCatalog()))
+        } catch (error) {
+          return json(res, 502, {
+            ok: false,
+            error: {
+              code: error.code || 'magpie_release_catalog_unavailable',
+              message: error.message || '读取官方托管 Magpie 版本目录失败',
+            },
+          })
+        }
       }
       if (req.method === 'POST' && p === '/api/panel/kernels/magpie/install') {
         const body = await readBody(req, 4 * 1024)
