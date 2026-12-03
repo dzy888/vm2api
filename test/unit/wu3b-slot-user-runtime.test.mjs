@@ -197,8 +197,10 @@ test('vm-runtime Docker user mounts, label-gated /etc overrides, slotContainerCo
   assert.ok(gatedArgs.some((a) => a.endsWith(':/etc/os-release:ro')))
   assert.ok(gatedArgs.some((a) => a.endsWith(':/etc/localtime:ro')))
   assert.ok(gatedArgs.some((a) => a.endsWith(':/etc/timezone:ro')))
-  const magpieArgs = computerDockerArgs({ dir: compDir, mac: '02:00:00:00:00:01', mountDmi: true })
+  const magpieArgs = computerDockerArgs({ dir: compDir, mac: '02:00:00:00:00:01' })
   assert.ok(magpieArgs.some((a) => a.includes('/system/dmi/id:/etc/kin-dmi:ro')))
+  assert.ok(magpieArgs.some((a) => a.includes('/system/hardware:/etc/kin-hardware:ro')))
+  assert.ok(!magpieArgs.some((a) => a.includes(':/proc/')))
   assert.ok(!magpieArgs.some((a) => a.includes('/sys/class/dmi/id/')))
 
   // dockerSlotUserArgs: custom user vs legacy kincli

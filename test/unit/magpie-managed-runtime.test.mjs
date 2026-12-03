@@ -260,7 +260,7 @@ test('组合版本将 Claude 固定到独立文件，切换 current 不影响既
   assert.equal(validateManagedMagpiePayload(root, pinned).ok, true)
 })
 
-test('Docker Magpie slots keep seeded hardware identity stable and mount per-slot proc views', (t) => {
+test('Docker Magpie slots keep seeded hardware identity in the per-slot hardware directory', (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mp-identity-'))
   fs.mkdirSync(path.join(root, 'vms'), { recursive: true })
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
@@ -303,9 +303,9 @@ test('Docker Magpie slots keep seeded hardware identity stable and mount per-slo
   for (const field of ['boot_id', 'cpuinfo', 'kernel_release', 'product_uuid', 'product_serial']) {
     assert.notEqual(observed[0][field], observed[1][field], `${field} must differ between slots`)
   }
-  const mounts = computerDockerArgs({ dir: observed[0].dir, mac: '02:11:11:11:11:11', mountDmi: true })
-  assert.ok(mounts.some((arg) => arg.endsWith(':/proc/sys/kernel/random/boot_id:ro')))
-  assert.ok(mounts.some((arg) => arg.endsWith(':/proc/cpuinfo:ro')))
+  const mounts = computerDockerArgs({ dir: observed[0].dir, mac: '02:11:11:11:11:11' })
+  assert.ok(mounts.some((arg) => arg.endsWith(':/etc/kin-hardware:ro')))
+  assert.ok(!mounts.some((arg) => arg.includes(':/proc/')))
   assert.ok(mounts.some((arg) => arg.endsWith(':/etc/kin-dmi:ro')))
 })
 

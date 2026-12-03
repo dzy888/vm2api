@@ -1565,7 +1565,7 @@ export function dockerImageHasRegularEtcTargets(image, { run = sh } = {}) {
 }
 
 /** Read-only persona mounts for a non-KVM kin-os container. */
-export function computerDockerArgs({ dir, mac, hostOf = (p) => p, regularEtcTargets = false, mountDmi = false }) {
+export function computerDockerArgs({ dir, mac, hostOf = (p) => p, regularEtcTargets = false }) {
   const etc = path.join(dir, 'system', 'etc')
   const args = [
     '--mac-address',
@@ -1581,18 +1581,6 @@ export function computerDockerArgs({ dir, mac, hostOf = (p) => p, regularEtcTarg
     '-v',
     `${hostOf(path.join(dir, 'system', 'hardware'))}:/etc/kin-hardware:ro`,
   ]
-  // Docker exposes /sys/class/dmi as a read-only kernel hierarchy, so binding
-  // individual files there is rejected by runc. The guest identity reader uses
-  // the per-slot /etc/kin-dmi directory mounted above instead.
-  if (mountDmi) {
-    for (const [name, target] of [
-      ['boot_id', '/proc/sys/kernel/random/boot_id'],
-      ['cpuinfo', '/proc/cpuinfo'],
-    ]) {
-      const source = path.join(dir, 'system', 'hardware', name)
-      if (regularNonSymlinkFile(source)) args.push('-v', `${hostOf(source)}:${target}:ro`)
-    }
-  }
   if (regularEtcTargets) {
     for (const name of ['os-release', 'localtime', 'timezone']) {
       const src = path.join(etc, name)
@@ -2474,7 +2462,7 @@ async function startVmRuntimeAdmitted(
         projectRoot,
       }),
       ...machineMounts,
-      ...computerDockerArgs({ dir: computer.dir, mac: computer.mac, hostOf, regularEtcTargets, mountDmi: magpie }),
+      ...computerDockerArgs({ dir: computer.dir, mac: computer.mac, hostOf, regularEtcTargets }),
       ...cragCustomOsDockerMountArgs(vm, {
         routing: resolvedRouting,
         projectRoot,
