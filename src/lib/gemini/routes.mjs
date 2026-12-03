@@ -2850,6 +2850,7 @@ export function createGeminiPanelHandler({
       status: null,
       action: null,
       runtime: slot.runtime || null,
+      managedAgY: slot.mode === 'managed' && pref.inference_backend === 'agy-cli',
       schedulable: typeof slot.schedulable === 'boolean' ? slot.schedulable : undefined,
     }
   }
@@ -2902,6 +2903,7 @@ export function createGeminiPanelHandler({
       nowMs: now(),
       slotPref: {
         ...slotPrefs.resolved(value?.id),
+        ...(binding.managedAgY && binding.schedulable !== true ? { schedulable: false } : {}),
         subscription_expires_account: slotPrefs.get(value?.id).subscription_expires_account,
       },
       globalConfig: slotPrefs.getConfig(),
@@ -2948,7 +2950,9 @@ export function createGeminiPanelHandler({
           magpie_slot_id: magpieSlotId,
           magpie_slot_status: binding.status,
           magpie_slot_action: binding.action,
-          schedulable: binding.status ? false : binding.schedulable ?? true,
+          // Managed AgY readiness changes after credential binding. The
+          // scheduler always checks the live slot as well as this preference.
+          schedulable: !binding.status && (binding.managedAgY || binding.schedulable !== false),
           ...(slot?.runtime || options?.runtime || binding.runtime
             ? { runtime: slot?.runtime || options?.runtime || binding.runtime }
             : {}),

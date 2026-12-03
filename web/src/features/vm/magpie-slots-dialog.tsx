@@ -149,6 +149,8 @@ export function MagpieSlotsDialog({
                     toast.success(status.message || '账号已绑定并通过出口校验')
                     await invalidate()
                     await refreshSlots()
+                  } else if (status.code === 'magpie_agy_auth_required') {
+                    toast.error(status.message || '请配置 KIN_MAGPIE_AGY_AUTH_FILE 后重试绑定')
                   } else {
                     toast.error(status.message || status.reason || '账号或出口校验未通过')
                   }
@@ -170,7 +172,7 @@ export function MagpieSlotsDialog({
               } catch (error) { toast.error((error as Error).message) }
             } else action.mutate({ id: slot.id, verb: verb === 'repair' ? 'repair-kernel' : verb })
           }}>{verb === 'login'
-            ? slot.login?.account_verified ? '重新登录' : loginConfirmation[slot.id] ? '确认登录' : '登录'
+            ? slot.login?.account_verified ? '重新登录' : loginConfirmation[slot.id] ? '确认登录' : magpieSlotBackend(slot) === 'agy-cli' ? '绑定凭据' : '登录'
             : ({ start: '启动', stop: '停止', probe: '探测', reload: '重载', recalibrate: '重校准', repair: '按内核配置修复' } as const)[verb]}</Button>)}
           {['missing', 'drift', 'unregistered'].includes(slot.status) && <Button size='sm' variant='outline' disabled={action.isPending} onClick={() => action.mutate({ id: slot.id, verb: 'repair-panel' })}>按面板配置修复</Button>}
           <Button size='sm' variant='outline' disabled={action.isPending || ['missing', 'drift', 'unregistered'].includes(slot.status)} onClick={() => action.mutate({ id: slot.id, verb: slot.schedulable ? 'disable' : 'enable' })}>{slot.schedulable ? '关闭调度' : slot.enable_status === 'pending_enable' ? '探测后启用' : '开启调度'}</Button>

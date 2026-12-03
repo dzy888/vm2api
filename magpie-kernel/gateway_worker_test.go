@@ -477,7 +477,7 @@ func TestGatewayEnvironmentKeepsHomeAndPinsCLI(t *testing.T) {
 	}
 }
 
-func TestGatewayEnvironmentRequiresExistingAgYAuthentication(t *testing.T) {
+func TestGatewayEnvironmentStartsRegardlessOfAgYAuthentication(t *testing.T) {
 	raw, _ := gatewayFixture(t)
 	raw.Magpie.Backend, raw.Magpie.AgYBin = "agy-cli", "/opt/kin/store/agy/current/agy"
 	home, state := t.TempDir(), t.TempDir()
@@ -485,18 +485,20 @@ func TestGatewayEnvironmentRequiresExistingAgYAuthentication(t *testing.T) {
 	for _, name := range []string{"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"} {
 		t.Setenv(name, "")
 	}
-	if _, err := gatewayEnvironment(raw.Magpie, state); err == nil {
-		t.Fatal("missing AgY authentication was accepted")
+	if _, err := gatewayEnvironment(raw.Magpie, state); err != nil {
+		t.Fatalf("missing credentials prevented startup: %v", err)
 	}
 	dir := filepath.Join(home, ".gemini", "antigravity-cli")
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "antigravity-oauth-token"), []byte(`{"token":{"access_token":"a","refresh_token":"r","expiry":"future"}}`), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := gatewayEnvironment(raw.Magpie, state); err != nil {
-		t.Fatal(err)
+	for _, content := range []string{`{bad`, `{"token":{"access_token":"a","refresh_token":"r","expiry":"2035-01-01T00:00:00Z"}}`} {
+		if err := os.WriteFile(filepath.Join(dir, "antigravity-oauth-token"), []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := gatewayEnvironment(raw.Magpie, state); err != nil {
+			t.Fatalf("credential file prevented startup: %v", err)
+		}
 	}
 }
 

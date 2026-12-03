@@ -29,13 +29,12 @@ const DEFAULT_SLOT_SYNC_TARGETS = Object.freeze([
   'adapter_gateway_key',
   'adapter_admin_key',
   'adapter_web_key',
-  'agy_home_credentials',
   'kernel_config',
   'worker_config',
   'credentials',
   'managed_preset',
 ])
-const SYNC_TARGETS = new Set([...DEFAULT_SLOT_SYNC_TARGETS, 'claude_profile'])
+const SYNC_TARGETS = new Set([...DEFAULT_SLOT_SYNC_TARGETS, 'claude_profile', 'agy_home_credentials'])
 const PUBLISH_SCOPES = new Set(['license', 'host'])
 const MUTATE_SCOPES = new Set(['license', 'host', 'all'])
 
@@ -431,6 +430,7 @@ export function resolveSlotAgentConnection(projectRoot, vm, opts = {}) {
  * Push host-authored slot files (`kernel.json`, `worker.json`, `.claude/credentials.json`,
  * `managed-settings.d/*.json`) atomically to the guest `kin-slot-agent` over `agent.sock`.
  * Missing optional host files are skipped cleanly; any RPC rejection fails closed.
+ * AgY OAuth is synced only when explicitly requested during credential binding.
  */
 export async function syncCustomKvmSlotFiles(projectRoot, vm, opts = {}) {
   const vmId = String(vm?.id || vm?.vmId || '').trim()

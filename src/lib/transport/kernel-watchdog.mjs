@@ -26,6 +26,7 @@ import {
 } from './rust-kernel-supervisor.mjs'
 import { resolveInferenceEngine } from '../vm/slot-engine.mjs'
 import { magpieEgressReady, checkPinnedMagpieProxy } from '../vm/magpie-egress.mjs'
+import { managedMagpieAllowsPendingUpstream } from '../vm/magpie-managed.mjs'
 import { isManagedMagpieVm } from '../vm/vm-kind.mjs'
 import { slotHost } from '../vm/slot-host.mjs'
 import { dockerRequest } from '../cluster/docker-remote.mjs'
@@ -277,6 +278,8 @@ export function createKernelWatchdog({
       if (held.has(vm.id)) return
       if (observed?.state === 'running') {
         if (vm.magpie_auth_failed || !magpieEgressReady(vm)) return
+        // Initial AgY binding must pass explicit login and egress verification.
+        if (vm.magpie_login_egress_verified !== true && managedMagpieAllowsPendingUpstream(vm)) return
         if (root && !checkPinnedMagpieProxy(root, vm).ok) return
         const at = now()
         const current = await health({ vmId: vm.id, vm, homeDir: home }, { timeoutMs: 5000 })

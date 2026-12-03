@@ -1,5 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 import {
   inspectManagedMagpieCredential,
   managedMagpieLoginPin,
@@ -68,7 +71,7 @@ test('AgY credentials require the provider token object and a live expiry', () =
   )
 })
 
-test('login plan distinguishes Claude Web auth and deployment-provided AgY auth', () => {
+test('login plan distinguishes Claude Web auth and deployment-provided AgY auth', (t) => {
   assert.deepEqual(managedMagpieLoginPlan('/project', managedVm(), {}), {
     backend: 'claude',
     method: 'magpie-web',
@@ -77,14 +80,19 @@ test('login plan distinguishes Claude Web auth and deployment-provided AgY auth'
     credential_source: 'magpie-container-home',
     completion: '通过 Magpie Web 登录后，确认槽内 Claude CLI 凭据并执行账号探测',
   })
-  assert.throws(() => managedMagpieLoginPlan('/project', managedVm('agy-cli'), { agyAuthFile: '' }), {
-    code: 'magpie_agy_auth_missing',
-  })
-  const agy = managedMagpieLoginPlan('/project', managedVm('agy-cli'), { agyAuthFile: '/deployment/agy.json' })
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'magpie-login-plan-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const vm = managedVm('agy-cli')
+  const agy = managedMagpieLoginPlan(root, vm)
+  assert.equal(agy.credential_required, true)
   assert.equal(agy.method, 'deployment-credential')
   assert.equal(agy.credential_path, '/config/home/.gemini/antigravity-cli/antigravity-oauth-token')
   assert.equal(agy.completion, 'AgY CLI 使用部署配置的 OAuth 文件；该接口不会启动或伪造新的授权')
   assert.equal(Object.hasOwn(agy, 'configured_auth_file'), false)
+  const credential = path.join(root, 'vms', vm.id, 'cli-home', '.gemini', 'antigravity-cli', 'antigravity-oauth-token')
+  fs.mkdirSync(path.dirname(credential), { recursive: true })
+  fs.writeFileSync(credential, JSON.stringify({ token: { access_token: 'a', refresh_token: 'r', expiry: '2035-01-01T00:00:00Z' } }))
+  assert.equal(managedMagpieLoginPlan(root, vm).credential_required, false)
 })
 
 test('credential reader is required and state never returns credential values', async () => {

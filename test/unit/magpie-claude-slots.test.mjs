@@ -16,6 +16,8 @@ import {
 import { slotAllowsModel } from '../../src/lib/pool/slot-model-gate.mjs'
 import { getVm, listVms } from '../../src/lib/vm/vm-registry.mjs'
 import { createGeminiSlotPrefs } from '../../src/lib/gemini/slot-prefs.mjs'
+import { prepareManagedMagpie, waitManagedMagpie } from '../../src/lib/vm/magpie-managed.mjs'
+import { evaluateSlotGate } from '../../src/lib/pool/schedule-eligibility.mjs'
 
 function setup(project, manifest, getMagpieSlotsService = undefined, options = {}) {
   const response = {}
@@ -209,6 +211,41 @@ test('shared creation rejects conflicting Magpie backend/provider and model pref
   }
 })
 
+test('a managed Gemini slot starts with a live kernel socket and is parked until credential binding', async (t) => {
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), 'magpie-agy-empty-create-'))
+  t.after(() => fs.rmSync(project, { recursive: true, force: true }))
+  seedManagedMagpieStore(project, t)
+  const id = 'gemini-empty-slot'
+  const { handle, response } = setup(project, {
+    id, kernel: 'magpie', managed: true, backend: 'agy-cli', runtime_type: 'docker',
+  }, undefined, {
+    startSlotReady: async (vm) => {
+      const paths = prepareManagedMagpie(project, vm, { agyAuthFile: '' })
+      const socket = http.createServer((req, res) => {
+        assert.equal(req.headers['x-kin-internal-token'], fs.readFileSync(paths.token, 'utf8').trim())
+        res.writeHead(503).end(JSON.stringify({ slot: id, ok: false, ready: false }))
+      })
+      t.after(() => new Promise((resolve) => socket.close(resolve)))
+      await new Promise((resolve) => socket.listen(paths.socket, resolve))
+      const ready = await waitManagedMagpie(paths, id, { timeoutMs: 0, allowUpstreamPending: true })
+      assert.equal(ready.upstream_ready, false)
+      return {
+        ok: ready.ok, rust_ok: ready.ok,
+        docker: { runtime: { type: 'docker', worker_socket: paths.socket, kernel_socket: paths.socket, worker_token_file: paths.token } },
+      }
+    },
+  })
+  await handle({ method: 'POST', url: '/api/panel/vms/create' }, {}, new URL('http://localhost/api/panel/vms/create'))
+  assert.equal(response.status, 200, JSON.stringify(response.body))
+  const vm = getVm(project, id)
+  assert.equal(vm.status, 'running')
+  assert.equal(vm.schedulable, false)
+  assert.equal(vm.unschedulable.reason, 'no_credential')
+  assert.equal(vm.magpie_account, null)
+  assert.equal(fs.statSync(vm.runtime.kernel_socket).isSocket(), true)
+  assert.equal(evaluateSlotGate(vm).ok, false)
+})
+
 test('shared managed creation creates a Gemini environment with the Magpie slot runtime', async (t) => {
   const project = fs.mkdtempSync(path.join(os.tmpdir(), 'magpie-shared-environment-'))
   t.after(() => fs.rmSync(project, { recursive: true, force: true }))
@@ -257,7 +294,7 @@ test('shared managed creation creates a Gemini environment with the Magpie slot 
   assert.equal(slotPrefs.resolved('gem-environment-id').magpie_slot_id, 'managed-shared-environment')
   assert.equal(slotPrefs.resolved('gem-environment-id').inference_backend, 'agy-cli')
   assert.deepEqual(slotPrefs.resolved('gem-environment-id').runtime, runtime)
-  assert.equal(slotPrefs.resolved('gem-environment-id').schedulable, false)
+  assert.equal(slotPrefs.resolved('gem-environment-id').schedulable, true)
 })
 
 test('shared managed creation rolls back the slot when Gemini environment creation fails', async (t) => {

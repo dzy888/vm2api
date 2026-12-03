@@ -301,25 +301,28 @@ test('readSlotAgentToken, resolveSlotAgentConnection, and syncCustomKvmSlotFiles
     'adapter_gateway_key',
     'adapter_admin_key',
     'adapter_web_key',
-    'agy_home_credentials',
     'kernel_config',
     'worker_config',
     'credentials',
     'managed_preset:10-workstation.json',
   ])
-  assert.equal(pushed.length, 8)
-  assert.deepEqual(pushed.slice(0, 4).map((request) => request.params.target), [
+  assert.equal(pushed.length, 7)
+  assert.deepEqual(pushed.slice(0, 3).map((request) => request.params.target), [
     'adapter_gateway_key',
     'adapter_admin_key',
     'adapter_web_key',
-    'agy_home_credentials',
   ])
   assert.deepEqual(pushed.slice(0, 3).map((request) => Buffer.from(request.params.content_b64, 'base64').toString()), [
     'gateway-secret\n',
     'admin-secret\n',
     'web-secret\n',
   ])
-  assert.equal(Buffer.from(pushed[3].params.content_b64, 'base64').toString(), '{"token":{"access_token":"a"}}\n')
+  const agyTargets = ['agy_home_credentials']
+  const binding = await syncCustomKvmSlotFiles(root, vm, { socketPath, homeDir, targets: agyTargets, requiredTargets: agyTargets })
+  assert.equal(binding.ok, true)
+  assert.deepEqual(binding.synced, agyTargets)
+  assert.equal(pushed.at(-1).params.target, 'agy_home_credentials')
+  assert.equal(Buffer.from(pushed.at(-1).params.content_b64, 'base64').toString(), '{"token":{"access_token":"a"}}\n')
 
   // Subset target sync only sends worker_config.
   const subsetPushed = []

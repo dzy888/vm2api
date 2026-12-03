@@ -1,4 +1,4 @@
-import { managedMagpieBackend, readManagedMagpieWebURL } from './magpie-managed.mjs'
+import { hasManagedMagpieAgyCredential, managedMagpieBackend, readManagedMagpieWebURL } from './magpie-managed.mjs'
 import { vmHasClaudeCredential } from './vm-registry.mjs'
 import { isCodexVm, isManagedMagpieVm } from './vm-kind.mjs'
 
@@ -40,7 +40,7 @@ export function inspectManagedMagpieCredential(backend, document, { now = Date.n
   throw loginError('magpie_backend_invalid', '不支持的 Magpie 登录后端', 400)
 }
 
-export function managedMagpieLoginPlan(projectRoot, vm, { agyAuthFile = process.env.KIN_MAGPIE_AGY_AUTH_FILE } = {}) {
+export function managedMagpieLoginPlan(projectRoot, vm) {
   if (vm?.managed !== true || vm.status !== 'running') {
     throw loginError('managed_magpie_not_running', '只有运行中的托管 Magpie 槽可以登录')
   }
@@ -55,14 +55,12 @@ export function managedMagpieLoginPlan(projectRoot, vm, { agyAuthFile = process.
       completion: '通过 Magpie Web 登录后，确认槽内 Claude CLI 凭据并执行账号探测',
     }
   }
-  if (!String(agyAuthFile || '').trim()) {
-    throw loginError('magpie_agy_auth_missing', 'AgY CLI 登录未配置 KIN_MAGPIE_AGY_AUTH_FILE')
-  }
   return {
     backend,
     method: 'deployment-credential',
     credential_path: '/config/home/.gemini/antigravity-cli/antigravity-oauth-token',
     credential_source: 'deployment-auth-file',
+    credential_required: !hasManagedMagpieAgyCredential(projectRoot, vm),
     completion: 'AgY CLI 使用部署配置的 OAuth 文件；该接口不会启动或伪造新的授权',
   }
 }

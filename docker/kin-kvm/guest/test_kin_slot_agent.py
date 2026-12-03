@@ -263,12 +263,14 @@ class KinSlotAgentRpcTests(unittest.TestCase):
         self.assertEqual(stat.S_IMODE(agy_path.stat().st_mode), 0o600)
         custom_home = self.state_dir / "home" / "custom-user"
         custom_claude = custom_home / ".claude"
+        slot_uid = 12345 if os.geteuid() == 0 else os.getuid()
+        slot_gid = 12345 if os.geteuid() == 0 else os.getgid()
         custom_cfg = agent.AgentConfig(
             token=self.token, state_dir=self.state_dir, claude_dir=custom_claude,
             run_dir=self.run_dir, crag_root=self.crag_root, managed_preset_dir=self.managed_dir,
             store_dir=self.store_dir, machine_id_file=self.machine_id_file,
             crag_pid_file=self.crag_pid_file, dmi_dir=self.dmi_dir,
-            kincli_uid=os.getuid(), kincli_gid=os.getgid(), project_mounts=False,
+            kincli_uid=slot_uid, kincli_gid=slot_gid, project_mounts=False,
         )
         custom_service = agent.SlotAgentService(custom_cfg)
         custom_result = custom_service.handle_request({
@@ -279,8 +281,8 @@ class KinSlotAgentRpcTests(unittest.TestCase):
         custom_agy_path = custom_home / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
         self.assertEqual(custom_agy_path.read_bytes(), agy)
         self.assertEqual(stat.S_IMODE(custom_agy_path.stat().st_mode), 0o600)
-        if os.geteuid() == 0:
-            self.assertEqual((agy_path.stat().st_uid, agy_path.stat().st_gid), (os.getuid(), os.getgid()))
+        for private_path in (custom_agy_path, custom_agy_path.parent, custom_agy_path.parent.parent):
+            self.assertEqual((private_path.stat().st_uid, private_path.stat().st_gid), (slot_uid, slot_gid))
 
         for target in ("adapter_gateway_key", "adapter_admin_key", "adapter_web_key"):
             oversized = b"a" * (agent.MAX_ADAPTER_KEY_BYTES + 1)

@@ -324,22 +324,8 @@ func gatewayEnvironment(m gatewayMagpieConfig, state string) ([]string, error) {
 			return nil, err
 		}
 	}
-	if m.Backend == "agy-cli" {
-		data, err := os.ReadFile(filepath.Join(home, ".gemini", "antigravity-cli", "antigravity-oauth-token"))
-		if err != nil {
-			return nil, err
-		}
-		var auth struct {
-			Token struct {
-				Access  string `json:"access_token"`
-				Refresh string `json:"refresh_token"`
-				Expiry  string `json:"expiry"`
-			} `json:"token"`
-		}
-		if json.Unmarshal(data, &auth) != nil || auth.Token.Access == "" || auth.Token.Refresh == "" || auth.Token.Expiry == "" {
-			return nil, errors.New("invalid Antigravity OAuth token")
-		}
-	}
+	// AgY reads its slot's OAuth file when serving requests. The adapter
+	// must listen before login so an unbound slot can receive credentials.
 	web, err := readSecret(m.WebKeyFile)
 	if err != nil {
 		return nil, err

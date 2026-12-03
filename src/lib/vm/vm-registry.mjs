@@ -754,7 +754,7 @@ export function recordManagedMagpieVerification(
   observed,
   verified,
   at = Date.now(),
-  { authFailed = false, automatic = false, pin = null, account = null } = {},
+  { authFailed = false, automatic = false, pin = null, account = null, deferScheduling = false } = {},
 ) {
   if (!projectRoot || !isManagedMagpieVm(observed)) return false
   const current = getVm(projectRoot, observed.id)
@@ -796,7 +796,7 @@ export function recordManagedMagpieVerification(
     }
     if (verified) delete record.magpie_auth_failed
     else if (authFailed) record.magpie_auth_failed = true
-    if (verified && record.unschedulable?.reason === 'no_credential') {
+    if (verified && !deferScheduling && record.unschedulable?.reason === 'no_credential') {
       applyClearUnschedulable(record, { by: 'credential_present' })
     } else if (!verified && !record.unschedulable) {
       applyUnschedulable(record, 'no_credential')

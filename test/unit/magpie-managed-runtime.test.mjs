@@ -7,7 +7,7 @@ import path from 'node:path'
 import test from 'node:test'
 import {
   currentManagedMagpieVersion, managedMagpieBackend, managedMagpieConfig, managedMagpiePaths, managedMagpieVersions, prepareManagedMagpie,
-  consumeManagedMagpieWebLoginToken, issueManagedMagpieWebLoginToken,
+  consumeManagedMagpieWebLoginToken, installManagedMagpieAgyCredential, issueManagedMagpieWebLoginToken,
   reloadManagedMagpie, reportManagedMagpieLoginEgress, rotateManagedMagpieKey, validateManagedMagpiePayload, waitManagedMagpie,
 } from '../../src/lib/vm/magpie-managed.mjs'
 import { isManagedMagpieVm } from '../../src/lib/vm/vm-kind.mjs'
@@ -189,23 +189,25 @@ test('旧 current store 布局保持可用且不 pin 到不存在的版本目录
   assert.equal(managedMagpieConfig(vm).agy_bin, '/opt/kin/store/agy/current/agy')
 })
 
-test('AgY 托管槽启动前报告缺失或无效的部署凭据', (t) => {
+test('AgY 托管槽允许缺失或无效的部署凭据，登录阶段明确报错', (t) => {
   const { root, vm } = fixture(t, 'agy-cli')
-  assert.throws(() => prepareManagedMagpie(root, vm, { agyAuthFile: '' }), {
-    code: 'magpie_agy_auth_missing',
-  })
-
+  const credential = path.join(root, 'vms', vm.id, 'cli-home', '.gemini', 'antigravity-cli', 'antigravity-oauth-token')
+  const missing = path.join(root, 'missing-agy-auth.json')
   const invalid = path.join(root, 'invalid-agy-auth.json')
-  fs.writeFileSync(invalid, '{broken')
-  assert.throws(() => prepareManagedMagpie(root, vm, { agyAuthFile: invalid }), {
-    code: 'magpie_agy_auth_invalid',
-  })
-
   const incomplete = path.join(root, 'incomplete-agy-auth.json')
+  fs.writeFileSync(invalid, '{broken')
   fs.writeFileSync(incomplete, JSON.stringify({ token: { access_token: 'access' } }))
-  assert.throws(() => prepareManagedMagpie(root, vm, { agyAuthFile: incomplete }), {
-    code: 'magpie_agy_auth_invalid',
-  })
+
+  for (const [agyAuthFile, code] of [
+    ['', 'magpie_agy_auth_missing'],
+    [missing, 'magpie_agy_auth_missing'],
+    [invalid, 'magpie_agy_auth_invalid'],
+    [incomplete, 'magpie_agy_auth_invalid'],
+  ]) {
+    assert.equal(prepareManagedMagpie(root, vm, { agyAuthFile }).socket, managedMagpiePaths(root, vm.id).socket)
+    assert.equal(fs.existsSync(credential), false)
+    assert.throws(() => installManagedMagpieAgyCredential(root, vm, { agyAuthFile }), { code })
+  }
 })
 
 test('AgY OAuth 凭据以 0600 staging，并保留槽位内续期后的有效 token', (t) => {
@@ -226,10 +228,19 @@ test('AgY OAuth 凭据以 0600 staging，并保留槽位内续期后的有效 to
   assert.deepEqual(JSON.parse(fs.readFileSync(credential, 'utf8')), refreshed)
   assert.equal(fs.statSync(credential).mode & 0o777, 0o600)
 
+  assert.equal(installManagedMagpieAgyCredential(root, vm, { agyAuthFile: '' }), credential)
+  assert.deepEqual(JSON.parse(fs.readFileSync(credential, 'utf8')), refreshed)
+  assert.equal(installManagedMagpieAgyCredential(root, vm, { agyAuthFile: source }), credential)
+  assert.deepEqual(JSON.parse(fs.readFileSync(credential, 'utf8')), original)
+
   fs.writeFileSync(credential, '{broken')
-  assert.throws(() => prepareManagedMagpie(root, vm, { agyAuthFile: source }), {
-    code: 'magpie_agy_auth_invalid',
-  })
+  prepareManagedMagpie(root, vm, { agyAuthFile: source })
+  assert.equal(fs.readFileSync(credential, 'utf8'), '{broken')
+  const oldInode = fs.statSync(credential).ino
+  assert.equal(installManagedMagpieAgyCredential(root, vm, { agyAuthFile: source }), credential)
+  assert.notEqual(fs.statSync(credential).ino, oldInode)
+  assert.equal(fs.statSync(credential).mode & 0o777, 0o600)
+  assert.deepEqual(JSON.parse(fs.readFileSync(credential, 'utf8')), original)
 })
 
 test('有效的槽内 AgY token 可在部署源暂不可用时继续启动', (t) => {
@@ -504,6 +515,31 @@ test('健康等待通过标准 kernel.sock 并使用内部 token', async (t) => 
   await new Promise((resolve) => server.listen(paths.socket, resolve))
   t.after(() => new Promise((resolve) => server.close(resolve)))
   assert.equal((await waitManagedMagpie(paths, vm.id)).ok, true)
+})
+
+test('健康等待只将已连接的 AgY 账号待就绪响应视为启动成功', async (t) => {
+  const { root, vm } = fixture(t, 'agy-cli')
+  const paths = prepareManagedMagpie(root, vm, { agyAuthFile: '' })
+  const boot = { timeoutMs: 0, allowUpstreamPending: true }
+  fs.writeFileSync(paths.socket, '')
+  assert.equal((await waitManagedMagpie(paths, vm.id, boot)).ok, false)
+  fs.rmSync(paths.socket)
+
+  let status = 503
+  let body = { ok: false, ready: false, slot: vm.id }
+  const server = http.createServer((_req, res) => res.writeHead(status).end(JSON.stringify(body)))
+  t.after(() => new Promise((resolve) => server.close(resolve)))
+  await new Promise((resolve) => server.listen(paths.socket, resolve))
+
+  assert.deepEqual(await waitManagedMagpie(paths, vm.id, boot), { ok: true, upstream_ready: false, health: body })
+  assert.equal((await waitManagedMagpie(paths, vm.id, { timeoutMs: 0 })).ok, false)
+  body = { ...body, slot: 'another-slot' }
+  assert.equal((await waitManagedMagpie(paths, vm.id, boot)).ok, false)
+  body = { message: 'service unavailable' }
+  assert.equal((await waitManagedMagpie(paths, vm.id, boot)).ok, false)
+  status = 401
+  body = { ok: false, ready: false, slot: vm.id }
+  assert.equal((await waitManagedMagpie(paths, vm.id, boot)).ok, false)
 })
 
 test('登录出口失败会向托管内核上报受认证的指标事件', async (t) => {

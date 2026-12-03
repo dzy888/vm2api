@@ -23,6 +23,7 @@ import {
   validateManagedMagpieDependencies,
   unregisterManagedMagpie,
   managedKvmMagpieSharedStoreRoot,
+  managedMagpieAllowsPendingUpstream,
 } from './magpie-managed.mjs'
 import { beginMagpieEgressCheck, finishMagpieEgressCheck, invalidateMagpieEgress } from './magpie-egress.mjs'
 import { prepareMagpieIdentity } from './magpie-identity.mjs'
@@ -1228,7 +1229,7 @@ export async function writeWorkerFiles(vm, projectRoot, { transparent, routing, 
         ? undefined
         : ['worker_config']
       const requiredTargets = isManagedMagpieVm(vm)
-        ? ['kernel_config', 'adapter_gateway_key', 'adapter_admin_key', 'adapter_web_key', ...(vm.magpie_backend === 'agy-cli' ? ['agy_home_credentials'] : [])]
+        ? ['kernel_config', 'adapter_gateway_key', 'adapter_admin_key', 'adapter_web_key']
         : []
       const syncPromise = syncCustomKvmSlotFiles(projectRoot, vm, {
         runDir: paths.runDir,
@@ -2111,7 +2112,10 @@ async function startVmRuntimeAdmitted(
       const chownError = applyKvmBindChown(name, vm)
       if (chownError) return chownError
     }
-    const wired = await waitManagedMagpie(magpieFiles, vm.id, { timeoutMs: kvm ? (accelOpt === 'tcg' ? 480000 : 120000) : 25000 })
+    const wired = await waitManagedMagpie(magpieFiles, vm.id, {
+      timeoutMs: kvm ? (accelOpt === 'tcg' ? 480000 : 120000) : 25000,
+      allowUpstreamPending: managedMagpieAllowsPendingUpstream(vm),
+    })
     if (!wired.ok) return wired
     const webPort = publishedMagpieWebPort(name, magpieWebContainerPort(vm))
     if (!webPort) return { ok: false, code: 'magpie_web_port_missing', error: 'Managed Magpie Web port was not published' }

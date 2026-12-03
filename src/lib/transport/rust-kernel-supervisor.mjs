@@ -34,7 +34,7 @@ import {
   isVhostVsockUsable,
 } from '../vm/custom-os-runtime.mjs'
 import { isCodexVm, isManagedMagpieVm } from '../vm/vm-kind.mjs'
-import { managedMagpieConfig, prepareManagedMagpie } from '../vm/magpie-managed.mjs'
+import { managedMagpieAllowsPendingUpstream, managedMagpieConfig, managedMagpiePaths, prepareManagedMagpie, waitManagedMagpie } from '../vm/magpie-managed.mjs'
 import { isKvmRuntime, runtimeKind } from '../vm/runtime-kind.mjs'
 import { slotExecArgv } from '../vm/slot-exec.mjs'
 import { ensureHostPrivateDir } from '../vm/private-dir.mjs'
@@ -450,11 +450,27 @@ export function clusterProbeMs(exec, baseMs) {
   return vmNodeId(exec?.vm) ? Math.max(Number(baseMs) || 0, 3000) : baseMs
 }
 
+async function probeRuntimeHealth(exec, timeoutMs) {
+  if (isManagedMagpieVm(exec?.vm) && managedMagpieAllowsPendingUpstream(exec.vm)) {
+    const project = projectRootFromExec(exec)
+    if (project) {
+      const result = await waitManagedMagpie(managedMagpiePaths(project, exec.vm.id), exec.vm.id, {
+        timeoutMs: 0,
+        requestTimeoutMs: Math.max(timeoutMs, 2500),
+        allowUpstreamPending: true,
+      })
+      if (result.ok) return { ...result.health, ok: true, ready: true, upstream_ready: result.upstream_ready }
+      return result
+    }
+  }
+  return rustKernelHealth(exec, { timeoutMs })
+}
+
 async function waitForHealth(exec, timeoutMs, allowMissingCredential = false) {
   const deadline = Date.now() + Math.max(200, Number(timeoutMs) || 8000)
   let last = { ok: false, reason: 'not_ready' }
   while (Date.now() < deadline) {
-    last = await rustKernelHealth(exec, { timeoutMs: clusterProbeMs(exec, 400) })
+    last = await probeRuntimeHealth(exec, clusterProbeMs(exec, 400))
     if (runtimeReady(last, allowMissingCredential)) return { ok: true, reason: 'started_in_vm', health: last }
     await new Promise((resolve) => setTimeout(resolve, 80))
   }
@@ -488,7 +504,7 @@ async function waitForHealthOrExit(exec, { timeoutMs, container, runDockerExec, 
   let checkedProcess = false
   while (Date.now() < deadline) {
     if (!startCurrent(control)) return { ok: false, reason: 'start_cancelled' }
-    last = await rustKernelHealth(exec, { timeoutMs: clusterProbeMs(exec, 400) })
+    last = await probeRuntimeHealth(exec, clusterProbeMs(exec, 400))
     if (runtimeReady(last, allowMissingCredential)) return { ok: true, reason: 'started_in_vm', health: last }
     // KVM guest boot is minutes under TCG; a missing process at 1.2s is not failure.
     if (!isKvmRuntime(exec?.vm) && !checkedProcess && Date.now() - started >= 1200 && container) {
@@ -1017,9 +1033,6 @@ async function startCustomKvmGuestKernel(
   const requiredTargets = ['kernel_config']
   if (magpie) {
     requiredTargets.push('adapter_gateway_key', 'adapter_admin_key', 'adapter_web_key')
-    if (String(exec.vm?.magpie?.backend || exec.vm?.magpie_backend || exec.vm?.magpie_provider || '').trim() === 'agy-cli') {
-      requiredTargets.push('agy_home_credentials')
-    }
   }
   const synced = await syncCustomKvmSlotFiles(projectRoot, exec.vm, {
     client,
@@ -1231,7 +1244,7 @@ async function startRustKernel(
   }
   const paths = rustKernelPaths(exec)
   if (!paths.socketPath) return { ok: false, reason: 'socket_missing' }
-  const existing = await rustKernelHealth(exec, { timeoutMs: healthTimeoutMs })
+  const existing = await probeRuntimeHealth(exec, healthTimeoutMs)
   if (!startCurrent(control)) return { ok: false, reason: 'start_cancelled' }
   // Blue/green overlap: a newer wrap must not restart a kernel the draining controller may be using.
   // The deploy syncs wraps once that controller exits (handover exclusive pass).

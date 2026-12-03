@@ -13,8 +13,11 @@ import {
   recordManagedMagpieVerification,
 } from '../../src/lib/vm/vm-registry.mjs'
 import { magpieProxyFingerprint } from '../../src/lib/vm/magpie-egress.mjs'
-import { findManagedMagpieAccountOwner, managedMagpieLoginPin } from '../../src/lib/vm/magpie-managed-login.mjs'
+import { findManagedMagpieAccountOwner, managedMagpieLoginPin, managedMagpieLoginPlan } from '../../src/lib/vm/magpie-managed-login.mjs'
 import { isManagedMagpieVm } from '../../src/lib/vm/vm-kind.mjs'
+import { isKvmRuntime } from '../../src/lib/vm/runtime-kind.mjs'
+import { installManagedMagpieAgyCredential, managedMagpiePaths } from '../../src/lib/vm/magpie-managed.mjs'
+import { evaluateSlotGate } from '../../src/lib/pool/schedule-eligibility.mjs'
 import { withVmLock } from '../../src/lib/vm/vm-file.mjs'
 
 const source = fs.readFileSync(new URL('../../src/server.mjs', import.meta.url), 'utf8')
@@ -228,4 +231,123 @@ test('concurrent managed Magpie login completion binds a shared account to only 
   assert.equal(retried.verified, true)
   assert.equal(getVm(project, 'login-three').unschedulable, undefined)
   assert.equal(getVm(project, 'login-three').schedulable, true)
+})
+
+test('AgY binding requires a credential, reloads, and keeps scheduling closed through egress and account checks', async (t) => {
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), 'managed-agy-login-'))
+  t.after(() => fs.rmSync(project, { recursive: true, force: true }))
+  const vms = path.join(project, 'vms')
+  const id = 'agy-bind'
+  fs.mkdirSync(path.join(vms, id), { recursive: true })
+  const proxy = { id: 'px-agy', url: 'socks5://proxy.test:1080', scheme: 'socks5' }
+  const fingerprint = magpieProxyFingerprint(proxy)
+  const paths = managedMagpiePaths(project, id)
+  fs.writeFileSync(path.join(vms, id + '.json'), JSON.stringify({
+    id,
+    managed: true,
+    kernel: 'magpie',
+    runtime_type: 'kvm',
+    status: 'running',
+    magpie_slot: id,
+    magpie_backend: 'agy-cli',
+    magpie_provider: 'agy-cli',
+    magpie_account: null,
+    magpie_account_verified: false,
+    magpie_login_egress_verified: false,
+    proxy,
+    proxy_cli_enabled: true,
+    proxy_sha256: fingerprint,
+    egress_proxy_sha256: fingerprint,
+    egress_verified: true,
+    egress_ip: '203.0.113.41',
+    egress_timezone: 'UTC',
+    timezone: 'UTC',
+    runtime: { type: 'kvm', worker_socket: paths.socket, worker_token_file: paths.token },
+    schedulable: false,
+    unschedulable: { reason: 'no_credential' },
+    magpie: { backend: 'agy-cli', account: '' },
+  }))
+  const source = path.join(project, 'agy-oauth.json')
+  const events = []
+  let exit = '203.0.113.41'
+  let healthy = true
+  let syncOk = true
+  let limitsOk = true
+  const current = () => getVm(project, id)
+  const recordCheck = (stage) => {
+    events.push(stage)
+    assert.equal(current().schedulable, false)
+    assert.equal(evaluateSlotGate(current()).ok, false)
+  }
+  const action = managedMagpieSlotAction({
+    getVm, listVms, cfg: { paths: { project } }, path, withVmLock, isManagedMagpieVm, isKvmRuntime,
+    managedMagpieLoginPlan, managedMagpieLoginPin, managedMagpiePaths, findManagedMagpieAccountOwner,
+    recordManagedMagpieVerification, recordManagedMagpieLoginEgress, markUnschedulable, clearUnschedulable,
+    slotExec: (_project, vm) => vm,
+    routingConfig: {},
+    installManagedMagpieAgyCredential: (root, vm) => {
+      const credential = installManagedMagpieAgyCredential(root, vm, { agyAuthFile: source })
+      recordCheck('install')
+      assert.equal(fs.statSync(credential).mode & 0o777, 0o600)
+    },
+    syncCustomKvmSlotFiles: async (_project, _vm, options) => {
+      assert.deepEqual(options.targets, ['agy_home_credentials'])
+      assert.deepEqual(options.requiredTargets, options.targets)
+      recordCheck('sync')
+      return { ok: syncOk }
+    },
+    reloadSlotReady: async () => {
+      recordCheck('reload')
+      return { ok: true }
+    },
+    waitManagedMagpie: async () => {
+      recordCheck('gateway')
+      return { ok: healthy }
+    },
+    probeManagedMagpieEgress: async (_project, _vm, { expectedIp }) => {
+      recordCheck('egress')
+      return { ok: exit === expectedIp, geo: { ip: exit } }
+    },
+    rustKernelHealth: async () => {
+      recordCheck('account')
+      return { ok: true, ready: true, account_pin: 'agy-cli/verified-agy-account', account: 'agy@example.test' }
+    },
+    reportManagedMagpieLoginEgress: async () => {},
+    reloadManagedMagpie: async () => {
+      recordCheck('limits')
+      if (!limitsOk) throw new Error('provider limits rejected')
+    },
+  })
+  assert.equal((await action(current(), 'login')).credential_required, true)
+  assert.equal((await action(current(), 'login', { status: true })).code, 'magpie_agy_login_incomplete')
+  assert.equal((await action(current(), 'login', { complete: true })).code, 'magpie_agy_auth_required')
+  fs.writeFileSync(source, '{bad')
+  assert.equal((await action(current(), 'login', { complete: true })).code, 'magpie_agy_auth_invalid')
+  assert.deepEqual(events, [])
+  fs.writeFileSync(source, JSON.stringify({ token: { access_token: 'a', refresh_token: 'r', expiry: '2035-01-01T00:00:00Z' } }))
+
+  syncOk = false
+  assert.equal((await action(current(), 'login', { complete: true })).code, 'magpie_agy_auth_install_failed')
+  assert.deepEqual(events.splice(0), ['install', 'sync'])
+  syncOk = true
+  healthy = false
+  assert.equal((await action(current(), 'login', { complete: true })).code, 'magpie_agy_gateway_not_ready')
+  assert.deepEqual(events.splice(0), ['install', 'sync', 'reload', 'gateway'])
+  healthy = true
+  exit = '203.0.113.42'
+  assert.equal((await action(current(), 'login', { complete: true })).reason, 'magpie_login_egress_mismatch')
+  assert.deepEqual(events.splice(0), ['install', 'sync', 'reload', 'gateway', 'egress'])
+  exit = '203.0.113.41'
+  limitsOk = false
+  assert.equal((await action(current(), 'login', { complete: true })).code, 'magpie_provider_limits_reload_failed')
+  assert.equal(current().schedulable, false)
+  assert.deepEqual(events.splice(0), ['install', 'sync', 'reload', 'gateway', 'egress', 'account', 'limits'])
+  limitsOk = true
+  const bound = await action(current(), 'login', { complete: true })
+  assert.equal(bound.verified, true)
+  assert.equal(bound.schedulable, true)
+  assert.deepEqual(events, ['install', 'sync', 'reload', 'gateway', 'egress', 'account', 'limits'])
+  assert.equal(current().magpie_login_egress_verified, true)
+  assert.equal(current().magpie_account, 'agy@example.test')
+  assert.deepEqual(evaluateSlotGate(current()), { ok: true })
 })

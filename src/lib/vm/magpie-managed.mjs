@@ -32,107 +32,133 @@ function readSecret(file) {
   })
 }
 
-function parseAgYCredential(data, code = 'magpie_agy_auth_invalid') {
+const AGY_CREDENTIAL_PARTS = ['cli-home', '.gemini', 'antigravity-cli']
+const AGY_CREDENTIAL_NAME = 'antigravity-oauth-token'
+// The KVM slot agent accepts the same credential as Docker.
+const MAX_AGY_CREDENTIAL_BYTES = 256 * 1024
+
+function readAgYCredential(fd) {
+  const data = Buffer.alloc(MAX_AGY_CREDENTIAL_BYTES + 1)
+  let size = 0
+  while (size < data.length) {
+    const count = fs.readSync(fd, data, size, data.length - size)
+    if (!count) break
+    size += count
+  }
+  if (size < 1 || size > MAX_AGY_CREDENTIAL_BYTES) {
+    throw failure('magpie_agy_auth_invalid', 'AgY OAuth 凭据必须为 1 到 256 KiB')
+  }
+  const content = data.subarray(0, size)
   let document
   try {
-    document = JSON.parse(data.toString('utf8'))
+    document = JSON.parse(content.toString('utf8'))
   } catch {
-    throw failure(code, 'AgY OAuth credential is not valid JSON')
+    throw failure('magpie_agy_auth_invalid', 'AgY OAuth 凭据不是有效的 JSON')
   }
   const token = document?.token
-  if (
-    !token || typeof token !== 'object' || Array.isArray(token) ||
-    typeof token.access_token !== 'string' || !token.access_token.trim() ||
-    typeof token.refresh_token !== 'string' || !token.refresh_token.trim() ||
-    typeof token.expiry !== 'string' || !token.expiry.trim()
-  ) throw failure(code, 'AgY OAuth credential requires token access_token, refresh_token, and expiry')
-  return data
-}
-
-function readAgYCredential(file, code = 'magpie_agy_auth_invalid') {
-  return withPrivateFile(file, (fd) => {
-    const stat = fs.fstatSync(fd)
-    if (stat.size < 1 || stat.size > 1024 * 1024) throw failure(code, 'AgY OAuth credential must be between 1 byte and 1 MiB')
-    return parseAgYCredential(fs.readFileSync(fd), code)
-  })
-}
-
-function ensureAgYCredentialDirectory(directory, { uid, gid, privileged }) {
-  try {
-    fs.mkdirSync(directory, { mode: 0o700 })
-  } catch (error) {
-    if (error.code !== 'EEXIST') throw error
+  if (![token?.access_token, token?.refresh_token, token?.expiry].every((value) =>
+    typeof value === 'string' && value.trim()
+  )) {
+    throw failure('magpie_agy_auth_invalid', 'AgY OAuth 凭据缺少 access_token、refresh_token 或 expiry')
   }
-  const stat = fs.lstatSync(directory)
-  if (!stat.isDirectory() || stat.isSymbolicLink()) throw failure('magpie_agy_auth_invalid', 'AgY credential directory must not be a symlink')
-  fs.chmodSync(directory, 0o700)
-  if (privileged) fs.chownSync(directory, uid, gid)
+  return content
 }
 
-function stageAgYCredential(projectRoot, vm, { uid, gid, privileged, sourceFile }) {
-  const slotDir = path.join(projectRoot, 'vms', vm.id)
-  const home = path.join(projectRoot, 'vms', vm.id, 'cli-home')
-  const geminiDir = path.join(home, '.gemini')
-  const credentialDir = path.join(geminiDir, 'antigravity-cli')
-  const slotStat = fs.lstatSync(slotDir)
-  if (!slotStat.isDirectory() || slotStat.isSymbolicLink()) throw failure('magpie_agy_auth_invalid', 'AgY slot directory must not be a symlink')
-  for (const directory of [home, geminiDir, credentialDir]) {
+function agyCredentialPath(projectRoot, vm, owner) {
+  let directory = path.join(projectRoot, 'vms', vm.id)
+  for (const part of ['', ...AGY_CREDENTIAL_PARTS]) {
+    directory = path.join(directory, part)
+    if (part && owner) {
+      try {
+        fs.mkdirSync(directory, { mode: 0o700 })
+      } catch (error) {
+        if (error.code !== 'EEXIST') throw error
+      }
+    }
+    if (!fs.lstatSync(directory).isDirectory()) {
+      throw failure('magpie_agy_auth_invalid', 'AgY 凭据目录必须是真实目录')
+    }
+    if (part && owner) {
+      fs.chmodSync(directory, 0o700)
+      if (owner.privileged) fs.chownSync(directory, owner.uid, owner.gid)
+    }
+  }
+  return path.join(directory, AGY_CREDENTIAL_NAME)
+}
+
+export function hasManagedMagpieAgyCredential(projectRoot, vm) {
+  try {
+    withPrivateFile(agyCredentialPath(projectRoot, vm), readAgYCredential)
+    return true
+  } catch {
+    return false
+  }
+}
+
+function stageAgYCredential(projectRoot, vm, { uid, gid, privileged, sourceFile, required = false, force = false }) {
+  if (!force) {
     try {
-      ensureAgYCredentialDirectory(directory, { uid, gid, privileged })
+      const destination = agyCredentialPath(projectRoot, vm)
+      withPrivateFile(destination, (fd) => {
+        readAgYCredential(fd)
+        fs.fchmodSync(fd, 0o600)
+        if (privileged) fs.fchownSync(fd, uid, gid)
+      })
+      return destination
     } catch (error) {
-      if (error.code === 'ENOENT') throw failure('magpie_agy_auth_missing', 'AgY OAuth credential home is unavailable')
-      throw error
+      if (!['ENOENT', 'ELOOP', 'magpie_file_invalid', 'magpie_agy_auth_invalid'].includes(error.code)) throw error
     }
   }
-  const destination = path.join(credentialDir, 'antigravity-oauth-token')
-  try {
-    withPrivateFile(destination, (fd) => {
-      const stat = fs.fstatSync(fd)
-      if (stat.size < 1 || stat.size > 1024 * 1024) throw failure('magpie_agy_auth_invalid', 'AgY OAuth credential must be between 1 byte and 1 MiB')
-      parseAgYCredential(fs.readFileSync(fd))
-      fs.fchmodSync(fd, 0o600)
-      if (privileged) fs.fchownSync(fd, uid, gid)
-    })
-    return destination
-  } catch (error) {
-    if (error.code !== 'ENOENT') {
-      if (error.code === 'magpie_agy_auth_invalid') throw error
-      throw failure('magpie_agy_auth_invalid', 'Existing AgY OAuth credential is invalid; replace it before restarting this slot')
-    }
-  }
-
-  if (!sourceFile) throw failure('magpie_agy_auth_missing', `Gemini slot ${vm.id} requires KIN_MAGPIE_AGY_AUTH_FILE`)
 
   let credential
   try {
-    credential = readAgYCredential(sourceFile)
+    if (!sourceFile) throw failure('magpie_agy_auth_missing', '请先配置 KIN_MAGPIE_AGY_AUTH_FILE，再绑定 Gemini 凭据')
+    credential = withPrivateFile(sourceFile, readAgYCredential)
   } catch (error) {
-    if (error.code === 'ENOENT') throw failure('magpie_agy_auth_missing', 'KIN_MAGPIE_AGY_AUTH_FILE does not exist')
-    if (error.code === 'magpie_agy_auth_invalid') throw error
-    throw failure('magpie_agy_auth_invalid', 'KIN_MAGPIE_AGY_AUTH_FILE is not a valid regular credential file')
+    if (!required) return null
+    if (error.code === 'ENOENT') throw failure('magpie_agy_auth_missing', 'KIN_MAGPIE_AGY_AUTH_FILE 指向的凭据文件不存在')
+    if (error.code?.startsWith('magpie_agy_auth_')) throw error
+    throw failure('magpie_agy_auth_invalid', '无法读取 KIN_MAGPIE_AGY_AUTH_FILE 指向的凭据文件')
   }
-  let fd
+
+  const destination = agyCredentialPath(projectRoot, vm, { uid, gid, privileged })
+  const temporary = path.join(path.dirname(destination), '.agy-auth-' + randomBytes(16).toString('hex'))
+  const fd = fs.openSync(temporary, 'wx', 0o600)
   try {
-    fd = fs.openSync(destination, fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY | fs.constants.O_NOFOLLOW, 0o600)
-    fs.writeFileSync(fd, credential)
-    fs.fchmodSync(fd, 0o600)
-    if (privileged) fs.fchownSync(fd, uid, gid)
-  } catch (error) {
-    if (error.code !== 'EEXIST') {
-      try { fs.unlinkSync(destination) } catch {}
-      throw error
-    }
-  } finally {
-    if (fd != null) fs.closeSync(fd)
-  }
-  if (fd == null) {
     try {
-      readAgYCredential(destination)
-    } catch {
-      throw failure('magpie_agy_auth_invalid', 'Existing AgY OAuth credential is invalid; replace it before restarting this slot')
+      fs.writeFileSync(fd, credential)
+      if (privileged) fs.fchownSync(fd, uid, gid)
+    } finally {
+      fs.closeSync(fd)
     }
+    // Only login may replace an existing token. Startup never overwrites a
+    // file the CLI may have just refreshed or that login may be installing.
+    if (required) fs.renameSync(temporary, destination)
+    else {
+      try {
+        fs.linkSync(temporary, destination)
+      } catch (error) {
+        if (error.code !== 'EEXIST') throw error
+        return null
+      }
+    }
+    return destination
+  } finally {
+    fs.rmSync(temporary, { force: true })
   }
-  return destination
+}
+
+export function installManagedMagpieAgyCredential(projectRoot, vm, {
+  agyAuthFile = process.env.KIN_MAGPIE_AGY_AUTH_FILE,
+} = {}) {
+  const sourceFile = String(agyAuthFile ?? '').trim()
+  return stageAgYCredential(projectRoot, vm, {
+    ...runtimeFileOwner(vm),
+    privileged: process.getuid?.() === 0,
+    sourceFile,
+    required: true,
+    force: Boolean(sourceFile),
+  })
 }
 
 export function managedKvmMagpieSharedStoreRoot(projectRoot) {
@@ -567,7 +593,7 @@ export function readManagedMagpieWebURL(projectRoot, vm) {
   try { return issueManagedMagpieWebLoginToken(projectRoot, vm) } catch { return null }
 }
 
-function request(paths, endpoint, method = 'GET', timeoutMs = 2500, payload = null) {
+function request(paths, endpoint, method = 'GET', timeoutMs = 2500, payload = null, { allowUpstreamPendingFor } = {}) {
   return new Promise((resolve, reject) => {
     const req = http.request({
       socketPath: paths.socket,
@@ -587,9 +613,19 @@ function request(paths, endpoint, method = 'GET', timeoutMs = 2500, payload = nu
       res.on('error', reject)
       res.on('aborted', () => reject(failure('magpie_response_invalid', 'Kernel response interrupted')))
       res.on('end', () => {
-        if (res.statusCode === 204) return resolve({})
-        if (res.statusCode !== 200) return reject(failure('magpie_kernel_unhealthy', `Kernel returned HTTP ${res.statusCode}`))
-        try { resolve(JSON.parse(body)) } catch { reject(failure('magpie_response_invalid', 'Kernel returned invalid JSON')) }
+        if (res.statusCode === 204) return resolve({ status: 204 })
+        if (res.statusCode !== 200 && !(res.statusCode === 503 && allowUpstreamPendingFor)) {
+          return reject(failure('magpie_kernel_unhealthy', `Kernel returned HTTP ${res.statusCode}`))
+        }
+        try {
+          const health = JSON.parse(body)
+          if (res.statusCode === 503 && (health?.slot !== allowUpstreamPendingFor || health.ok !== false || health.ready !== false)) {
+            return reject(failure('magpie_kernel_unhealthy', 'Kernel returned HTTP 503'))
+          }
+          resolve({ status: res.statusCode, health })
+        } catch {
+          reject(failure('magpie_response_invalid', 'Kernel returned invalid JSON'))
+        }
       })
     })
     req.on('error', reject)
@@ -609,14 +645,27 @@ export async function reportManagedMagpieLoginEgress(projectRoot, vm, verified) 
   }
 }
 
-export async function waitManagedMagpie(paths, id, { timeoutMs = 25000, requestTimeoutMs = 2500, retryDelayMs = 400 } = {}) {
+export function managedMagpieAllowsPendingUpstream(vm) {
+  return vm.magpie_account_verified !== true && managedMagpieBackend(vm) === 'agy-cli'
+}
+
+export async function waitManagedMagpie(paths, id, {
+  timeoutMs = 25000,
+  requestTimeoutMs = 2500,
+  retryDelayMs = 400,
+  allowUpstreamPending = false,
+} = {}) {
   const deadline = Date.now() + timeoutMs
   let last
   do {
     try {
-      const health = await request(paths, '/internal/health?gateway=1&slot=' + encodeURIComponent(id), 'GET', requestTimeoutMs)
-      if (health.ok === false || health.healthy === false) throw failure('magpie_kernel_unhealthy', 'Kernel is not healthy')
-      return { ok: true, health }
+      if (!fs.statSync(paths.socket).isSocket()) throw failure('magpie_kernel_unhealthy', 'Kernel path is not a Unix socket')
+      const { status, health } = await request(paths, '/internal/health?gateway=1&slot=' + encodeURIComponent(id), 'GET', requestTimeoutMs, null, {
+        allowUpstreamPendingFor: allowUpstreamPending ? id : undefined,
+      })
+      if (status === 503) return { ok: true, upstream_ready: false, health }
+      if (health?.ok !== true || health.ready === false || health.healthy === false) throw failure('magpie_kernel_unhealthy', 'Kernel is not healthy')
+      return { ok: true, upstream_ready: true, health }
     } catch (error) {
       last = { ok: false, code: error.code || 'magpie_kernel_unhealthy', error: error.message }
     }
@@ -660,8 +709,12 @@ export async function reloadManagedMagpie(projectRoot, vm, { patchVmRecord, getV
       if (!materialized.ok) throw failure(materialized.code || 'magpie_prepare_failed', materialized.error || 'Magpie kernel could not be materialized')
       writeKernelConfig(projectRoot, next)
       const result = await reloadKernel(next)
-      if (!result.ok) throw failure(result.code || 'magpie_reload_failed', result.error || 'Kernel reload failed')
-      const ready = await waitManagedMagpie(managedMagpiePaths(projectRoot, vm.id), vm.id)
+      if (!result.ok || result.rust_ok === false) {
+        throw failure(result.code || result.rust?.code || 'magpie_reload_failed', result.error || result.rust?.error || 'Kernel reload failed')
+      }
+      const ready = await waitManagedMagpie(managedMagpiePaths(projectRoot, vm.id), vm.id, {
+        allowUpstreamPending: managedMagpieAllowsPendingUpstream(next),
+      })
       if (!ready.ok) throw failure(ready.code, ready.error)
       if (patched) await syncConfig?.(magpieVersion != null ? 'magpie_version' : 'magpie_concurrency')
       return { ok: true, ...result, ...(magpieVersion != null ? { magpie_version: next.magpie_version, magpie_agy_version: next.magpie_agy_version || null } : {}) }
