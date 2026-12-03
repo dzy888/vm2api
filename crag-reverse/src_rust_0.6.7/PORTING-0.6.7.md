@@ -200,21 +200,30 @@ when `CRAGGEMINI_ACP_HEADLESS` is set or `x-craggemini-acp: 1` is sent and
 extraction handles Gemini `inline_data`, Anthropic base64 `source` and OpenAI
 `data:` URLs.
 
+## Increment 11 — ACP streaming
+
+`AcpWorkerSlot::stream_turn` sends `session/prompt`, forwards every
+`session/update` as a Gemini SSE frame, auto-approves permissions and ends on
+the prompt response with a `finishReason` frame. `server::dispatch_acp_stream`
+takes the cached worker for the stream's duration and returns it afterwards;
+`dispatch_turn` now picks the ACP JSON or SSE path for opt-in requests.
+
 ## Verification
 
 - `cargo check --offline` on `rustc 1.100.0`: passes.
 - `cargo test --lib`: 38 passed (obfuscate, config validation, protocol
-  shapes/images, ACP client/rotation/lifecycle/reactor/update mapping/turn,
-  MCP defer-ack/LRU, SHM chunks/strict read/kind gate, bridge envelope
-  decode, agent rules, identity env).
+  shapes/images, ACP client/rotation/lifecycle/reactor/update mapping/turn/
+  stream, MCP defer-ack/LRU, SHM chunks/strict read/kind gate, bridge
+  envelope decode, agent rules, identity env).
 - The 0.6.7 license-free path is unchanged in principle: same payload key and
   AES-256-GCM envelope, v1–v3 entitlements accepted under `legacy_until`, so
   the 0.5.x `CRAGGEMINI_LICENSE_BYPASS` short-circuit still applies.
 
 ## Remaining work
 
-1. Stream ACP turns: `dispatch_acp_turn` covers non-streaming requests; the
-   `session/update` frames still need a streaming response adapter.
+1. Exercise the ACP path against a live `agy` binary (all current tests are
+   compile/unit level); tune the session/update field names if the wire
+   differs from the recovered strings.
 2. Route `/internal/mcp/{tools,listed,call,cancel,events}` through
    `SessionMcpRegistry` as well as the global coordinator; the global path and
    replay/LRU surfaces are done.

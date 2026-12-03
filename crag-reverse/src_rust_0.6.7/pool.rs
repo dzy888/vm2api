@@ -824,6 +824,86 @@ impl AcpWorkerSlot {
         })
     }
 
+    /// Streaming turn: forward each `session/update` as a Gemini SSE frame and
+    /// finish on the `session/prompt` response.
+    pub async fn stream_turn(
+        &mut self,
+        envelope: &crate::protocol::Envelope,
+        session_id: &str,
+        timeout: std::time::Duration,
+        tx: tokio::sync::mpsc::Sender<Result<bytes::Bytes, crate::protocol::Failure>>,
+    ) -> Result<(), crate::acp_backend::AcpError> {
+        use crate::acp_backend::{
+            acp_update_to_gemini_sse, AcpError, METHOD_SESSION_PROMPT,
+        };
+        let prompt = String::from_utf8_lossy(&crate::protocol::prompt_from_body(&envelope.body))
+            .into_owned();
+        let images = crate::protocol::images_from_body(&envelope.body);
+        let id = self
+            .worker
+            .request(
+                METHOD_SESSION_PROMPT,
+                crate::acp_backend::build_prompt_params(session_id, &prompt, &images),
+            )
+            .await
+            .map_err(AcpError::Io)?;
+        let want = serde_json::Value::from(id);
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(AcpError::Timeout);
+            }
+            let msg = tokio::time::timeout(remaining, self.worker.read_message())
+                .await
+                .map_err(|_| AcpError::Timeout)??;
+            if let Some(method) = msg.get("method").and_then(serde_json::Value::as_str) {
+                if msg.get("id").is_some() {
+                    if method == "session/request_permission" {
+                        let reply = serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": msg.get("id").cloned().unwrap_or(serde_json::Value::Null),
+                            "result": { "outcome": { "outcome": "selected", "optionId": "allow" } }
+                        });
+                        self.worker
+                            .send_raw_json(&reply)
+                            .await
+                            .map_err(AcpError::Io)?;
+                    }
+                    continue;
+                }
+                if method == "session/update" {
+                    if let Some(frame) = msg
+                        .get("params")
+                        .and_then(crate::acp_backend::acp_update_to_gemini_sse)
+                    {
+                        if tx.send(Ok(bytes::Bytes::from(frame))).await.is_err() {
+                            return Ok(());
+                        }
+                    }
+                }
+                continue;
+            }
+            if msg.get("id") == Some(&want) {
+                if let Some(error) = msg.get("error") {
+                    return Err(AcpError::Rpc(error.clone()));
+                }
+                let stop = msg
+                    .pointer("/result/stopReason")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("STOP");
+                let frame = format!(
+                    "data: {}\r\n\r\n",
+                    serde_json::json!({
+                        "response": { "candidates": [{ "finishReason": stop }] }
+                    })
+                );
+                let _ = tx.send(Ok(bytes::Bytes::from(frame))).await;
+                return Ok(());
+            }
+        }
+    }
+
     pub async fn close_session(
         &mut self,
         session_id: &str,

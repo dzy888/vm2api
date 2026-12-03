@@ -508,8 +508,12 @@ fn acp_requested(envelope: &Envelope) -> bool {
 /// `server::dispatch_turn` @ 0x304580.
 pub async fn dispatch_turn(rt: Arc<Runtime>, envelope: Envelope) -> Result<Delivery, Response> {
     rt.check_license()?;
-    if !envelope.stream && acp_requested(&envelope) && rt.bridge.config.agy_bin.exists() {
-        return dispatch_acp_turn(rt, envelope).await;
+    if acp_requested(&envelope) && rt.bridge.config.agy_bin.exists() {
+        return if envelope.stream {
+            dispatch_acp_stream(rt, envelope).await
+        } else {
+            dispatch_acp_turn(rt, envelope).await
+        };
     }
     if envelope.stream {
         let (delivery, key, done) = {
@@ -567,6 +571,63 @@ pub async fn dispatch_acp_turn(
         .map_err(|e| Failure::new(502, "acp_turn_failed", &e.to_string()).into_response());
     let _ = slot.close_session(&session_id).await;
     result.map(Delivery::Json)
+}
+
+/// `server::dispatch_acp_stream`: streaming ACP turn. The cached worker is
+/// taken for the duration of the stream (so one stream owns it) and returned
+/// afterwards.
+pub async fn dispatch_acp_stream(
+    rt: Arc<Runtime>,
+    envelope: Envelope,
+) -> Result<Delivery, Response> {
+    rt.check_license()?;
+    let config = rt.bridge.config.clone();
+    let account = config.accounts.iter().find(|a| a.enabled);
+    let worker_cfg = crate::acp_backend::AcpWorkerConfig::from_config(&config, account);
+    let log_file = std::path::PathBuf::from(&config.run_dir).join("acp.log");
+    let cached = {
+        let mut guard = rt.acp.lock().await;
+        guard.take()
+    };
+    let (tx, rx) = tokio::sync::mpsc::channel(32);
+    let runtime = rt.clone();
+    tokio::spawn(async move {
+        let mut slot = match cached {
+            Some(slot) => slot,
+            None => match crate::pool::AcpWorkerSlot::spawn(worker_cfg, log_file).await {
+                Ok(slot) => slot,
+                Err(e) => {
+                    let _ = tx
+                        .send(Err(Failure::new(503, "acp_invalid_binary", &e.to_string())))
+                        .await;
+                    return;
+                }
+            },
+        };
+        let session_id = match slot.new_session(&envelope.request_id).await {
+            Ok(id) => id,
+            Err(e) => {
+                let _ = tx
+                    .send(Err(Failure::new(502, "acp_executor_error", &e.to_string())))
+                    .await;
+                *runtime.acp.lock().await = Some(slot);
+                return;
+            }
+        };
+        let timeout = std::time::Duration::from_millis(config.idle_timeout_ms.max(1));
+        let result = slot
+            .stream_turn(&envelope, &session_id, timeout, tx.clone())
+            .await;
+        let _ = slot.close_session(&session_id).await;
+        if let Err(e) = result {
+            let _ = tx
+                .send(Err(Failure::new(502, "acp_turn_failed", &e.to_string())))
+                .await;
+        }
+        drop(tx);
+        *runtime.acp.lock().await = Some(slot);
+    });
+    Ok(Delivery::Stream(rx))
 }
 
 /// `server::dispatch_pool_turn`: lease a pool slot instead of a fixed bridge.
