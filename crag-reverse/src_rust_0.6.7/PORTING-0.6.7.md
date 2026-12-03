@@ -117,12 +117,26 @@ table (`KIND_TAGS`, `frame_kind_supported`, `frame_kind_tag`) and the strict
 reader rejects unknown kinds. The same function supplied the exact bounds and
 cursor error strings.
 
+## Increment 5 — v3 ring envelopes
+
+Every non-provider-SSE ring frame is tried as `u32 meta_len | meta JSON |
+inline payload`; when the meta object carries `type`, it decodes through the
+same `FromBridge` serde path. This covers `native_tool_shm`,
+`native_tool_inline`, `provider_sse_shm`, `control_result` and the
+`subagent_*` envelopes. Serde metadata cross-checks the reconstruction:
+`SubagentStart`/`SubagentEvent` have 7 fields and `SubagentSse`/`SubagentEnd`
+have 4, matching `protocol.rs`. Error strings such as
+`invalid ProviderSse ring envelope`, `missing tool name in ring envelope`,
+`non-UTF8 native tool payload in ring` and
+`non-UTF8 subagent SSE frame in ring` remain to be surfaced if a malformed
+envelope is seen.
+
 ## Verification
 
 - `cargo check --offline` on `rustc 1.100.0`: passes.
-- `cargo test --lib`: 27 passed (obfuscate, ACP client/rotation/lifecycle,
-  MCP defer-ack/LRU, SHM chunks/strict read/kind gate, agent rules, identity
-  env).
+- `cargo test --lib`: 29 passed (obfuscate, ACP client/rotation/lifecycle,
+  MCP defer-ack/LRU, SHM chunks/strict read/kind gate, bridge envelope
+  decode, agent rules, identity env).
 - The 0.6.7 license-free path is unchanged in principle: same payload key and
   AES-256-GCM envelope, v1–v3 entitlements accepted under `legacy_until`, so
   the 0.5.x `CRAGGEMINI_LICENSE_BYPASS` short-circuit still applies.
@@ -136,10 +150,9 @@ cursor error strings.
 2. Route `/internal/mcp/{tools,listed,call,cancel,events}` through
    `SessionMcpRegistry` as well as the global coordinator; the global path and
    replay/LRU surfaces are done.
-3. Map the v3 frame kinds to their payload decoders in `bridge.rs`
-   (11 `native_tool_shm`, 12 `native_tool_inline` / alias 15, 13
-   `provider_sse_shm`, 14 `control_result` / alias 15); subagent events arrive
-   as JSON over the native socket, not as ring kinds.
+3. Validate each v3 payload decoder against captured frames (the generic
+   `meta_len | meta JSON` path is in place); add the exact malformed-envelope
+   errors (`missing tool name in ring envelope`, non-UTF8 variants).
 4. Recover the 186 large functions that Ghidra could not decompile; the 0.6.7
    serde dispatcher at `0x2cea30` is 24/32 cases recovered (see
    `../decompiled-0.6.7/cases-2cea30/`).

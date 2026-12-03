@@ -115,6 +115,14 @@ fn sse_data_frames(raw: &str) -> Vec<String> {
     out
 }
 
+fn envelope_len(payload: &[u8]) -> Option<usize> {
+    if payload.len() < 4 {
+        return None;
+    }
+    let len = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize;
+    (len <= payload.len() - 4).then_some(len)
+}
+
 fn sse_text(raw: &str) -> String {
     let mut out = String::new();
     for line in raw.lines() {
@@ -633,6 +641,20 @@ impl Bridge {
                 });
             }
         }
+        // v3 ring envelopes: `u32 meta_len | meta JSON | inline payload`.
+        // `native_tool_*`, `provider_sse_shm`, `control_result` and
+        // `subagent_*` all carry their typed event in the meta object.
+        if frame.kind != crate::shm::KIND_PROVIDER_SSE {
+            if let Some(meta_len) = envelope_len(&frame.payload) {
+                let meta = &frame.payload[4..4 + meta_len];
+                if let Ok(value) = serde_json::from_slice::<Value>(meta) {
+                    if value.get("type").is_some() {
+                        return ring_decode(meta)
+                            .map_err(|e| Failure::new(502, "provider_sse", &e));
+                    }
+                }
+            }
+        }
         if std::env::var_os("CRAGGEMINI_DEBUG_FRAMES").is_some() {
             eprintln!(
                 "FRAME kind={} {}",
@@ -1030,5 +1052,53 @@ mod classify_tests {
     #[test]
     fn status_under_400_is_informational() {
         assert!(classify_provider_start(200, None, None).unwrap().is_none());
+    }
+}
+
+#[cfg(test)]
+mod frame_tests {
+    use super::*;
+    use crate::shm::RingFrame;
+
+    #[test]
+    fn v3_envelope_meta_is_decoded() {
+        let meta = serde_json::json!({
+            "type": "control_result",
+            "request_id": "r1",
+            "ok": true,
+            "payload": {"x": 1},
+            "status": 200,
+            "seq": 7
+        });
+        let body = serde_json::to_vec(&meta).unwrap();
+        let mut payload = (body.len() as u32).to_le_bytes().to_vec();
+        payload.extend_from_slice(&body);
+        let frame = RingFrame {
+            kind: crate::shm::KIND_CONTROL_RESULT,
+            seq: 7,
+            crc32c: 0,
+            payload,
+        };
+        match Bridge::decode_frame(&frame).unwrap() {
+            FromBridge::ControlResult { request_id, ok, .. } => {
+                assert_eq!(request_id, "r1");
+                assert!(ok);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn plain_json_frame_still_decodes() {
+        let frame = RingFrame {
+            kind: crate::shm::KIND_PROVIDER_START,
+            seq: 3,
+            crc32c: 0,
+            payload: br#"{"type":"provider_start","status":200,"seq":3}"#.to_vec(),
+        };
+        assert!(matches!(
+            Bridge::decode_frame(&frame).unwrap(),
+            FromBridge::ProviderStart { .. }
+        ));
     }
 }
