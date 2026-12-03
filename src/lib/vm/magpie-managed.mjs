@@ -178,7 +178,18 @@ export function validateManagedMagpiePayload(projectRoot, vm = {}) {
     managedMagpieBackend(vm)
     return { ok: true, store, root, manifest, files, agy, version, agy_version: release.version }
   } catch (error) {
-    return { ok: false, code: error.code === 'ENOENT' ? (managedMagpieVersion(vm) ? 'magpie_store_version_missing' : 'magpie_payload_missing') : error.code?.startsWith('magpie_') ? error.code : 'magpie_manifest_invalid', error: error.message }
+    if (error.code === 'ENOENT') {
+      const pinnedVersion = managedMagpieVersion(vm)
+      const store = managedKvmMagpieSharedStoreRoot(projectRoot)
+      return {
+        ok: false,
+        code: pinnedVersion ? 'magpie_store_version_missing' : 'magpie_payload_missing',
+        error: pinnedVersion
+          ? `托管 Magpie 共享 store 缺少版本 ${pinnedVersion} 的运行资源: ${store}`
+          : `托管 Magpie 共享 store 尚未安装运行资源: ${store}。请先发布 Magpie、AgY 和 Claude 资源后重试。`,
+      }
+    }
+    return { ok: false, code: error.code?.startsWith('magpie_') ? error.code : 'magpie_manifest_invalid', error: error.message }
   }
 }
 

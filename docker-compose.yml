@@ -137,6 +137,8 @@ services:
       - ./vms:/opt/vm2api/vms
       - ./data:/opt/vm2api/data
       - ./bin:/opt/vm2api/bin
+      # Managed Magpie reads its versioned Magpie, AgY, and Claude payloads from this shared store.
+      - ./store:/opt/vm2api/store
       - ./share:/opt/vm2api/share
       - ./src/config:/opt/vm2api/src/config
 

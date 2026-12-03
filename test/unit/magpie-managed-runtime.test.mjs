@@ -89,6 +89,30 @@ test('manifest 校验实际内核、Magpie 和 Claude 文件摘要且允许 stor
   assert.equal(validateManagedMagpiePayload(root, vm).code, 'magpie_manifest_invalid')
 })
 
+test('缺少共享 store 时返回可操作的托管资源错误', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mp-missing-store-'))
+  const previous = process.env.KIN_SHARED_STORE_DIR
+  const missingStore = path.join(root, 'store')
+  process.env.KIN_SHARED_STORE_DIR = missingStore
+  t.after(() => {
+    if (previous === undefined) delete process.env.KIN_SHARED_STORE_DIR
+    else process.env.KIN_SHARED_STORE_DIR = previous
+    fs.rmSync(root, { recursive: true, force: true })
+  })
+
+  const result = validateManagedMagpiePayload(root, managedVm())
+  assert.equal(result.ok, false)
+  assert.equal(result.code, 'magpie_payload_missing')
+  assert.match(result.error, /共享 store 尚未安装运行资源/)
+  assert.match(result.error, new RegExp(missingStore.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')))
+  assert.doesNotMatch(result.error, /ENOENT|lstat/)
+})
+
+test('Docker Compose 将宿主机 Magpie store 持久挂载到控制面', () => {
+  const compose = fs.readFileSync(new URL('../../docker-compose.yml', import.meta.url), 'utf8')
+  assert.match(compose, /^\s+- \.\/store:\/opt\/vm2api\/store$/m)
+})
+
 test('assets 可空，非空文件摘要相对 Magpie release 校验', (t) => {
   const { root, dir, manifest, vm } = fixture(t)
   assert.deepEqual(fs.readdirSync(path.join(dir, 'assets')), [])

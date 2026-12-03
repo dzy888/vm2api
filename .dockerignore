@@ -10,6 +10,7 @@ share/wrap-cli/*
 !share/wrap-cli/SAMPLE.json
 vms
 data
+store
 .env
 **/*.enc
 **/*.dek
