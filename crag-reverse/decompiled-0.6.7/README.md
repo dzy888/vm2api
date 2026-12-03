@@ -15,6 +15,8 @@ instead of symbols: **3,928** functions in the core, **3,742** with pseudo-C
 | `all.tsv` | address → Ghidra function name for every recovered function |
 | `targets.tsv` | address → matched string for licence/permit, SHM ring, ACP, MCP, subagent, thinking-hook functions |
 | `dec-targets/` | the 51 targeted functions extracted separately |
+| `cases-2cea30/` | recovered cases of the 32-way relative jump table at `0x156960` |
+| `JUMP-TABLES.md` | table mapping and remaining blocked cases |
 
 See `../upstream-0.6.7/ANALYSIS.md` for module, capability, protocol and licence deltas.
 
