@@ -80,6 +80,40 @@ vi.mock('@tanstack/react-query', async (importOriginal) => ({
         isLoading: false,
       }
     }
+    if (queryKey.includes('managed-magpie-store')) {
+      return {
+        data: {
+          ready: false,
+          versions: { magpie: null, agy: null, claude: null },
+          store_version: null,
+          runtime_arch: null,
+        },
+        isLoading: false,
+        error: null,
+        refetch: vi.fn(),
+      }
+    }
+    if (queryKey.includes('managed-magpie-release-catalog')) {
+      return {
+        data: {
+          versions: {
+            magpie: ['0.1.5478'],
+            agy: ['1.5.22'],
+            claude: ['2.1.335'],
+          },
+          stable: { claude: '2.1.335' },
+          recommended: {
+            magpie: '0.1.5478',
+            agy: '1.5.22',
+            claude: '2.1.335',
+          },
+          fetched_at: '2026-12-03T00:00:00.000Z',
+        },
+        isLoading: false,
+        error: null,
+        refetch: vi.fn(),
+      }
+    }
     if (queryKey.includes('gemini-maintenance')) {
       return {
         data: undefined,
@@ -340,7 +374,7 @@ it('shows deferred CRAG reclamation after a cli-node install and refreshes the h
   }))
   const vm = { id: 'slot-a', resolved_dataplane: 'crag' } as const
   render(vm)
-  state.values[2] = { 'slot-a': 'cli-node' }
+  state.values[5] = { 'slot-a': 'cli-node' }
   render(vm)
   const button = state.buttons.find(
     (entry) => entry['aria-label'] === '安装 slot-a 并重启'
@@ -441,7 +475,7 @@ describe('explicit CRAG grant migration', () => {
       },
     }
     render(vm)
-    state.values[2] = { 'vm-old': 'crag' }
+    state.values[5] = { 'vm-old': 'crag' }
     const html = render(vm)
     expect(html).toContain('所选发行包需要迁移现有授权')
     const migrate = state.buttons.find(

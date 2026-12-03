@@ -1,5 +1,6 @@
 import type {
   ClusterApiNode,
+  ClusterDisk,
   ClusterLocalStatus,
   HostMemoryPressure,
   NodeHostStats,
@@ -272,6 +273,8 @@ export type ClusterMachine = {
   /** 调度用的整机内存压力；ok / 未采样为 null。 */
   memPressure: HostMemoryPressure | null
   disk: Meter | null
+  /** Extra mounts beyond the one shown in the disk column. */
+  disks?: ClusterDisk[]
   slots: Vm[]
   capacity: MachineCapacity | null
   todayUsd: number
@@ -341,6 +344,7 @@ export function buildLocalMachine(input: {
         : null,
     memPressure: pressureOf(h?.memory_pressure),
     disk: diskMeter(input.status?.disk),
+    disks: input.status?.disks,
     slots,
     capacity: memTotal
       ? machineCapacity({
@@ -375,6 +379,7 @@ export function buildRemoteMachine(
     mem: h ? { pct: h.mem_pct, used: h.mem_used, total: h.mem_total } : null,
     memPressure: live ? pressureOf(node.memory_pressure) : null,
     disk: diskMeter(h),
+    disks: h?.disks,
     slots,
     capacity: h
       ? machineCapacity({

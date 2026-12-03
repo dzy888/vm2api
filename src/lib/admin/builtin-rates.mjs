@@ -342,6 +342,8 @@ const GOOGLE = {
   'gemini-3-flash': gemini(0.5, 3, 0.05),
   'gemini-3.1-flash-lite': gemini(0.25, 1.5, 0.025),
   'gemini-3.5-flash-lite': gemini(0.25, 1.5, 0.025),
+  'gemini-3.6-flash': gemini(0.5, 3, 0.05),
+  'gemini-3.7-flash': gemini(0.5, 3, 0.05),
   'gemini-3.8-flash': gemini(0.5, 3, 0.05),
   'gemini-4-neon': gemini(2, 12, 0.2, {
     tiers: [geminiLong(4, 18, 0.4)],
@@ -349,8 +351,8 @@ const GOOGLE = {
   'gemini-4-argon': gemini(1.25, 10, 0.125, {
     tiers: [geminiLong(2.5, 15, 0.25)],
   }),
-  // 2026-12-02: official price doubled (was 4 / 20 / 0.2). models.dev still lists the old rate until it refreshes.
-  'gemini-4-carbon': gemini(8, 40, 0.4),
+  // Official API list price (4 / 20 / 0.2, matching models.dev). Gemini OAuth accounts apply a 3× channel multiplier in pricing.mjs (12 / 60 / 0.6).
+  'gemini-4-carbon': gemini(4, 20, 0.2),
   'gemini-4-hydrogen': gemini(0.5, 3, 0.05),
 }
 

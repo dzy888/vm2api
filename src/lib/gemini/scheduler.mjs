@@ -43,9 +43,9 @@ import {
   clampEffortToSupported,
   getGeminiModelPolicy,
   getGeminiPolicyAliasMap,
+  isAntigravityPolicyModelId,
   isGeminiCatalogModelEnabled,
   isGeminiModelEnabled,
-  isGeminiSeriesId,
   resolveGeminiDefaultEffort,
   resolveGeminiModelFormatProfile,
   resolveGeminiPolicyEntry,
@@ -89,6 +89,7 @@ import {
   NON_RETRYABLE_GEMINI_CODES,
   buildGeminiFailureReport,
   classifyGeminiFailure,
+  isGeminiContextOverflowFailure,
   isLocalBridgeDisconnectFailure,
   isLocalGeminiFailure,
   isLocalToolContractFailure,
@@ -522,6 +523,19 @@ function buildMappedInferFailure(errBody, statusCode, headers = null) {
   const extracted = extractCragErrorFields(errBody)
   const quotaMeta = parseUpstreamQuotaMeta(errBody)
   const mapped = mapCragWorkerError(statusCode, errBody)
+  if (isGeminiContextOverflowFailure(mapped)) {
+    // The host may already have flattened it to a known code (gemini_inference_failed) with a 5xx
+    // upstream status; keep the mapped 400 so it neither fails over nor feeds the poison guard.
+    const err = fail(400, mapped.code, mapped.message)
+    err.upstreamStatus = 400
+    err.details = { ...mapped.details }
+    if (mapped.workerCode) err.workerCode = mapped.workerCode
+    err.retryable = false
+    err.failoverable = false
+    err.tripCircuit = false
+    err.localError = true
+    return err
+  }
   const errCode = resolveInferFailureCode(errBody, statusCode)
   const effectiveErrStatus = extracted.upstreamStatus ?? mapped.upstreamStatus ?? statusCode
   const errMsg =
@@ -4060,7 +4074,7 @@ export function createGeminiScheduler({
     }
   }
 
-  function recordAccountUsage(apiKeyRecord, model, usage) {
+  function recordAccountUsage(apiKeyRecord, model, usage, { via = null } = {}) {
     if (!apiKeyRecord || !apiKeyStore?.recordUsage) return
     const multiplier = groupsRepo?.rateMultiplier?.(apiKeyRecord.group_id ?? 1) ?? 1
     const cacheRead = usage.cache_read_input_tokens ?? usage.cache_read_tokens ?? 0
@@ -4074,7 +4088,7 @@ export function createGeminiScheduler({
         ...(cacheWrite ? { cache_creation_input_tokens: cacheWrite } : {}),
         ...(usage.reasoning_tokens ? { reasoning_tokens: usage.reasoning_tokens } : {}),
       },
-      { model, rateMultiplier: multiplier },
+      { model, rateMultiplier: multiplier, via },
     )
   }
 
@@ -4414,7 +4428,7 @@ export function createGeminiScheduler({
       const models = []
       for (const agg of publicModels.values()) {
         const discoveredEfforts = sortEfforts([...agg.efforts])
-        const policyEntry = isGeminiSeriesId(agg.id) ? resolveGeminiPolicyEntry(agg.id) : null
+        const policyEntry = isAntigravityPolicyModelId(agg.id) ? resolveGeminiPolicyEntry(agg.id) : null
         const policyEfforts = Array.isArray(policyEntry?.capabilities?.supported_efforts)
           ? policyEntry.capabilities.supported_efforts
           : []
@@ -4425,7 +4439,7 @@ export function createGeminiScheduler({
           : discoveredEfforts.length
             ? discoveredEfforts
             : null
-        const defaultEffort = isGeminiSeriesId(agg.id)
+        const defaultEffort = isAntigravityPolicyModelId(agg.id)
           ? resolveGeminiDefaultEffort(agg.id, {
               policy: activeModelPolicy,
               availableTiers: agg.hasBare ? null : discoveredEfforts.length ? discoveredEfforts : null,
@@ -4621,7 +4635,7 @@ export function createGeminiScheduler({
           })
           if (!pre || !isGeminiModelEnabled(activeModelPolicy, pre.upstreamModel, { effort: pre.resolvedEffort }))
             return null
-          if (!isGeminiSeriesId(pre.publicId)) return pre
+          if (!isAntigravityPolicyModelId(pre.publicId)) return pre
           const collapsed = collapseAntigravityModels(enabledModels, {
             catalogIndex: account.catalogIndex,
           })
@@ -5910,7 +5924,12 @@ export function createGeminiScheduler({
               resolvedSessionId,
               reportedConvId || outboundConversationId,
             )
-            recordAccountUsage(apiKeyRecord, resolved.publicId, collected.usage || {})
+            const usageVia = useMagpie
+              ? null
+              : account?.auth_method === 'api_key'
+                ? 'gemini_api_key'
+                : 'craggemini'
+            recordAccountUsage(apiKeyRecord, resolved.publicId, collected.usage || {}, { via: usageVia })
             if (useMagpie) clearMagpieLaneCooldown(id)
             poolScheduler?.lastUsed?.set?.(accountKey, finishedAt)
 
@@ -6348,6 +6367,7 @@ export function createGeminiScheduler({
             const explicitFailoverAllowed = failure?.failoverable === true
             const explicitFailoverBlocked =
               failure?.failoverable === false ||
+              isGeminiContextOverflowFailure(failure) ||
               failure?.workerCode === 'acp_builtin_tool_denied' ||
               failure?.workerCode === 'partial_output_nonretryable' ||
               (!explicitFailoverAllowed &&

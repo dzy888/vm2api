@@ -4,11 +4,19 @@ import type { Vm } from '@/types/panel-vm'
 import { readFileSync } from 'node:fs'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
+import {
+  classifyGeminiQuotaFamily,
+  formatGeminiCredits,
+  remainingQuotaTone,
+  summarizeGeminiQuotaFamilies,
+} from '@/lib/gemini-quota-groups'
 import { SlotIdentity } from '@/components/platform-chip'
 import { restrictionTitle } from './clear-restriction'
 import { FleetPulse } from './fleet-pulse'
 import { geminiSlot } from './gemini-slot'
+import { VmThemeSwitch } from './list-page'
 import { VmDetailCard } from './vm-detail-card'
+import { VmHeatmapMatrix } from './vm-heatmap-matrix'
 import {
   buildVmTableGridTemplate,
   buildVmTableMinWidth,
@@ -27,12 +35,18 @@ import {
   nextFirstColWidthForKey,
   readDataColWidths,
   readFirstColWidth,
+  VmOpsSummaryStrip,
   VmTable,
   writeDataColWidths,
   writeFirstColWidth,
 } from './vm-list-table'
 import { VmNameField } from './vm-name-field'
 import { canReclaimVm } from './vm-owner'
+import {
+  readVmPageTheme,
+  VM_PAGE_THEME_STORAGE_KEY,
+  writeVmPageTheme,
+} from './vm-page-theme'
 import { VmRack } from './vm-rack'
 import { bladeState, vmWindows, zoneCounts } from './vm-rack-model'
 import { VmRowDetail } from './vm-row-detail'
@@ -699,7 +713,7 @@ describe('Gemini VM page full UI alignment', () => {
                 reset_at: '2030-01-01T05:00:00Z',
               },
               {
-                id: 'gemini-7d',
+                id: 'gemini-weekly',
                 period: 'weekly',
                 remaining_fraction: 0.6,
                 reset_at: '2030-01-07T00:00:00Z',
@@ -707,12 +721,29 @@ describe('Gemini VM page full UI alignment', () => {
             ],
           },
           {
+            name: 'Gemini Argon',
+            windows: [
+              {
+                id: 'gemini-argon-wtu-weekly',
+                period: 'weekly',
+                remaining_fraction: 0,
+                reset_at: '2031-01-07T00:00:00Z',
+              },
+            ],
+          },
+          {
             name: 'Claude / 3P',
             windows: [
               {
+                id: '3p-weekly',
+                period: 'weekly',
+                remaining_fraction: 0,
+                reset_at: '2031-01-07T00:00:00Z',
+              },
+              {
                 id: '3p-5h',
                 period: '5h',
-                remaining_fraction: 0.5,
+                remaining_fraction: 0,
                 reset_at: '2030-01-01T05:00:00Z',
               },
             ],
@@ -744,7 +775,7 @@ describe('Gemini VM page full UI alignment', () => {
     expect(table).toContain('>75%</span>')
     expect(table).toContain('>40%</span>')
     expect(table).toContain('模型 · 遥测')
-    expect(table).toContain('>2 模型</span>')
+    expect(table).toContain('>可用 1/2 模型</span>')
     expect(table).not.toContain('不适用')
     expect(table).not.toContain('CRAGAnti')
     expect(table).toContain('2/10')
@@ -793,6 +824,7 @@ describe('Gemini VM page full UI alignment', () => {
     expect(detail).toContain('用量窗口')
     expect(detail).toContain('共享额度分组明细')
     expect(detail).toContain('Claude / 3P')
+    expect(detail).toContain('Gemini Argon')
     expect(detail).toContain('成本')
     expect(detail).toContain('$3.45')
 
@@ -2062,5 +2094,325 @@ describe('VM list secondary info columns', () => {
       />
     )
     expect(nameFieldCustom).toContain('value="主号-Pro"')
+  })
+})
+
+describe('VM page Style-3 (heatmap matrix) theme and Google Antigravity UI', () => {
+  it('persists VM page theme preference under kin.vm.page-theme and defaults invalid values to default', () => {
+    const store = new Map<string, string>()
+    const mem = {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        store.set(k, v)
+      },
+    }
+    expect(readVmPageTheme(mem)).toBe('default')
+    writeVmPageTheme('ops', mem)
+    expect(store.get(VM_PAGE_THEME_STORAGE_KEY)).toBe('ops')
+    expect(readVmPageTheme(mem)).toBe('ops')
+    store.set(VM_PAGE_THEME_STORAGE_KEY, 'unknown-style')
+    expect(readVmPageTheme(mem)).toBe('default')
+  })
+
+  it('renders VmThemeSwitch, Style-3 heatmap matrix cards/sortbar/legend, and compact ops heatmap table cleanly', () => {
+    const switchHtml = renderToStaticMarkup(
+      <VmThemeSwitch theme='ops' onChange={() => undefined} />
+    )
+    expect(switchHtml).toContain('data-vm-theme-switch')
+    expect(switchHtml).toContain('data-vm-theme-option="default"')
+    expect(switchHtml).toContain('data-vm-theme-option="ops"')
+    expect(switchHtml).toMatch(
+      /aria-pressed="true"[^>]*data-vm-theme-option="ops"/
+    )
+    expect(switchHtml).toContain('>标准</button>')
+    expect(switchHtml).toContain('>热力矩阵</button>')
+
+    const healthyVm: Vm = {
+      id: 'vm-ops-1',
+      email: 'ops@example.com',
+      has_token: true,
+      utilization_5h: 0.42,
+      utilization_7d: 0.92,
+      seats_used: 2,
+      seats_max: 8,
+      schedulable: true,
+    }
+    const restrictedVm: Vm = {
+      id: 'vm-ops-2',
+      email: 'limit@example.com',
+      has_token: true,
+      utilization_5h: 1,
+      utilization_7d: 0.78,
+      schedulable: true,
+      schedule_state: 'restricted',
+      restriction_text: '5H 额度满',
+    }
+    const disabledVm: Vm = {
+      id: 'vm-ops-3',
+      email: 'off@example.com',
+      has_token: true,
+      schedulable: false,
+      schedule_state: 'off',
+    }
+    const unschedulableVm: Vm = {
+      id: 'vm-ops-4',
+      email: 'dead@example.com',
+      has_token: false,
+      schedule_state: 'unschedulable',
+      unschedulable_text: '凭证吊销',
+    }
+
+    const stripHtml = renderToStaticMarkup(
+      <QueryClientProvider client={new QueryClient()}>
+        <VmOpsSummaryStrip vms={[healthyVm]} />
+      </QueryClientProvider>
+    )
+    expect(stripHtml).toContain('data-ops-summary="true"')
+    expect(stripHtml).toContain('aria-label="全局汇总"')
+    expect(stripHtml.replace(/<[^>]*>/g, '')).toContain('2/8')
+
+    // Style-3 Heatmap Card Matrix view
+    const matrixHtml = renderToStaticMarkup(
+      <QueryClientProvider client={new QueryClient()}>
+        <VmHeatmapMatrix
+          vms={[healthyVm, restrictedVm, disabledVm, unschedulableVm]}
+        />
+      </QueryClientProvider>
+    )
+    expect(matrixHtml).toContain('data-vm-heatmap-matrix')
+    expect(matrixHtml).toContain('data-vm-heat-sortbar')
+    expect(matrixHtml).toContain('vm-heat-legend-bar')
+    expect(matrixHtml).toContain('额度用量 低 → 满')
+    expect(matrixHtml).toContain('data-vm-heat-card="vm-ops-1"')
+    expect(matrixHtml).toContain('data-vm-heat-card="vm-ops-2"')
+    expect(matrixHtml).toContain('data-vm-heat-card="vm-ops-3"')
+    expect(matrixHtml).toContain('data-vm-heat-card="vm-ops-4"')
+    expect(matrixHtml).toContain('vm-heat-card-restricted')
+    expect(matrixHtml).toContain('vm-heat-card-off')
+    expect(matrixHtml).toContain('vm-heat-card-bad')
+    expect(matrixHtml).toContain('data-heat-quota="5h"')
+    expect(matrixHtml).toContain('vm-heat-q-bad')
+    expect(matrixHtml).toContain('vm-heat-q-warn')
+    expect(matrixHtml).toContain('vm-heat-q-un')
+    expect(matrixHtml).toContain('全部展开')
+    expect(matrixHtml).toContain('全部收起')
+
+    // Style-3 compact table view uses heatmap quota tiles and 32px rows
+    const opsTableHtml = renderToStaticMarkup(
+      <QueryClientProvider client={new QueryClient()}>
+        <VmTable vms={[healthyVm]} theme='ops' hideSummary />
+      </QueryClientProvider>
+    )
+    expect(opsTableHtml).toContain('data-vm-theme="ops"')
+    expect(opsTableHtml).toContain('h-[32px]')
+    expect(opsTableHtml).toContain('data-heat-quota="5h"')
+    expect(opsTableHtml).toContain('vm-heat-q')
+    expect(opsTableHtml).not.toContain('aria-label="全局汇总"')
+    expect(opsTableHtml).toContain('全部展开')
+    expect(opsTableHtml).toContain('全部收起')
+    expect(opsTableHtml).toContain('操作提示：')
+  })
+
+  it('classifies Google models into Claude / Gemini / Banana / other and summarizes remaining quotas and credits honestly', () => {
+    expect(classifyGeminiQuotaFamily('claude-sonnet-4-6-high')).toBe('claude')
+    expect(classifyGeminiQuotaFamily('gemini-3.1-flash-image')).toBe('banana')
+    expect(classifyGeminiQuotaFamily('gemini-2.5-pro')).toBe('gemini')
+    expect(classifyGeminiQuotaFamily('gpt-5')).toBe('other')
+
+    expect(remainingQuotaTone(80)).toBe('ok')
+    expect(remainingQuotaTone(35)).toBe('warn')
+    expect(remainingQuotaTone(10)).toBe('bad')
+    expect(remainingQuotaTone(null)).toBe('unknown')
+
+    expect(formatGeminiCredits([])).toBeNull()
+    expect(
+      formatGeminiCredits([
+        { type: 'GOOGLE_ONE_AI', amount: '1200' },
+        { type: 'BONUS', amount: '50' },
+      ])
+    ).toMatchObject({ display: '1,250', total: 1250, empty: false })
+    expect(
+      formatGeminiCredits([{ type: 'GOOGLE_ONE_AI', amount: '0' }])
+    ).toMatchObject({
+      display: '0',
+      total: 0,
+      empty: true,
+    })
+
+    const now = Date.parse('2030-01-01T01:00:00Z')
+    const env: NonNullable<Vm['gemini']> = {
+      id: 'gem-ag-1',
+      name: 'AG Pro Main',
+      proxy_id: 'px-ag',
+      auth_state: 'authorized',
+      auth_method: 'oauth',
+      runtime_ready: true,
+      billing_ready: true,
+      kernel_version: '0.6.7',
+      created_at: null,
+      updated_at: null,
+      models_discovered: true,
+      models: [
+        'claude-sonnet-4-6',
+        'gemini-2.5-pro',
+        'gemini-2.5-flash',
+        'gemini-3.1-flash-image',
+      ],
+      account: {
+        state: 'ok',
+        checked_at: '2030-01-01T00:55:00Z',
+        email: 'ag.ops@gmail.com',
+        project_id: 'ag-proj-001',
+        region: 'us',
+        plan: 'Google AI Pro',
+        expires_at: '2030-02-01T00:00:00Z',
+        quotas: [
+          {
+            model: 'claude-sonnet-4-6',
+            remaining_fraction: 0.85,
+            reset_at: '2030-01-01T05:00:00Z',
+          },
+          {
+            model: 'gemini-2.5-pro',
+            remaining_fraction: 0.35,
+            reset_at: '2030-01-01T04:00:00Z',
+          },
+          {
+            model: 'gemini-2.5-flash',
+            remaining_fraction: 0.9,
+            reset_at: '2030-01-01T06:00:00Z',
+          },
+          {
+            model: 'gemini-3.1-flash-image',
+            remaining_fraction: 0.15,
+            reset_at: '2030-01-01T03:00:00Z',
+          },
+        ],
+        quota_groups: [],
+        credits: [{ type: 'GOOGLE_ONE_AI', amount: '1000' }],
+      },
+    }
+
+    const families = summarizeGeminiQuotaFamilies(env, now)
+    expect(families.map((f) => [f.key, f.remainingPct])).toEqual([
+      ['claude', 85],
+      ['gemini', 35],
+      ['banana', 15],
+    ])
+    expect(families[1].resetAt).toBe('2030-01-01T04:00:00Z')
+
+    // Snapshot marked unknown never fabricates remaining %
+    const unknownEnv: NonNullable<Vm['gemini']> = {
+      ...env,
+      quota_status: {
+        state: 'unknown',
+        snapshot_state: 'unknown',
+        model_count: 4,
+        exhausted_models: [],
+        unknown_count: 4,
+        reset_at: null,
+        checked_at: null,
+      },
+    }
+    const unknownFamilies = summarizeGeminiQuotaFamilies(unknownEnv, now)
+    expect(unknownFamilies.every((f) => f.remainingPct === null)).toBe(true)
+
+    const agVm = geminiSlot(env)
+    const renderNode = (node: ReactNode) =>
+      renderToStaticMarkup(
+        <QueryClientProvider client={new QueryClient()}>
+          {node}
+        </QueryClientProvider>
+      )
+
+    const rackL = renderNode(<VmRack vms={[agVm]} filter='all' size='l' />)
+    expect(rackL).toContain('data-gemini-inline-quota')
+    expect(rackL).toContain('data-ui-style="default"')
+    expect(rackL).toContain('track-recessed')
+    expect(rackL).toContain('data-gemini-family-row="claude"')
+    expect(rackL).toContain('data-gemini-family-row="gemini"')
+    expect(rackL).toContain('data-gemini-family-row="banana"')
+    expect(rackL).toContain('data-gemini-project-id="ag-proj-001"')
+    expect(rackL).toContain('data-gemini-credits="1,000"')
+    expect(rackL).toContain('>85%</span>')
+    expect(rackL).toContain('>35%</span>')
+    expect(rackL).toContain('>15%</span>')
+
+    // Adapts cleanly to Style-2 (ops) UI tokens as well
+    const rackLOps = renderNode(
+      <VmRack vms={[agVm]} filter='all' size='l' theme='ops' />
+    )
+    expect(rackLOps).toContain('data-ui-style="ops"')
+    expect(rackLOps).toContain('--ops-drawer-bg')
+
+    // Style-3 Heatmap Matrix renders Google model-family heatmap tiles + credits + project ID
+    const agHeatMatrix = renderNode(<VmHeatmapMatrix vms={[agVm]} />)
+    expect(agHeatMatrix).toContain('data-gemini-heat-quota')
+    expect(agHeatMatrix).toContain('data-gemini-heat-family="claude"')
+    expect(agHeatMatrix).toContain('data-gemini-heat-family="gemini"')
+    expect(agHeatMatrix).toContain('data-gemini-heat-family="banana"')
+    expect(agHeatMatrix).toContain('data-gemini-credits="1,000"')
+    expect(agHeatMatrix).toContain('ag-proj-001')
+    expect(agHeatMatrix).toContain('>85%</span>')
+    expect(agHeatMatrix).toContain('>35%</span>')
+    expect(agHeatMatrix).toContain('>15%</span>')
+    expect(agHeatMatrix).toContain('vm-heat-q-bad')
+    expect(agHeatMatrix).toContain('vm-heat-q-warn')
+
+    // Unknown quota snapshot renders honest hatched unprobed tile in Style-3 matrix
+    const unknownHeatMatrix = renderNode(
+      <VmHeatmapMatrix vms={[geminiSlot(unknownEnv)]} />
+    )
+    expect(unknownHeatMatrix).toContain('vm-heat-q-un')
+    expect(unknownHeatMatrix).toContain('配额未探测')
+
+    const table = renderNode(<VmTable vms={[agVm]} />)
+    expect(table).toContain('data-gemini-credits="1,000"')
+    expect(table).toContain('data-gemini-family-strip')
+
+    const tableOps = renderNode(<VmTable vms={[agVm]} theme='ops' />)
+    expect(tableOps).toContain('data-ui-style="ops"')
+    expect(tableOps).toContain('vm-heat-q')
+
+    const detail = renderNode(
+      <VmRowDetail
+        id='row-gem-ag-1'
+        vm={agVm}
+        now={now}
+        onOpenDetail={() => undefined}
+      />
+    )
+    expect(detail).toContain('data-gemini-row-quota')
+    expect(detail).toContain('data-ui-style="default"')
+    expect(detail).toContain('模型系列余量（剩余比例）')
+    expect(detail).toContain('data-gemini-project-id="ag-proj-001"')
+    expect(detail).toContain('data-gemini-credits="1,000"')
+    expect(detail).toContain('gemini-3.1-flash-image')
+
+    const detailOps = renderNode(
+      <VmRowDetail
+        id='row-gem-ag-1-ops'
+        vm={agVm}
+        now={now}
+        theme='ops'
+        onOpenDetail={() => undefined}
+      />
+    )
+    expect(detailOps).toContain('data-ui-style="ops"')
+
+    // API key Gemini slot must never render fake Antigravity model-family quota panel
+    const apiKeyVm = geminiSlot({
+      ...env,
+      id: 'gem-apikey-no-panel',
+      auth_method: 'api_key',
+      account: null,
+    })
+    const apiKeyRack = renderNode(
+      <VmRack vms={[apiKeyVm]} filter='all' size='l' />
+    )
+    expect(apiKeyRack).not.toContain('data-gemini-inline-quota')
+    const apiKeyHeat = renderNode(<VmHeatmapMatrix vms={[apiKeyVm]} />)
+    expect(apiKeyHeat).toContain('API Key · 按量计费')
+    expect(apiKeyHeat).not.toContain('data-gemini-heat-family')
   })
 })
