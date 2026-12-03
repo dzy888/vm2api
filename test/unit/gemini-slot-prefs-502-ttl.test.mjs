@@ -49,6 +49,36 @@ test('deterministic faults never expire by time', () => {
   }
 })
 
+test('managed Magpie runtime paths survive preference reads and environment merging', () => {
+  const { prefs } = makePrefs()
+  const runtime = {
+    type: 'kvm',
+    worker_run_dir: '/opt/vm2api/vms/magpie-1/run',
+    worker_socket: '/opt/vm2api/vms/magpie-1/run/kernel.sock',
+    kernel_socket: '/opt/vm2api/vms/magpie-1/run/kernel.sock',
+    worker_token_file: '/opt/vm2api/vms/magpie-1/run/internal.token',
+  }
+  prefs.patch('gemini-env-1', {
+    inference_backend: 'agy-cli',
+    magpie_model: 'agy-cli/gemini-4-flash',
+    magpie_slot_id: 'magpie-1',
+    runtime,
+  })
+  assert.deepEqual(prefs.resolved('gemini-env-1').runtime, runtime)
+  assert.deepEqual(
+    mergeGeminiSlotPrefsIntoEnvs([{ id: 'gemini-env-1' }], prefs)[0].runtime,
+    runtime,
+  )
+
+  prefs.patch('gemini-env-invalid-runtime', {
+    inference_backend: 'agy-cli',
+    magpie_model: 'agy-cli/gemini-4-flash',
+    magpie_slot_id: 'magpie-1',
+    runtime: { worker_socket: 'https://invalid.example/socket' },
+  })
+  assert.equal(prefs.resolved('gemini-env-invalid-runtime').runtime, null)
+})
+
 test('a fresh 502 re-arms the window instead of inheriting the old deadline', () => {
   const { prefs, clock } = makePrefs()
   prefs.markUnschedulable('gem-3', 'upstream_502', 'first')

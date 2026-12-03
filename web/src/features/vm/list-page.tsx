@@ -69,6 +69,7 @@ import { FleetPulse } from '@/features/vm/fleet-pulse'
 import { geminiSlot } from '@/features/vm/gemini-slot'
 import { VmListSkeleton } from '@/features/vm/list-skeleton'
 import { MagpieSlotsDialog } from '@/features/vm/magpie-slots-dialog'
+import type { MagpieBackend } from '@/features/vm/magpie-slots-contract'
 import { vmsListQueryOptions } from '@/features/vm/queries'
 import { usePoolSeatStream } from '@/features/vm/use-pool-seat-stream'
 import { VmActionsProvider } from '@/features/vm/vm-actions-provider'
@@ -342,6 +343,7 @@ export function VmListPage() {
   const [createOpen, setCreateOpen] = useState(false)
   const [magpieOpen, setMagpieOpen] = useState(false)
   const [createMagpieOpen, setCreateMagpieOpen] = useState(false)
+  const [createMagpieBackend, setCreateMagpieBackend] = useState<MagpieBackend | undefined>()
   const [batchMode, setBatchMode] = useState(false)
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set())
   const [selectAnchor, setSelectAnchor] = useState<string | null>(null)
@@ -1108,9 +1110,13 @@ export function VmListPage() {
       <CreateVmDialog
         open={createOpen}
         startWithMagpie={createMagpieOpen}
+        initialMagpieBackend={createMagpieBackend}
         onOpenChange={(open) => {
           setCreateOpen(open)
-          if (!open) setCreateMagpieOpen(false)
+          if (!open) {
+            setCreateMagpieOpen(false)
+            setCreateMagpieBackend(undefined)
+          }
         }}
         onUseMagpie={() => {
           setCreateOpen(false)
@@ -1120,7 +1126,8 @@ export function VmListPage() {
       <MagpieSlotsDialog
         open={magpieOpen}
         onOpenChange={setMagpieOpen}
-        onCreateSlot={() => {
+        onCreateSlot={(backend) => {
+          setCreateMagpieBackend(backend)
           setMagpieOpen(false)
           setCreateMagpieOpen(true)
           setCreateOpen(true)

@@ -26,7 +26,7 @@ vi.mock('@/features/vm/create-vm-form', async () => {
       draft,
       variant,
     }: {
-      draft: { engine: string }
+      draft: { engine: string; backend?: string }
       variant: string
     }) =>
       React.createElement(
@@ -34,6 +34,7 @@ vi.mock('@/features/vm/create-vm-form', async () => {
         {
           'data-testid': 'unified-create-form',
           'data-engine': draft.engine,
+          'data-backend': draft.backend,
           'data-variant': variant,
         },
         '官方创建表单'
@@ -48,9 +49,12 @@ vi.mock('@/features/vm/vm-perms', () => ({
 describe('CreateVmDialog', () => {
   beforeEach(() => {
     useDraftMock.mockReset()
-    useDraftMock.mockImplementation((options: { initialEngine: string }) => ({
-      engine: options.initialEngine,
-    }))
+    useDraftMock.mockImplementation(
+      (options: { initialEngine: string; initialMagpieBackend?: string }) => ({
+        engine: options.initialEngine,
+        backend: options.initialMagpieBackend,
+      })
+    )
   })
 
   it('uses one official form and passes Magpie only as its initial engine', () => {
@@ -76,5 +80,18 @@ describe('CreateVmDialog', () => {
     expect(magpie).toContain('data-testid="unified-create-form"')
     expect(magpie).not.toContain('创建普通槽位')
     expect(magpie).not.toContain('创建 Magpie 槽位')
+  })
+
+  it('passes the selected Magpie backend into a fresh form draft', () => {
+    const markup = renderToStaticMarkup(
+      createElement(CreateVmDialog, {
+        open: true,
+        onOpenChange: () => {},
+        startWithMagpie: true,
+        initialMagpieBackend: 'agy-cli',
+      })
+    )
+    expect(markup).toContain('data-engine="magpie"')
+    expect(markup).toContain('data-backend="agy-cli"')
   })
 })

@@ -273,6 +273,7 @@ export function useCreateVmDraft({
   onCreated,
   nodeId,
   initialEngine,
+  initialMagpieBackend,
 }: {
   pinnedAfter?: CreateVmAfter
   onCreated?: (id: string) => void
@@ -280,6 +281,7 @@ export function useCreateVmDraft({
   nodeId?: string
   /** 槽位管理页可以预选 Magpie，表单结构仍与普通创建相同。 */
   initialEngine?: InferenceKernel
+  initialMagpieBackend?: MagpieBackend
 } = {}): CreateVmDraft {
   const qc = useQueryClient()
   const [platformOverride, setPlatformOverride] = useState<Platform | null>(
@@ -290,7 +292,7 @@ export function useCreateVmDraft({
   const [engineState, setEngineState] = useState<InferenceKernel>(
     initialEngine ?? 'cli-node'
   )
-  const [magpieBackend, setMagpieBackend] = useState<MagpieBackend>('claude')
+  const [magpieBackend, setMagpieBackend] = useState<MagpieBackend>(initialMagpieBackend ?? 'claude')
   const [kernelOverride, setKernelOverride] = useState<string | null>(null)
   const [name, setName] = useState('')
   const [after, setAfter] = useState<string>(pinnedAfter || 'start')

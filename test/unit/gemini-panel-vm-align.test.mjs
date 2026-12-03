@@ -496,3 +496,32 @@ test('Gemini internal Magpie callbacks bind prefs, roll back failures, remove pr
   await handler.removeEnvironment('env-internal')
   assert.equal(slotPrefs.get('env-internal').magpie_slot_id, null)
 })
+
+test('managed environment wrapper forwards backend, model, proxy, and runtime options', async () => {
+  let request
+  const handler = createGeminiPanelHandler({
+    json: jsonResponder,
+    readBody: async () => ({}),
+    proxyPool: () => null,
+    getMagpieSlotsService: {
+      create: async (body) => { request = body; return { ok: true } },
+    },
+    callHost: async () => ({ id: 'unused' }),
+  })
+  await handler.createEnvironment({ id: 'magpie-vm', name: 'Managed slot' }, {
+    managed: true,
+    provider: 'agy-cli',
+    backend: 'agy-cli',
+    inference_backend: 'agy-cli',
+    magpie_model: 'agy-cli/gemini-4-flash',
+    proxy_id: 'proxy-1',
+    runtime: { kernel_socket: '/project/vms/magpie-vm/run/kernel.sock' },
+  })
+  assert.equal(request.mode, 'managed')
+  assert.equal(request.create_gemini_env, true)
+  assert.equal(request.provider, 'agy-cli')
+  assert.equal(request.backend, 'agy-cli')
+  assert.equal(request.model, 'agy-cli/gemini-4-flash')
+  assert.equal(request.proxy_id, 'proxy-1')
+  assert.deepEqual(request.runtime, { kernel_socket: '/project/vms/magpie-vm/run/kernel.sock' })
+})

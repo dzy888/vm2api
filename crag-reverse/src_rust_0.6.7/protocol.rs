@@ -261,11 +261,9 @@ pub enum FromBridge {
         detail: Option<String>,
     },
     Idle {
+        // 3 fields per serde metadata; the two memory counters are new in 0.6.7.
         #[serde(default)]
         seq: u64,
-        #[serde(default)]
-        session: String,
-        /// 0.6.7 memory report used for worker rotation.
         #[serde(default)]
         arena_bytes: u64,
         #[serde(default)]
@@ -311,30 +309,21 @@ pub enum FromBridge {
         session: String,
     },
     ProviderStart {
+        // Exactly 8 fields per serde metadata; field names adjacent to the
+        // `ProviderStart with 8 elements` message: error_body,
+        // request_id_header, headers (the rest are shared with other variants).
         #[serde(default)]
         request_id: String,
-        #[serde(default)]
-        model: String,
-        #[serde(default)]
-        session: String,
-        #[serde(default)]
-        seq: u64,
-        #[serde(default)]
-        upstream: String,
         #[serde(default)]
         attempt_id: Option<String>,
         #[serde(default)]
         content_type: Option<String>,
-        /// Upstream HTTP status (`8 elements` per the 0.5.3 decompilation).
         #[serde(default)]
         status: u16,
-        /// Raw provider error body; on 4xx/5xx no SSE follows, so this is the turn.
         #[serde(default)]
         error_body: Option<String>,
-        /// 8th field of the real variant: retry hint for 429s.
         #[serde(default)]
         retry_after_ms: Option<u64>,
-        subagent: Option<String>,
         #[serde(default)]
         request_id_header: Option<String>,
         #[serde(default)]
@@ -421,4 +410,43 @@ pub struct BridgeToolFilter {
 
 pub fn ring_decode(bytes: &[u8]) -> Result<FromBridge, String> {
     serde_json::from_slice(bytes).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn provider_start_captured_shape_decodes() {
+        let json = r#"{"attempt_id":"main","content_type":"text/event-stream","headers":{"content_type":"text/event-stream"},"request_id":"dbg0001","status":200,"type":"provider_start"}"#;
+        assert!(matches!(
+            ring_decode(json.as_bytes()).unwrap(),
+            FromBridge::ProviderStart { status: 200, .. }
+        ));
+    }
+
+    #[test]
+    fn idle_memory_counters_decode() {
+        let json = r#"{"type":"idle","seq":4,"arena_bytes":1024,"rss_bytes":4096}"#;
+        match ring_decode(json.as_bytes()).unwrap() {
+            FromBridge::Idle { arena_bytes, rss_bytes, .. } => {
+                assert_eq!(arena_bytes, 1024);
+                assert_eq!(rss_bytes, 4096);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn failed_diagnostics_decode() {
+        let json = r#"{"type":"failed","error":{"message":"boom"},"exit_code":9,"reason":"crash","detail":"stderr"}"#;
+        match ring_decode(json.as_bytes()).unwrap() {
+            FromBridge::Failed { exit_code, reason, detail, .. } => {
+                assert_eq!(exit_code, Some(9));
+                assert_eq!(reason.as_deref(), Some("crash"));
+                assert_eq!(detail.as_deref(), Some("stderr"));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
 }

@@ -1269,6 +1269,7 @@ function environmentView(
     ...(slotPref?.magpie_slot_id ? { magpie_slot_id: slotPref.magpie_slot_id } : {}),
     ...(slotPref?.magpie_slot_status ? { magpie_slot_status: slotPref.magpie_slot_status } : {}),
     ...(slotPref?.magpie_slot_action ? { magpie_slot_action: slotPref.magpie_slot_action } : {}),
+    ...(slotPref?.runtime ? { runtime: slotPref.runtime } : {}),
     telemetry_enabled: telemetryOverride,
     effective_telemetry_enabled: effectiveTelemetry,
     ...(sanitizedComputerProfile ? { computer_profile: sanitizedComputerProfile } : {}),
@@ -2845,7 +2846,12 @@ export function createGeminiPanelHandler({
     }
     if (slot.status === 'missing') return { status: 'unregistered', action: 'register_magpie_slot' }
     if (slot.source === 'drift') return { status: 'drift', action: 'repair_magpie_slot' }
-    return { status: null, action: null }
+    return {
+      status: null,
+      action: null,
+      runtime: slot.runtime || null,
+      schedulable: typeof slot.schedulable === 'boolean' ? slot.schedulable : undefined,
+    }
   }
   const toEnvView = async (value, opts = {}) => {
     const runtimeState = restrictionFor(value?.id)
@@ -2942,7 +2948,10 @@ export function createGeminiPanelHandler({
           magpie_slot_id: magpieSlotId,
           magpie_slot_status: binding.status,
           magpie_slot_action: binding.action,
-          schedulable: binding.status ? false : true,
+          schedulable: binding.status ? false : binding.schedulable ?? true,
+          ...(slot?.runtime || options?.runtime || binding.runtime
+            ? { runtime: slot?.runtime || options?.runtime || binding.runtime }
+            : {}),
         })
       }
       return options.reload || options.repair ? await callHost('get', { id }) : created
@@ -2955,12 +2964,20 @@ export function createGeminiPanelHandler({
     }
   }
   const createEnvironment = async (slot, options = {}) => {
+    const merged = { ...options, ...slot }
     if (options.managed && !options.internalOnly) {
       const service = typeof getMagpieSlotsService === 'function' ? await getMagpieSlotsService() : getMagpieSlotsService
       if (typeof service?.create !== 'function') throw Object.assign(new Error('Magpie slots service unavailable'), { code: 'magpie_service_unavailable', status: 503 })
-      return service.create({ ...slot, mode: 'managed', create_gemini_env: true })
+      return service.create({
+        ...merged,
+        provider: merged.provider || merged.backend || merged.inference_backend,
+        backend: merged.backend || merged.provider || merged.inference_backend,
+        model: merged.model || merged.magpie_model,
+        mode: 'managed',
+        create_gemini_env: true,
+      })
     }
-    return createGeminiEnvironment(slot, options)
+    return createGeminiEnvironment(merged, options)
   }
   const removeEnvironment = async (slot) => {
     const id = typeof slot === 'string' ? slot : slot?.id

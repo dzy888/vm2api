@@ -240,6 +240,7 @@ export function createMagpieSlotsService({ projectRoot, config, createManaged, c
         isolation: isolation || { verified: false },
         schedulable: Boolean(vm && registryStatus === 'registered' && vm.schedulable && (managed ? available && magpieEgressReady(vmConfig) : live?.isolation_ok === true && live?.egress_ok === true)), usage: vm?.usage || live?.usage || {},
         egress: vm?.egress || live?.egress || {}, egress_asn_policy: vm?._vm?.egress_asn_policy || null, last_error: vm?.last_error || kernel.error || null,
+        ...(managed && vm?._vm?.runtime ? { runtime: { ...vm._vm.runtime } } : {}),
         ...(vm?._vm ? { vm_id: vm.vm_id } : {}),
         ...(managed ? { available_versions: managedVersions } : {}),
       }
@@ -305,12 +306,23 @@ export function createMagpieSlotsService({ projectRoot, config, createManaged, c
         if (typeof createManaged !== 'function') throw unavailable('createManaged')
         const result = await createManaged({ ...requested, provider, backend: provider, kernel: 'magpie', runtime_type: requested.hypervisor, managed: true, magpie_backend: provider, magpie_provider: provider, magpie_model: model, magpie_models: requested.models, magpie_account: account || null, start: requested.start !== false })
         try {
-          if (requested.create_gemini_env) await createGeminiEnvironment(result, {
-            ...body,
-            inference_backend: provider,
-            magpie_model: model,
-            magpie_slot_id: result.magpie_slot || result.id || requested.id,
-          })
+          if (requested.create_gemini_env) {
+            const vm = result?.vm || result
+            const slotId = vm?.magpie_slot || result?.slot?.id || vm?.id || result?.id || requested.id
+            await createGeminiEnvironment({
+              id: vm?.id || result?.id || requested.id,
+              name: vm?.name || result?.name || requested.name,
+              proxy_id: vm?.proxy?.id || result?.proxy?.id || requested.proxy_id,
+              runtime: vm?.runtime || result?.runtime || null,
+              inference_backend: provider,
+              magpie_backend: provider,
+              magpie_model: model,
+              magpie_slot_id: slotId,
+            }, {
+              ...requested,
+              internalOnly: true,
+            })
+          }
           audit('slot.create', { id: result?.id || requested.id, provider, mode })
           return result
         } catch (error) {

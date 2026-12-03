@@ -750,6 +750,9 @@ async fn subagent_action(
                         .duration_since(std::time::UNIX_EPOCH)
                         .map(|d| d.as_secs() as i64)
                         .unwrap_or(0),
+                    type_name: value.get("type").and_then(Value::as_str).map(str::to_string),
+                    sse_frames: 0,
+                    sse_bytes: 0,
                 },
             );
             axum::Json(json!({"id": id, "status": "running"})).into_response()

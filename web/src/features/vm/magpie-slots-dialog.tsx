@@ -16,7 +16,7 @@ import {
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { dashboardQueryOptions } from '@/features/overview/queries'
-import { magpieLoginRequest } from '@/features/vm/magpie-slots-contract'
+import { magpieBackendFromFilter, magpieLoginRequest, type MagpieBackend } from '@/features/vm/magpie-slots-contract'
 import {
   buildMagpieSyncPayload,
   draftsForMagpieGroup,
@@ -47,7 +47,7 @@ export function MagpieSlotsDialog({
 }: {
   open: boolean
   onOpenChange: (open: boolean) => void
-  onCreateSlot?: () => void
+  onCreateSlot?: (backend?: MagpieBackend) => void
 }) {
   const queryClient = useQueryClient()
   const slotsQuery = useQuery({
@@ -186,7 +186,7 @@ export function MagpieSlotsDialog({
         <DialogHeader>
           <DialogTitle>Magpie 槽位</DialogTitle>
           <DialogDescription>查看并维护托管或外部 Magpie 槽位，兼容同步旧版外部 manifest。</DialogDescription>
-          {onCreateSlot ? <Button type='button' size='sm' onClick={onCreateSlot}><Plus />创建槽位</Button> : null}
+          {onCreateSlot ? <Button type='button' size='sm' onClick={() => onCreateSlot(magpieBackendFromFilter(backendFilter))}><Plus />创建槽位</Button> : null}
         </DialogHeader>
         <div className='min-h-0 space-y-5 overflow-y-auto pe-1'>
           <div className='flex items-center justify-between gap-2'>

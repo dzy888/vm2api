@@ -189,6 +189,58 @@ test('旧 current store 布局保持可用且不 pin 到不存在的版本目录
   assert.equal(managedMagpieConfig(vm).agy_bin, '/opt/kin/store/agy/current/agy')
 })
 
+test('AgY 托管槽启动前报告缺失或无效的部署凭据', (t) => {
+  const { root, vm } = fixture(t, 'agy-cli')
+  assert.throws(() => prepareManagedMagpie(root, vm, { agyAuthFile: '' }), {
+    code: 'magpie_agy_auth_missing',
+  })
+
+  const invalid = path.join(root, 'invalid-agy-auth.json')
+  fs.writeFileSync(invalid, '{broken')
+  assert.throws(() => prepareManagedMagpie(root, vm, { agyAuthFile: invalid }), {
+    code: 'magpie_agy_auth_invalid',
+  })
+
+  const incomplete = path.join(root, 'incomplete-agy-auth.json')
+  fs.writeFileSync(incomplete, JSON.stringify({ token: { access_token: 'access' } }))
+  assert.throws(() => prepareManagedMagpie(root, vm, { agyAuthFile: incomplete }), {
+    code: 'magpie_agy_auth_invalid',
+  })
+})
+
+test('AgY OAuth 凭据以 0600 staging，并保留槽位内续期后的有效 token', (t) => {
+  const { root, vm } = fixture(t, 'agy-cli')
+  const source = path.join(root, 'agy-auth.json')
+  const original = { token: { access_token: 'source-access', refresh_token: 'source-refresh', expiry: '2035-01-01T00:00:00Z' } }
+  fs.writeFileSync(source, JSON.stringify(original), { mode: 0o600 })
+
+  prepareManagedMagpie(root, vm, { agyAuthFile: source })
+  const credential = path.join(root, 'vms', vm.id, 'cli-home', '.gemini', 'antigravity-cli', 'antigravity-oauth-token')
+  assert.deepEqual(JSON.parse(fs.readFileSync(credential, 'utf8')), original)
+  assert.equal(fs.statSync(credential).mode & 0o777, 0o600)
+
+  const refreshed = { token: { access_token: 'refreshed-access', refresh_token: 'refreshed-refresh', expiry: '2036-01-01T00:00:00Z' } }
+  fs.writeFileSync(credential, JSON.stringify(refreshed), { mode: 0o600 })
+  fs.writeFileSync(source, JSON.stringify(original))
+  prepareManagedMagpie(root, vm, { agyAuthFile: source })
+  assert.deepEqual(JSON.parse(fs.readFileSync(credential, 'utf8')), refreshed)
+  assert.equal(fs.statSync(credential).mode & 0o777, 0o600)
+
+  fs.writeFileSync(credential, '{broken')
+  assert.throws(() => prepareManagedMagpie(root, vm, { agyAuthFile: source }), {
+    code: 'magpie_agy_auth_invalid',
+  })
+})
+
+test('有效的槽内 AgY token 可在部署源暂不可用时继续启动', (t) => {
+  const { root, vm } = fixture(t, 'agy-cli')
+  const credential = path.join(root, 'vms', vm.id, 'cli-home', '.gemini', 'antigravity-cli', 'antigravity-oauth-token')
+  fs.mkdirSync(path.dirname(credential), { recursive: true })
+  fs.writeFileSync(credential, JSON.stringify({ token: { access_token: 'slot-access', refresh_token: 'slot-refresh', expiry: '2035-01-01T00:00:00Z' } }))
+  prepareManagedMagpie(root, vm, { agyAuthFile: '' })
+  assert.equal(JSON.parse(fs.readFileSync(credential, 'utf8')).token.access_token, 'slot-access')
+})
+
 test('版本固定的托管槽使用自己的 Magpie 和 AgY release，并在版本缺失时失败关闭', (t) => {
   const { root, dir, agy, vm } = fixture(t)
   const magpieRelease = path.join(root, 'store', 'magpie', '1.0.0')

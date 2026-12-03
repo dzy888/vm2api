@@ -315,6 +315,44 @@ test('托管创建可以不带账号，且不会查重，外部创建仍要求�
   )
 })
 
+test('托管创建将槽位身份和 runtime 传给 Gemini 环境回调', async (t) => {
+  const runtime = {
+    type: 'docker',
+    worker_socket: '/project/vms/managed-vm/run/kernel.sock',
+    kernel_socket: '/project/vms/managed-vm/run/kernel.sock',
+    worker_token_file: '/project/vms/managed-vm/run/internal.token',
+  }
+  let environmentCall
+  const { service } = fixture(t, {
+    createManaged: async () => ({
+      id: 'managed-vm',
+      vm: {
+        id: 'managed-vm',
+        name: 'Managed Gemini',
+        managed: true,
+        magpie_slot: 'managed-slot',
+        magpie_backend: 'agy-cli',
+        magpie_model: 'agy-cli/gemini-4-flash',
+        proxy: { id: 'proxy-1' },
+        runtime,
+      },
+    }),
+    createGeminiEnvironment: async (...args) => { environmentCall = args },
+  })
+  await service.create({ backend: 'agy-cli', create_gemini_env: true })
+  assert.deepEqual(environmentCall[0], {
+    id: 'managed-vm',
+    name: 'Managed Gemini',
+    proxy_id: 'proxy-1',
+    runtime,
+    inference_backend: 'agy-cli',
+    magpie_backend: 'agy-cli',
+    magpie_model: 'agy-cli/gemini-4-flash',
+    magpie_slot_id: 'managed-slot',
+  })
+  assert.equal(environmentCall[1].internalOnly, true)
+})
+
 test('托管创建在产生副作用前拒绝无效 hypervisor', async (t) => {
   let sideEffects = 0
   const { service, calls, manifest_file } = fixture(t, {

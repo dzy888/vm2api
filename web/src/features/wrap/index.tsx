@@ -45,6 +45,7 @@ import {
 } from '@/features/vm/crag-runtime-counts'
 import { CreateVmDialog } from '@/features/vm/create-vm-dialog'
 import { MagpieSlotsDialog } from '@/features/vm/magpie-slots-dialog'
+import type { MagpieBackend } from '@/features/vm/magpie-slots-contract'
 import {
   cragHostStatusQueryOptions,
   vmsListQueryOptions,
@@ -188,6 +189,7 @@ export function WrapSamplePage() {
   const [magpieOpen, setMagpieOpen] = useState(false)
   const [createOpen, setCreateOpen] = useState(false)
   const [createMagpieOpen, setCreateMagpieOpen] = useState(false)
+  const [createMagpieBackend, setCreateMagpieBackend] = useState<MagpieBackend | undefined>()
   useEffect(() => {
     if (
       managedVersionsInitialized ||
@@ -1633,9 +1635,13 @@ export function WrapSamplePage() {
       <CreateVmDialog
         open={createOpen}
         startWithMagpie={createMagpieOpen}
+        initialMagpieBackend={createMagpieBackend}
         onOpenChange={(open) => {
           setCreateOpen(open)
-          if (!open) setCreateMagpieOpen(false)
+          if (!open) {
+            setCreateMagpieOpen(false)
+            setCreateMagpieBackend(undefined)
+          }
         }}
       />
       <MagpieSlotsDialog
@@ -1643,7 +1649,8 @@ export function WrapSamplePage() {
         onOpenChange={setMagpieOpen}
         onCreateSlot={
           canEdit
-            ? () => {
+            ? (backend) => {
+                setCreateMagpieBackend(backend)
                 setMagpieOpen(false)
                 setCreateMagpieOpen(true)
                 setCreateOpen(true)

@@ -1,6 +1,10 @@
 export type MagpieBackend = 'claude' | 'agy-cli'
 export type MagpieCreateMode = 'managed' | 'external'
 
+export function magpieBackendFromFilter(filter: 'all' | MagpieBackend): MagpieBackend | undefined {
+  return filter === 'all' ? undefined : filter
+}
+
 export const MAGPIE_DEFAULT_MODELS: Record<MagpieBackend, string> = {
   claude: 'claude/claude-sonnet-5-5',
   'agy-cli': 'agy-cli/gemini-4-flash',

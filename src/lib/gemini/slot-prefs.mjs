@@ -10,6 +10,7 @@
  * without schema migrations). Falls back to an in-memory store when no repo is supplied.
  */
 
+import path from 'node:path'
 import { normalizeSubscriptionAccountKey, parseSubscriptionExpiresAt } from '../vm/subscription-expiry.mjs'
 
 export const GEMINI_SLOT_PREFS_KEY = 'gemini_slot_prefs'
@@ -125,6 +126,19 @@ function sanitizeUnschedulable(raw) {
   return out
 }
 
+function sanitizeMagpieRuntime(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const runtime = {}
+  for (const field of ['worker_run_dir', 'worker_socket', 'kernel_socket', 'worker_token_file']) {
+    const value = raw[field]
+    if (typeof value === 'string' && value.length <= 1024 && path.isAbsolute(value) && !/[\0\r\n]/.test(value)) {
+      runtime[field] = value
+    }
+  }
+  if (raw.type === 'docker' || raw.type === 'kvm') runtime.type = raw.type
+  return Object.keys(runtime).length ? runtime : null
+}
+
 function sanitizeEntry(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {}
   const out = {}
@@ -146,6 +160,8 @@ function sanitizeEntry(raw) {
   }
   if (['missing', 'drift', 'unregistered'].includes(raw.magpie_slot_status)) out.magpie_slot_status = raw.magpie_slot_status
   if (typeof raw.magpie_slot_action === 'string') out.magpie_slot_action = raw.magpie_slot_action.slice(0, 80)
+  const runtime = sanitizeMagpieRuntime(raw.runtime)
+  if (runtime) out.runtime = runtime
   const slotCode = parseGeminiSlotCode(raw.slot_code)
   if (slotCode.ok && slotCode.value != null) out.slot_code = slotCode.value
   const slotSeq = parseGeminiSlotSeq(raw.slot_seq)
@@ -241,6 +257,7 @@ export function createGeminiSlotPrefs({ settingsRepo = null, now = () => Date.no
         inference_backend: 'native',
         magpie_model: null,
         magpie_slot_id: null,
+        runtime: null,
         slot_code: null,
         slot_seq: null,
         telemetry_enabled: null,
@@ -259,6 +276,7 @@ export function createGeminiSlotPrefs({ settingsRepo = null, now = () => Date.no
       magpie_slot_id: raw.magpie_slot_id ?? null,
       magpie_slot_status: raw.magpie_slot_status ?? null,
       magpie_slot_action: raw.magpie_slot_action ?? null,
+      runtime: raw.runtime ?? null,
       slot_code: raw.slot_code ?? null,
       slot_seq: raw.slot_seq ?? null,
       telemetry_enabled: typeof raw.telemetry_enabled === 'boolean' ? raw.telemetry_enabled : null,
@@ -281,6 +299,7 @@ export function createGeminiSlotPrefs({ settingsRepo = null, now = () => Date.no
       magpie_slot_id: raw.magpie_slot_id,
       magpie_slot_status: raw.magpie_slot_status,
       magpie_slot_action: raw.magpie_slot_action,
+      runtime: raw.runtime,
       slot_code: raw.slot_code,
       slot_seq: raw.slot_seq,
       telemetry_enabled: raw.telemetry_enabled,
@@ -348,6 +367,11 @@ export function createGeminiSlotPrefs({ settingsRepo = null, now = () => Date.no
       if (typeof update.magpie_slot_action === 'string' && update.magpie_slot_action.length <= 80) current.magpie_slot_action = update.magpie_slot_action
       else delete current.magpie_slot_action
     }
+    if (Object.hasOwn(update, 'runtime')) {
+      const runtime = sanitizeMagpieRuntime(update.runtime)
+      if (runtime) current.runtime = runtime
+      else delete current.runtime
+    }
     if (Object.hasOwn(update, 'magpie_slot_id')) {
       if (update.magpie_slot_id == null || update.magpie_slot_id === '') delete current.magpie_slot_id
       else if (typeof update.magpie_slot_id === 'string' && /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(update.magpie_slot_id)) {
@@ -373,6 +397,7 @@ export function createGeminiSlotPrefs({ settingsRepo = null, now = () => Date.no
         delete current.inference_backend
         delete current.magpie_model
         delete current.magpie_slot_id
+        delete current.runtime
       } else {
         const model = Object.hasOwn(update, 'magpie_model') ? update.magpie_model : current.magpie_model
         const normalized = typeof model === 'string' ? model.trim() : ''
@@ -497,11 +522,13 @@ export function mergeGeminiSlotPrefsIntoEnvs(environments, slotPrefs) {
     const seq = parseGeminiSlotSeq(pref?.slot_seq)
     const slotCode = env.slot_code || (code.ok ? code.value : null)
     const slotSeq = Number.isSafeInteger(env.slot_seq) && env.slot_seq >= 1 ? env.slot_seq : seq.ok ? seq.value : null
-    if (!slotCode && slotSeq == null) return env
+    const runtime = sanitizeMagpieRuntime(pref?.runtime)
+    if (!slotCode && slotSeq == null && !runtime) return env
     return {
       ...env,
       ...(slotCode ? { slot_code: slotCode } : {}),
       ...(slotSeq != null ? { slot_seq: slotSeq } : {}),
+      ...(runtime ? { runtime: { ...(env.runtime || {}), ...runtime } } : {}),
     }
   })
 }

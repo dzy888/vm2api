@@ -9,6 +9,7 @@ import {
 } from '@/components/ui/dialog'
 import { CreateVmForm, useCreateVmDraft } from '@/features/vm/create-vm-form'
 import { useVmPerms } from '@/features/vm/vm-perms'
+import type { MagpieBackend } from '@/features/vm/magpie-slots-contract'
 
 /**
  * 槽位页的快捷创建。完整的「创建 → 出口 → 账号 → 上线」在导入页；
@@ -20,6 +21,7 @@ export function CreateVmDialog({
   nodeId,
   onUseMagpie,
   startWithMagpie = false,
+  initialMagpieBackend,
 }: {
   open: boolean
   onOpenChange: (open: boolean) => void
@@ -27,6 +29,7 @@ export function CreateVmDialog({
   nodeId?: string
   onUseMagpie?: () => void
   startWithMagpie?: boolean
+  initialMagpieBackend?: MagpieBackend
 }) {
   const perms = useVmPerms()
   return (
@@ -53,6 +56,7 @@ export function CreateVmDialog({
           <DialogBody
             nodeId={nodeId}
             initialEngine={startWithMagpie ? 'magpie' : 'cli-node'}
+            initialMagpieBackend={initialMagpieBackend}
             onDone={() => onOpenChange(false)}
           />
         ) : null}
@@ -65,12 +69,14 @@ export function CreateVmDialog({
 function DialogBody({
   nodeId,
   initialEngine,
+  initialMagpieBackend,
   onDone,
 }: {
   nodeId?: string
   initialEngine: 'cli-node' | 'magpie'
+  initialMagpieBackend?: MagpieBackend
   onDone: () => void
 }) {
-  const draft = useCreateVmDraft({ onCreated: onDone, nodeId, initialEngine })
+  const draft = useCreateVmDraft({ onCreated: onDone, nodeId, initialEngine, initialMagpieBackend })
   return <CreateVmForm draft={draft} variant='dialog' onCancel={onDone} />
 }

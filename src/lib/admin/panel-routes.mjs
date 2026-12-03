@@ -2533,9 +2533,24 @@ export function createPanelHandler(ctx) {
     const managedMagpieCreate = magpieCreate && body.managed === true
     const magpieAccount = String(body.magpie_account || body.account || '').trim()
     const magpieAccountValid = !magpieAccount || /^[!-~]{1,256}$/.test(magpieAccount)
-    const magpieBackend = String(body.magpie_backend || body.backend || body.magpie_provider || body.provider || 'claude').trim()
-    const magpieProvider = String(body.magpie_provider || body.provider || body.magpie_backend || body.backend || 'claude').trim()
+    const explicitMagpieBackends = [body.magpie_backend, body.backend, body.magpie_provider, body.provider]
+      .map((value) => String(value || '').trim().toLowerCase())
+      .filter(Boolean)
+    const explicitMagpieBackend = explicitMagpieBackends[0] || ''
+    const requestedModel = String(body.magpie_model || body.model || '').trim()
+    const modelBackend = requestedModel.split('/', 1)[0].toLowerCase()
+    const magpieBackend = explicitMagpieBackend || (['claude', 'agy-cli'].includes(modelBackend) ? modelBackend : 'claude')
+    const magpieProvider = magpieBackend
+    if (magpieCreate && explicitMagpieBackends.some((backend) => backend !== explicitMagpieBackend)) {
+      throw Object.assign(new Error('Magpie backend and provider must match'), { status: 400, code: 'magpie_backend_mismatch' })
+    }
+    if (magpieCreate && !['claude', 'agy-cli'].includes(magpieBackend)) {
+      throw Object.assign(new Error('Magpie backend must be claude or agy-cli'), { status: 400, code: 'magpie_backend_invalid' })
+    }
     const magpieModel = String(body.magpie_model || body.model || (magpieBackend === 'agy-cli' ? 'agy-cli/gemini-4-flash' : 'claude/claude-sonnet-5-5')).trim()
+    if (magpieCreate && magpieModel.split('/', 1)[0].toLowerCase() !== magpieBackend) {
+      throw Object.assign(new Error('Magpie model prefix must match backend'), { status: 400, code: 'magpie_backend_mismatch' })
+    }
     const magpieModels = Array.isArray(body.magpie_models) && body.magpie_models.length
       ? body.magpie_models.map((item) => String(item || '').trim())
       : [managedMagpieCreate ? `${magpieBackend}/*` : magpieModel]
@@ -3234,7 +3249,12 @@ export function createPanelHandler(ctx) {
       } catch (e) {
         boot = { ok: false, error: String(e?.message || e) }
       }
-      if (!boot.ok) {
+      const managedInferenceFailed = managedMagpieCreate && (
+        boot.rust_ok === false ||
+        (boot.rust?.ok === false && boot.rust?.skipped !== true) ||
+        boot.kernel?.ok === false
+      )
+      if (!boot.ok || managedInferenceFailed) {
         const deferredCrag =
           selectedCrag &&
           (/^license_/.test(boot.code || '') ||
@@ -3250,9 +3270,11 @@ export function createPanelHandler(ctx) {
           if (managedMagpieCreate) {
             try { await stopSlot(getVm(cfg.paths.project, id) || vm) } catch {}
             cleanupManagedMagpieCreate()
-            throw Object.assign(new Error(String(boot.error || 'runtime start failed')), {
+            const bootCode = boot.code || boot.rust?.code || boot.kernel?.code || 'managed_magpie_start_failed'
+            const bootError = boot.error || boot.rust?.error || boot.kernel?.error || 'runtime start failed'
+            throw Object.assign(new Error(String(bootError)), {
               status: 503,
-              code: boot.code || 'managed_magpie_start_failed',
+              code: bootCode,
             })
           }
           // Slot JSON is already on disk. 500 here makes the console treat
@@ -3273,6 +3295,36 @@ export function createPanelHandler(ctx) {
       patchVmRecord(cfg.paths.project, id, { status: 'stopped' })
     }
     const saved = getVm(cfg.paths.project, id) || vm
+    if (managedMagpieCreate && body.create_gemini_env === true && options.skipGeminiEnvironment !== true) {
+      try {
+        const createEnvironment = ctx.createGeminiEnvironment || ctx.magpieGeminiEnvironment
+        if (typeof createEnvironment !== 'function') {
+          throw Object.assign(new Error('Gemini environment callback is unavailable'), {
+            status: 503,
+            code: 'gemini_environment_unavailable',
+          })
+        }
+        await createEnvironment({
+          id: saved.id,
+          name: saved.name,
+          proxy_id: saved.proxy?.id,
+          runtime: saved.runtime,
+          inference_backend: magpieBackend,
+          magpie_backend: magpieBackend,
+          magpie_model: magpieModel,
+          magpie_slot_id: saved.magpie_slot || saved.id,
+        }, { internalOnly: true })
+      } catch (error) {
+        if (saved.status === 'running') {
+          try { await stopSlot(saved, cfg.paths.project) } catch {}
+        }
+        cleanupManagedMagpieCreate()
+        throw Object.assign(new Error(String(error?.message || error)), {
+          status: error?.status || 503,
+          code: error?.code || 'gemini_environment_create_failed',
+        })
+      }
+    }
     return {
       vm: saved,
       allocated_proxy: panel.publicAllocatedProxy(proxyPool, allocated, {
@@ -11903,7 +11955,7 @@ export function createPanelHandler(ctx) {
   handlePanel.removeEnvironment = geminiPanel.removeEnvironment
   handlePanel.createSlotVm = async (intent) => {
     const managed = intent.managed === true
-    const result = await createMagpieVmFromBody({ ...intent, kernel: 'magpie', runtime_type: intent.runtime_type || intent.hypervisor || 'docker', managed }, { role: 'admin', user: null }, { panelUserId: null, apiKeyKind: null, bindSubscription: false })
+    const result = await createMagpieVmFromBody({ ...intent, kernel: 'magpie', runtime_type: intent.runtime_type || intent.hypervisor || 'docker', managed }, { role: 'admin', user: null }, { panelUserId: null, apiKeyKind: null, bindSubscription: false, skipGeminiEnvironment: true })
     return { ...result, vm: result.vm }
   }
   handlePanel.createManagedSlot = handlePanel.createSlotVm

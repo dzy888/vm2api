@@ -15,12 +15,18 @@ import {
 } from '../../src/lib/admin/panel-live-credentials.mjs'
 import { slotAllowsModel } from '../../src/lib/pool/slot-model-gate.mjs'
 import { getVm, listVms } from '../../src/lib/vm/vm-registry.mjs'
+import { createGeminiSlotPrefs } from '../../src/lib/gemini/slot-prefs.mjs'
 
 function setup(project, manifest, getMagpieSlotsService = undefined, options = {}) {
   const response = {}
   const handle = createPanelHandler({
     cfg: { paths: { project }, vm: { id: null } },
     ...(options.routingConfig ? { routingConfig: options.routingConfig } : {}),
+    ...(options.geminiSlotPrefs ? { geminiSlotPrefs: options.geminiSlotPrefs } : {}),
+    ...(options.callGeminiHost ? { callGeminiHost: options.callGeminiHost } : {}),
+    ...(options.onMagpieGeminiEnvironmentReady ? { onMagpieGeminiEnvironmentReady: options.onMagpieGeminiEnvironmentReady } : {}),
+    ...(options.startSlotReady ? { startSlotReady: options.startSlotReady } : {}),
+    ...(options.stopSlot ? { stopSlot: options.stopSlot } : {}),
     getMagpieSlotsService,
     probeLocalKvm: async () => ({ ok: true }),
     requireAuth(req) {
@@ -38,6 +44,7 @@ function setup(project, manifest, getMagpieSlotsService = undefined, options = {
       snapshot: () => ({ proxies: [{ id: 'proxy-smoke', scheme: 'socks5', enabled: true, status: 'ok', bind_limit: 5, bound_vm_ids: [] }] }),
       bind: () => ({ ok: true, proxy: { id: 'proxy-smoke', scheme: 'socks5', url: 'socks5://proxy.test:1080' } }),
       getProxyForVm: () => ({ id: 'proxy-smoke', scheme: 'socks5', url: 'socks5://proxy.test:1080' }),
+      getProxyByIdWithAuth: () => ({ id: 'proxy-smoke', scheme: 'socks5', url: 'socks5://proxy.test:1080' }),
       unbindVm() {},
       followProxyTimezoneEnabled: () => true,
       proxyTimezone: () => 'UTC',
@@ -158,6 +165,154 @@ test('managed HTTP VM creation accepts the agy-cli model namespace', async (t) =
   const bootId = fs.readFileSync(path.join(hardwareDir, 'boot_id'), 'utf8').trim()
   assert.match(bootId, /^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i)
   assert.ok(fs.statSync(hardwareDir).isDirectory())
+})
+
+test('shared creation infers agy-cli backend from an explicit model prefix', async (t) => {
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), 'magpie-backend-inferred-'))
+  t.after(() => fs.rmSync(project, { recursive: true, force: true }))
+  seedManagedMagpieStore(project, t)
+  const { handle, response } = setup(project, {
+    id: 'managed-backend-inferred',
+    kernel: 'magpie',
+    managed: true,
+    model: 'agy-cli/gemini-4-flash',
+    start: false,
+  })
+  await handle({ method: 'POST', url: '/api/panel/vms/create' }, {}, new URL('http://localhost/api/panel/vms/create'))
+  assert.equal(response.status, 200, JSON.stringify(response.body))
+  const record = getVm(project, 'managed-backend-inferred')
+  assert.equal(record.magpie_backend, 'agy-cli')
+  assert.equal(record.magpie_provider, 'agy-cli')
+  assert.equal(record.magpie.backend, 'agy-cli')
+  assert.equal(record.magpie_model, 'agy-cli/gemini-4-flash')
+})
+
+test('shared creation rejects conflicting Magpie backend/provider and model prefixes', async (t) => {
+  for (const [id, extra] of [
+    ['managed-backend-conflict', { backend: 'agy-cli', magpie_provider: 'claude', model: 'agy-cli/gemini-4-flash' }],
+    ['managed-model-conflict', { backend: 'claude', model: 'agy-cli/gemini-4-flash' }],
+  ]) {
+    const project = fs.mkdtempSync(path.join(os.tmpdir(), 'magpie-backend-conflict-'))
+    t.after(() => fs.rmSync(project, { recursive: true, force: true }))
+    seedManagedMagpieStore(project, t)
+    const { handle, response } = setup(project, {
+      id,
+      kernel: 'magpie',
+      managed: true,
+      start: false,
+      ...extra,
+    })
+    await handle({ method: 'POST', url: '/api/panel/vms/create' }, {}, new URL('http://localhost/api/panel/vms/create'))
+    assert.equal(response.status, 400, JSON.stringify(response.body))
+    assert.equal(response.body.error.code, 'magpie_backend_mismatch')
+    assert.equal(getVm(project, id), null)
+  }
+})
+
+test('shared managed creation creates a Gemini environment with the Magpie slot runtime', async (t) => {
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), 'magpie-shared-environment-'))
+  t.after(() => fs.rmSync(project, { recursive: true, force: true }))
+  seedManagedMagpieStore(project, t)
+  const slotPrefs = createGeminiSlotPrefs()
+  const runtime = {
+    type: 'docker',
+    worker_run_dir: path.join(project, 'vms', 'managed-shared-environment', 'run'),
+    worker_socket: path.join(project, 'vms', 'managed-shared-environment', 'run', 'kernel.sock'),
+    kernel_socket: path.join(project, 'vms', 'managed-shared-environment', 'run', 'kernel.sock'),
+    worker_token_file: path.join(project, 'vms', 'managed-shared-environment', 'run', 'internal.token'),
+  }
+  const hostCalls = []
+  const service = {
+    list: async () => ({ slots: [{
+      id: 'managed-shared-environment',
+      backend: 'agy-cli',
+      provider: 'agy-cli',
+      model: 'agy-cli/gemini-4-flash',
+      mode: 'managed',
+      source: 'managed',
+      status: 'stopped',
+      schedulable: false,
+      runtime,
+    }] }),
+  }
+  const { handle, response } = setup(project, {
+    id: 'managed-shared-environment',
+    kernel: 'magpie',
+    managed: true,
+    backend: 'agy-cli',
+    create_gemini_env: true,
+    start: false,
+  }, service, {
+    geminiSlotPrefs: slotPrefs,
+    callGeminiHost: async (op, payload) => {
+      hostCalls.push({ op, payload })
+      if (op === 'create') return { id: 'gem-environment-id' }
+      if (op === 'delete') return { deleted: true }
+      throw new Error(`unexpected Gemini host operation: ${op}`)
+    },
+  })
+  await handle({ method: 'POST', url: '/api/panel/vms/create' }, {}, new URL('http://localhost/api/panel/vms/create'))
+  assert.equal(response.status, 200, JSON.stringify(response.body))
+  assert.deepEqual(hostCalls.filter((call) => call.op === 'create').map((call) => call.payload.id), ['managed-shared-environment'])
+  assert.equal(slotPrefs.resolved('gem-environment-id').magpie_slot_id, 'managed-shared-environment')
+  assert.equal(slotPrefs.resolved('gem-environment-id').inference_backend, 'agy-cli')
+  assert.deepEqual(slotPrefs.resolved('gem-environment-id').runtime, runtime)
+  assert.equal(slotPrefs.resolved('gem-environment-id').schedulable, false)
+})
+
+test('shared managed creation rolls back the slot when Gemini environment creation fails', async (t) => {
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), 'magpie-shared-environment-failure-'))
+  t.after(() => fs.rmSync(project, { recursive: true, force: true }))
+  seedManagedMagpieStore(project, t)
+  const { handle, response } = setup(project, {
+    id: 'managed-environment-failure',
+    kernel: 'magpie',
+    managed: true,
+    backend: 'agy-cli',
+    create_gemini_env: true,
+    start: false,
+  }, undefined, {
+    callGeminiHost: async (operation) => {
+      if (operation === 'create') throw Object.assign(new Error('Gemini host unavailable'), { code: 'gemini_host_unavailable' })
+      return { deleted: true }
+    },
+  })
+  await handle({ method: 'POST', url: '/api/panel/vms/create' }, {}, new URL('http://localhost/api/panel/vms/create'))
+  assert.equal(response.status, 503, JSON.stringify(response.body))
+  assert.equal(getVm(project, 'managed-environment-failure'), null)
+  assert.equal(fs.existsSync(path.join(project, 'vms', 'managed-environment-failure')), false)
+})
+
+test('managed creation honors skipped inference startup and rejects failed startup', async (t) => {
+  for (const scenario of [
+    {
+      id: 'managed-inference-skipped',
+      boot: { ok: true, rust_ok: true, rust: { ok: false, skipped: true } },
+      status: 200,
+    },
+    {
+      id: 'managed-inference-failed',
+      boot: { ok: true, rust_ok: false, rust: { ok: false, error: 'kernel health timeout' } },
+      status: 503,
+    },
+  ]) {
+    const project = fs.mkdtempSync(path.join(os.tmpdir(), 'magpie-managed-inference-'))
+    t.after(() => fs.rmSync(project, { recursive: true, force: true }))
+    seedManagedMagpieStore(project, t)
+    const { handle, response } = setup(project, {
+      id: scenario.id,
+      kernel: 'magpie',
+      managed: true,
+      backend: 'claude',
+      start: true,
+    }, undefined, {
+      startSlotReady: async () => scenario.boot,
+      stopSlot: async () => ({ ok: true }),
+    })
+    await handle({ method: 'POST', url: '/api/panel/vms/create' }, {}, new URL('http://localhost/api/panel/vms/create'))
+    assert.equal(response.status, scenario.status, JSON.stringify(response.body))
+    assert.equal(getVm(project, scenario.id) != null, scenario.status === 200)
+  }
 })
 
 test('托管 Magpie 最小请求使用默认模型、Docker、OS 和全局并发，并自动绑定独立 SOCKS5', async (t) => {

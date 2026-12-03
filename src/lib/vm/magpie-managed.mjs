@@ -32,6 +32,109 @@ function readSecret(file) {
   })
 }
 
+function parseAgYCredential(data, code = 'magpie_agy_auth_invalid') {
+  let document
+  try {
+    document = JSON.parse(data.toString('utf8'))
+  } catch {
+    throw failure(code, 'AgY OAuth credential is not valid JSON')
+  }
+  const token = document?.token
+  if (
+    !token || typeof token !== 'object' || Array.isArray(token) ||
+    typeof token.access_token !== 'string' || !token.access_token.trim() ||
+    typeof token.refresh_token !== 'string' || !token.refresh_token.trim() ||
+    typeof token.expiry !== 'string' || !token.expiry.trim()
+  ) throw failure(code, 'AgY OAuth credential requires token access_token, refresh_token, and expiry')
+  return data
+}
+
+function readAgYCredential(file, code = 'magpie_agy_auth_invalid') {
+  return withPrivateFile(file, (fd) => {
+    const stat = fs.fstatSync(fd)
+    if (stat.size < 1 || stat.size > 1024 * 1024) throw failure(code, 'AgY OAuth credential must be between 1 byte and 1 MiB')
+    return parseAgYCredential(fs.readFileSync(fd), code)
+  })
+}
+
+function ensureAgYCredentialDirectory(directory, { uid, gid, privileged }) {
+  try {
+    fs.mkdirSync(directory, { mode: 0o700 })
+  } catch (error) {
+    if (error.code !== 'EEXIST') throw error
+  }
+  const stat = fs.lstatSync(directory)
+  if (!stat.isDirectory() || stat.isSymbolicLink()) throw failure('magpie_agy_auth_invalid', 'AgY credential directory must not be a symlink')
+  fs.chmodSync(directory, 0o700)
+  if (privileged) fs.chownSync(directory, uid, gid)
+}
+
+function stageAgYCredential(projectRoot, vm, { uid, gid, privileged, sourceFile }) {
+  const slotDir = path.join(projectRoot, 'vms', vm.id)
+  const home = path.join(projectRoot, 'vms', vm.id, 'cli-home')
+  const geminiDir = path.join(home, '.gemini')
+  const credentialDir = path.join(geminiDir, 'antigravity-cli')
+  const slotStat = fs.lstatSync(slotDir)
+  if (!slotStat.isDirectory() || slotStat.isSymbolicLink()) throw failure('magpie_agy_auth_invalid', 'AgY slot directory must not be a symlink')
+  for (const directory of [home, geminiDir, credentialDir]) {
+    try {
+      ensureAgYCredentialDirectory(directory, { uid, gid, privileged })
+    } catch (error) {
+      if (error.code === 'ENOENT') throw failure('magpie_agy_auth_missing', 'AgY OAuth credential home is unavailable')
+      throw error
+    }
+  }
+  const destination = path.join(credentialDir, 'antigravity-oauth-token')
+  try {
+    withPrivateFile(destination, (fd) => {
+      const stat = fs.fstatSync(fd)
+      if (stat.size < 1 || stat.size > 1024 * 1024) throw failure('magpie_agy_auth_invalid', 'AgY OAuth credential must be between 1 byte and 1 MiB')
+      parseAgYCredential(fs.readFileSync(fd))
+      fs.fchmodSync(fd, 0o600)
+      if (privileged) fs.fchownSync(fd, uid, gid)
+    })
+    return destination
+  } catch (error) {
+    if (error.code !== 'ENOENT') {
+      if (error.code === 'magpie_agy_auth_invalid') throw error
+      throw failure('magpie_agy_auth_invalid', 'Existing AgY OAuth credential is invalid; replace it before restarting this slot')
+    }
+  }
+
+  if (!sourceFile) throw failure('magpie_agy_auth_missing', `Gemini slot ${vm.id} requires KIN_MAGPIE_AGY_AUTH_FILE`)
+
+  let credential
+  try {
+    credential = readAgYCredential(sourceFile)
+  } catch (error) {
+    if (error.code === 'ENOENT') throw failure('magpie_agy_auth_missing', 'KIN_MAGPIE_AGY_AUTH_FILE does not exist')
+    if (error.code === 'magpie_agy_auth_invalid') throw error
+    throw failure('magpie_agy_auth_invalid', 'KIN_MAGPIE_AGY_AUTH_FILE is not a valid regular credential file')
+  }
+  let fd
+  try {
+    fd = fs.openSync(destination, fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY | fs.constants.O_NOFOLLOW, 0o600)
+    fs.writeFileSync(fd, credential)
+    fs.fchmodSync(fd, 0o600)
+    if (privileged) fs.fchownSync(fd, uid, gid)
+  } catch (error) {
+    if (error.code !== 'EEXIST') {
+      try { fs.unlinkSync(destination) } catch {}
+      throw error
+    }
+  } finally {
+    if (fd != null) fs.closeSync(fd)
+  }
+  if (fd == null) {
+    try {
+      readAgYCredential(destination)
+    } catch {
+      throw failure('magpie_agy_auth_invalid', 'Existing AgY OAuth credential is invalid; replace it before restarting this slot')
+    }
+  }
+  return destination
+}
+
 export function managedKvmMagpieSharedStoreRoot(projectRoot) {
   return path.resolve(process.env.KIN_SHARED_STORE_DIR || path.join(projectRoot, 'store'))
 }
@@ -446,6 +549,14 @@ export function prepareManagedMagpie(projectRoot, vm, options = {}) {
     withPrivateFile(file, (fd) => {
       fs.fchmodSync(fd, 0o600)
       if (privileged) fs.fchownSync(fd, uid, gid)
+    })
+  }
+  if (managedMagpieBackend(vm) === 'agy-cli') {
+    stageAgYCredential(projectRoot, vm, {
+      uid,
+      gid,
+      privileged,
+      sourceFile: String(options.agyAuthFile ?? process.env.KIN_MAGPIE_AGY_AUTH_FILE ?? '').trim(),
     })
   }
   vm.runtime = { ...vm.runtime, ...paths.runtime }

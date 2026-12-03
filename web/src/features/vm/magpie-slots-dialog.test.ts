@@ -2,10 +2,17 @@ import { describe, expect, it } from 'vitest'
 import {
   buildMagpieCreateRequest,
   MAGPIE_DEFAULT_MODELS,
+  magpieBackendFromFilter,
   magpieLoginRequest,
 } from './magpie-slots-contract'
 
 describe('统一 Magpie 创建请求', () => {
+  it('将槽位筛选结果传递为创建表单 backend', () => {
+    expect(magpieBackendFromFilter('agy-cli')).toBe('agy-cli')
+    expect(magpieBackendFromFilter('claude')).toBe('claude')
+    expect(magpieBackendFromFilter('all')).toBeUndefined()
+  })
+
   it('最小托管请求只需要 backend，并默认自动分配出口', () => {
     expect(
       buildMagpieCreateRequest({ backend: 'claude' })

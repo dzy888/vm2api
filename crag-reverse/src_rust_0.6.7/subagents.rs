@@ -50,6 +50,13 @@ pub struct SubagentRecord {
     pub model: Option<String>,
     #[serde(default)]
     pub created_at: i64,
+    /// Serde metadata: `SubagentRecord with 11 elements`.
+    #[serde(default)]
+    pub type_name: Option<String>,
+    #[serde(default)]
+    pub sse_frames: u64,
+    #[serde(default)]
+    pub sse_bytes: u64,
 }
 
 #[derive(Default)]

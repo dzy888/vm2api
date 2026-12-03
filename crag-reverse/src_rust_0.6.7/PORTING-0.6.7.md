@@ -141,12 +141,37 @@ recovered messages for run/license directories, tokens, model, digests,
 timeouts, ACP/memory limits, rules, identity paths, locale/timezone/IP and
 proxy digests.
 
+## Increment 7 — serde element-count cross-check
+
+The binary carries `struct variant FromBridge::<V> with N elements` messages.
+They pin the 0.6.7 variant shapes:
+
+| variant | N | fields |
+|---|---|---|
+| Ready | 5 | request_id, session, model, seq, upstream |
+| Accepted | 2 | request_id, seq |
+| ProviderStart | 8 | request_id, attempt_id, content_type, status, error_body, retry_after_ms, request_id_header, headers |
+| ControlResult | 5 | request_id, ok, payload, seq, status |
+| Idle | 3 | seq, arena_bytes, rss_bytes |
+| Failed | 4 | error, exit_code, reason, detail |
+| ProviderSse / NativeToolInline | 3 | request_id, payload, seq |
+| ProviderSseShm / NativeToolShm | 6 | request_id, offset, length, seq, sha256, + session/shell |
+| ProviderEnd | 3 | attempt_id, complete, request_id |
+| SubagentStart / SubagentEvent | 7 | (as modelled) |
+| SubagentSse / SubagentEnd | 4 | (as modelled) |
+
+`protocol.rs` now matches those counts (ProviderStart trimmed, Idle carries
+both memory counters, Failed the full diagnostics). `SubagentRecord` adds
+`type_name`/`sse_frames`/`sse_bytes` for its 11 elements. Captured-shape
+decode tests cover ProviderStart, Idle and Failed.
+
 ## Verification
 
 - `cargo check --offline` on `rustc 1.100.0`: passes.
-- `cargo test --lib`: 31 passed (obfuscate, config validation, ACP
-  client/rotation/lifecycle, MCP defer-ack/LRU, SHM chunks/strict read/kind
-  gate, bridge envelope decode, agent rules, identity env).
+- `cargo test --lib`: 34 passed (obfuscate, config validation, protocol
+  shapes, ACP client/rotation/lifecycle, MCP defer-ack/LRU, SHM
+  chunks/strict read/kind gate, bridge envelope decode, agent rules,
+  identity env).
 - The 0.6.7 license-free path is unchanged in principle: same payload key and
   AES-256-GCM envelope, v1–v3 entitlements accepted under `legacy_until`, so
   the 0.5.x `CRAGGEMINI_LICENSE_BYPASS` short-circuit still applies.
