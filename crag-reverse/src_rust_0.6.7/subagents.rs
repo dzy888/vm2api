@@ -41,11 +41,52 @@ pub struct SubagentRecord {
     pub parent_session: String,
     pub definition: String,
     pub status: SubagentStatus,
+    /// 0.6.7 `subagent_start` frame carries the parent conversation and stream.
+    #[serde(default)]
+    pub parent_conversation_id: Option<String>,
+    #[serde(default)]
+    pub stream_id: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub created_at: i64,
 }
 
 #[derive(Default)]
 pub struct SubagentRegistry {
     pub records: tokio::sync::Mutex<std::collections::HashMap<String, SubagentRecord>>,
+}
+
+impl SubagentRegistry {
+    pub async fn register(&self, record: SubagentRecord) -> Option<SubagentRecord> {
+        self.records.lock().await.insert(record.id.clone(), record)
+    }
+
+    pub async fn set_status(&self, id: &str, status: SubagentStatus) -> bool {
+        match self.records.lock().await.get_mut(id) {
+            Some(record) => {
+                record.status = status;
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub async fn remove(&self, id: &str) -> Option<SubagentRecord> {
+        self.records.lock().await.remove(id)
+    }
+
+    pub async fn running_for_parent(&self, parent: &str) -> Vec<SubagentRecord> {
+        self.records
+            .lock()
+            .await
+            .values()
+            .filter(|r| {
+                r.parent_session == parent && r.status == SubagentStatus::Running
+            })
+            .cloned()
+            .collect()
+    }
 }
 
 /// `subagents::parse_subagent_config`.

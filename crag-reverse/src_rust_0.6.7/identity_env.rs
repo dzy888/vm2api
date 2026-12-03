@@ -250,3 +250,34 @@ pub fn validate_request_ip(value: &str) -> Result<IpAddr, IdentityError> {
 fn default_installation_id_prefix() -> String {
     DEFAULT_INSTALLATION_ID_PREFIX.to_string()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timezone_validation() {
+        assert!(validate_timezone("Asia/Shanghai").is_ok());
+        assert!(validate_timezone("UTC").is_ok());
+        assert!(validate_timezone("/etc/passwd").is_err());
+        assert!(validate_timezone("Asia/../etc").is_err());
+        assert!(validate_timezone("A/B/C/D").is_err());
+        assert!(validate_timezone("Asia/Shang hai").is_err());
+    }
+
+    #[test]
+    fn locale_validation() {
+        assert!(validate_locale("en_US.UTF-8").is_ok());
+        assert!(validate_locale("zh_CN").is_ok());
+        assert!(validate_locale("!!").is_err());
+        assert!(validate_locale("").is_err());
+    }
+
+    #[test]
+    fn installation_id_is_prefixed_and_stable() {
+        let env = IdentityEnv::new("acct");
+        let a = env.installation_id("machine-1");
+        assert!(a.starts_with("antigravity-id-"));
+        assert_eq!(a, env.installation_id("machine-1"));
+    }
+}

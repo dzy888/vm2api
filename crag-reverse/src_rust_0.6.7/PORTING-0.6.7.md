@@ -76,26 +76,48 @@ not split out yet.
   `calibrated_agy_version`; obfuscated labels `license_H1`, `payload_H1`.
 - `host_subscription` neighbours: `online | offline | device | kernel`.
 
+## Increment 2 — live surfaces
+
+- `acp_backend`: `ACP_VERSION = "0.6.7"`, `build_initialize_params`
+  (`protocolVersion`, `clientInfo {craggemini-core, 0.6.7}`,
+  `clientCapabilities.fs.{readTextFile,writeTextFile}`), `session/close`,
+  `build_prompt_params` (images), `sessionId`/prompt/close builders, memory
+  rotation (`rotation_threshold_bytes`, `should_drain`, `begin_drain`,
+  `acp_worker_draining`), and workspace rules + identity env application in
+  `spawn`.
+- `mcp`: 0.6.7 routes as constants, `?defer_ack=1` parsing, SSE `id:` sequence
+  with `events_since` replay, and `SessionMcpRegistry` LRU eviction
+  (`session MCP evicted (LRU)`).
+- `shm`: `drain_responses_strict` (cursor, magic, capacity, bounds, CRC32C
+  errors) used by all bridge readers; `ShmChunkAssembler` for segmented v3
+  payloads with flag-conflict, concurrency and size limits.
+- `subagents`: registry helpers and the 0.6.7 `parent_conversation_id` /
+  `stream_id` / `model` fields on `start`.
+- `license`: synthetic grant now reports status `bound` (0.6.7 vocabulary)
+  with `offline`/`kernel` binding, so serving stays license-free.
+
 ## Verification
 
 - `cargo check --offline` on `rustc 1.100.0`: passes.
-- `cargo test --lib`: 9 passed (including the three `obfuscate` tests).
+- `cargo test --lib`: 24 passed (obfuscate, ACP params/rotation, MCP defer-ack
+  and LRU, SHM chunks/strict read, agent rules, identity env).
 - The 0.6.7 license-free path is unchanged in principle: same payload key and
   AES-256-GCM envelope, v1–v3 entitlements accepted under `legacy_until`, so
   the 0.5.x `CRAGGEMINI_LICENSE_BYPASS` short-circuit still applies.
 
 ## Remaining work
 
-1. Wire the ACP headless executor (`session/new|prompt|resume|load|close|
-   set_config_option|cancel`) into `acp_backend.rs`, including per-account
-   worker rotation on `memory_limit_bytes` / `slot_rss_soft_limit_bytes`.
-2. Route MCP `tools/list|call|cancel` through the live control socket with
-   `defer_ack`, `craggemini-mcp-events`, and `per_session_mcp_v1` eviction.
-3. Port the v3 native bridge additions (`native_tool_shm|inline`,
-   `provider_sse_shm`, `subagent_start|sse|end`, `control_result`) and the
-   segmented response-SHM overlap/length/digest checks.
-4. Adapt the license-free bypass to the 0.6.7 status enum (return `Bound`,
-   keep `FormatSuperseded` for stale v2 entitlements).
-5. Recover the 186 large functions that Ghidra could not decompile; the 0.6.7
+1. Drive the ACP session lifecycle end-to-end: the parameter builders,
+   `session/close`, rotation flags and spawn-time policy are in place, but the
+   request/response loop still needs `session/new|prompt|resume|load|
+   set_config_option|cancel` dispatch and the `acp_models_uninitialized`
+   check.
+2. Route `/internal/mcp/{tools,listed,call,cancel,events}` through the
+   coordinator: `defer_ack`, event replay and LRU eviction are implemented as
+   surfaces; the Axum handlers still need to call them.
+3. Decode the v3 bridge frame kinds (`native_tool_shm|inline`,
+   `provider_sse_shm`, `subagent_start|sse|end`, `control_result`) in
+   `bridge.rs`; the ring/chunk integrity checks are done.
+4. Recover the 186 large functions that Ghidra could not decompile; the 0.6.7
    serde dispatcher at `0x2cea30` is 24/32 cases recovered (see
    `../decompiled-0.6.7/cases-2cea30/`).

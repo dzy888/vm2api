@@ -108,11 +108,12 @@ impl Runtime {
         let now = crate::now_secs();
         let status = LicenseStatus {
             valid: true,
-            status: "valid".into(),
-            binding: "host".into(),
-            scope: "host".into(),
+            // 0.6.7 status vocabulary: `bound` is the synthetic licence-free grant.
+            status: "bound".into(),
+            binding: "kernel".into(),
+            scope: "kernel".into(),
             vm_id: self.vm_id.clone(),
-            kind: "bypass".into(),
+            kind: "offline".into(),
             seat: None,
             license_id: "bypass".into(),
             term: None,
@@ -736,6 +737,19 @@ async fn subagent_action(
                         .unwrap_or_default()
                         .to_string(),
                     status: crate::subagents::SubagentStatus::Running,
+                    parent_conversation_id: value
+                        .get("parent_conversation_id")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    stream_id: value
+                        .get("stream_id")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    model: value.get("model").and_then(Value::as_str).map(str::to_string),
+                    created_at: std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs() as i64)
+                        .unwrap_or(0),
                 },
             );
             axum::Json(json!({"id": id, "status": "running"})).into_response()

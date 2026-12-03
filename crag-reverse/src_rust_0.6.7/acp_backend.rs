@@ -1,4 +1,4 @@
-//! Reconstructed `craggemini_core::acp_backend` (0.5.0) — headless ACP worker.
+//! Reconstructed `craggemini_core::acp_backend` (0.6.7) — headless ACP worker.
 //!
 //! Instead of a PTY + preload bridge, 0.5.0 can spawn `agy` in ACP (Agent Client
 //! Protocol) mode over stdio (`--stdio --disable-telemetry --cli_log_file ...`) and
@@ -17,13 +17,17 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-pub const ACP_VERSION: &str = "0.5.0";
+pub const ACP_VERSION: &str = "0.6.7";
+pub const CLIENT_NAME: &str = "craggemini-core";
+pub const ACP_PROTOCOL_VERSION: u32 = 1;
+const MI_B: u64 = 1024 * 1024;
 pub const METHOD_INITIALIZE: &str = "initialize";
 pub const METHOD_SESSION_NEW: &str = "session/new";
 pub const METHOD_SESSION_LOAD: &str = "session/load";
 pub const METHOD_SESSION_RESUME: &str = "session/resume";
 pub const METHOD_SESSION_PROMPT: &str = "session/prompt";
 pub const METHOD_SESSION_CANCEL: &str = "session/cancel";
+pub const METHOD_SESSION_CLOSE: &str = "session/close";
 pub const METHOD_SET_CONFIG_OPTION: &str = "session/set_config_option";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -34,6 +38,21 @@ pub struct AcpWorkerConfig {
     pub include_default_customizations: bool,
     pub startup_timeout_ms: u64,
     pub max_sessions: u32,
+    /// 0.6.7 memory-aware worker rotation.
+    #[serde(default = "default_memory_limit_bytes")]
+    pub memory_limit_bytes: u64,
+    #[serde(default = "default_slot_rss_soft_limit_bytes")]
+    pub slot_rss_soft_limit_bytes: u64,
+    #[serde(default = "default_acp_worker_base_rss_mib")]
+    pub acp_worker_base_rss_mib: u64,
+    /// 0.6.7 account rules policy applied to the workspace before spawn.
+    #[serde(default)]
+    pub rules_mode: crate::agent_rules::RulesMode,
+    #[serde(default)]
+    pub rules_text: Option<String>,
+    /// 0.6.7 per-account identity environment (TZ/LC_ALL, mounts).
+    #[serde(default)]
+    pub identity: Option<crate::identity_env::IdentityEnv>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -214,6 +233,32 @@ pub fn build_session_base_params(cfg: &AcpWorkerConfig) -> Value {
     })
 }
 
+/// `initialize` params: `protocolVersion`, `clientInfo`, `clientCapabilities`.
+/// Observed strings: `craggemini-core`, `0.6.7`, `readTextFile`, `writeTextFile`.
+pub fn build_initialize_params() -> Value {
+    json!({
+        "protocolVersion": ACP_PROTOCOL_VERSION,
+        "clientInfo": { "name": CLIENT_NAME, "version": ACP_VERSION },
+        "clientCapabilities": {
+            "fs": { "readTextFile": true, "writeTextFile": true }
+        }
+    })
+}
+
+/// `session/prompt` params. 0.6.7 adds an `images` array next to `prompt`.
+pub fn build_prompt_params(session_id: &str, prompt: &str, images: &[Value]) -> Value {
+    json!({
+        "sessionId": session_id,
+        "prompt": prompt,
+        "images": images,
+    })
+}
+
+/// `session/close` params.
+pub fn build_session_close_params(session_id: &str) -> Value {
+    json!({ "sessionId": session_id })
+}
+
 /// `acp_update_to_gemini_sse` / `acp_terminal_to_gemini_sse`: translate a
 /// `session/update` notification into the Gemini SSE envelope the core streams.
 pub fn acp_update_to_gemini_sse(update: &Value) -> Option<String> {
@@ -252,6 +297,8 @@ pub struct AcpAccountWorker {
     pub child: tokio::process::Child,
     pub next_id: AtomicU32,
     pub stderr: Arc<std::sync::Mutex<Vec<u8>>>,
+    /// Set once the worker is rotating out on memory pressure.
+    pub draining: std::sync::atomic::AtomicBool,
 }
 
 /// `acp_backend::build_default_acp_args` (0.5.3): headless ACP defaults now
@@ -278,10 +325,23 @@ pub fn acp_args(cfg: &AcpWorkerConfig, log_file: &Path) -> Vec<String> {
 
 impl AcpAccountWorker {
     pub async fn spawn(cfg: AcpWorkerConfig, log_file: PathBuf) -> std::io::Result<Self> {
+        if let Some(identity) = &cfg.identity {
+            identity
+                .validate()
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
+        }
+        std::fs::create_dir_all(&cfg.work_dir)?;
+        crate::agent_rules::apply(&cfg.work_dir, cfg.rules_mode, cfg.rules_text.as_deref())
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
         let mut child = tokio::process::Command::new(&cfg.agy_bin)
             .args(acp_args(&cfg, &log_file))
             .current_dir(&cfg.work_dir)
             .env("HOME", &cfg.acp_home)
+            .envs(
+                cfg.identity
+                    .iter()
+                    .flat_map(|identity| identity.environment()),
+            )
             // 0.5.3: strip agy's built-in tools so the client MCP catalog is not
             // truncated by the 20k-token budget (raw built-in tool_call SSE is
             // suppressed by the bridge).
@@ -315,6 +375,7 @@ impl AcpAccountWorker {
             child,
             next_id: AtomicU32::new(1),
             stderr,
+            draining: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -383,6 +444,38 @@ impl AcpAccountWorker {
         let pid = self.child.id()?;
         crate::admission::read_pid_rss_bytes(pid)
     }
+
+    /// Idle RSS threshold above which the worker rotates out. Uses the soft
+    /// limit, with the calibrated base RSS as a floor.
+    pub fn rotation_threshold_bytes(&self) -> u64 {
+        rotation_threshold_bytes(&self.cfg)
+    }
+
+    /// `Idle` frames report `rss_bytes`; when a worker crosses the threshold it
+    /// starts draining and new sessions route to a replacement.
+    pub fn should_drain(&self, idle_rss_bytes: u64) -> bool {
+        idle_rss_bytes >= self.rotation_threshold_bytes()
+    }
+
+    /// Returns true for the caller that flipped the worker into draining.
+    pub fn begin_drain(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        !self.draining.swap(true, Ordering::AcqRel)
+    }
+
+    pub fn is_draining(&self) -> bool {
+        self.draining.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// `session/close` before disposal.
+    pub async fn close_session(&mut self, session_id: &str) -> std::io::Result<()> {
+        let id = self.next_request_id();
+        self.send_raw_json(&json!({
+            "jsonrpc": "2.0", "id": id, "method": METHOD_SESSION_CLOSE,
+            "params": build_session_close_params(session_id)
+        }))
+        .await
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -415,5 +508,78 @@ pub fn apply_config_options_to_state(state: &mut LiveSessionState, options: &Val
     }
     if let Some(rev) = options.get("mcp_tools_revision").and_then(Value::as_u64) {
         state.mcp_tools_revision = rev;
+    }
+}
+
+pub const ERR_ACP_STDIO: &str = "acp_stdio_error";
+pub const ERR_ACP_EXECUTOR: &str = "acp_executor_error";
+pub const ERR_ACP_TURN_FAILED: &str = "acp_turn_failed";
+pub const ERR_ACP_RESUME_FAILED: &str = "acp_resume_failed";
+pub const ERR_ACP_MODELS_UNINITIALIZED: &str = "acp_models_uninitialized";
+pub const ERR_ACP_WORKER_DRAINING: &str =
+    "ACP worker is draining for memory rotation; route to replacement workers";
+
+/// Soft limit with the calibrated base RSS as a floor.
+pub fn rotation_threshold_bytes(cfg: &AcpWorkerConfig) -> u64 {
+    cfg.slot_rss_soft_limit_bytes
+        .max(cfg.acp_worker_base_rss_mib.saturating_mul(MI_B))
+}
+
+fn default_memory_limit_bytes() -> u64 {
+    128 * MI_B
+}
+
+fn default_slot_rss_soft_limit_bytes() -> u64 {
+    64 * MI_B
+}
+
+fn default_acp_worker_base_rss_mib() -> u64 {
+    96
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cfg() -> AcpWorkerConfig {
+        AcpWorkerConfig {
+            agy_bin: PathBuf::from("/usr/bin/agy"),
+            acp_home: PathBuf::from("/tmp/acp"),
+            work_dir: PathBuf::from("/tmp/work"),
+            include_default_customizations: false,
+            startup_timeout_ms: 30_000,
+            max_sessions: 32,
+            memory_limit_bytes: 128 * MI_B,
+            slot_rss_soft_limit_bytes: 256 * MI_B,
+            acp_worker_base_rss_mib: 96,
+            rules_mode: crate::agent_rules::RulesMode::ZERO,
+            rules_text: None,
+            identity: None,
+        }
+    }
+
+    #[test]
+    fn initialize_identifies_0_6_7_client() {
+        let params = build_initialize_params();
+        assert_eq!(params["clientInfo"]["name"], "craggemini-core");
+        assert_eq!(params["clientInfo"]["version"], "0.6.7");
+        assert_eq!(params["clientCapabilities"]["fs"]["readTextFile"], true);
+    }
+
+    #[test]
+    fn prompt_params_carry_images() {
+        let params = build_prompt_params("s1", "hi", &[serde_json::json!({"mimeType": "image/png"})]);
+        assert_eq!(params["sessionId"], "s1");
+        assert_eq!(params["images"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn rotation_uses_soft_limit_floor() {
+        let mut c = cfg();
+        c.slot_rss_soft_limit_bytes = 128 * MI_B;
+        c.acp_worker_base_rss_mib = 256;
+        assert_eq!(rotation_threshold_bytes(&c), 256 * MI_B);
+        c.acp_worker_base_rss_mib = 32;
+        assert_eq!(rotation_threshold_bytes(&c), 128 * MI_B);
     }
 }

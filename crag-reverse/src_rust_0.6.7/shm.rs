@@ -20,6 +20,20 @@ pub const MAX_FRAME: usize = 0xffff_ffff;
 pub const KIND_SUBMIT: u16 = 1;
 pub const KIND_PROVIDER_SSE: u16 = 0x0a;
 pub const KIND_PROVIDER_START: u16 = 0x0f;
+pub const KIND_NATIVE_TOOL_SHM: u16 = 0x10;
+pub const KIND_NATIVE_TOOL_INLINE: u16 = 0x11;
+pub const KIND_PROVIDER_SSE_SHM: u16 = 0x12;
+pub const KIND_SUBAGENT_START: u16 = 0x20;
+pub const KIND_SUBAGENT_SSE: u16 = 0x21;
+pub const KIND_SUBAGENT_END: u16 = 0x22;
+pub const KIND_CONTROL_RESULT: u16 = 0x30;
+
+/// v3 response chunks: start / continuation / end flags.
+pub const CHUNK_START: u8 = 0x01;
+pub const CHUNK_CONTINUATION: u8 = 0x02;
+pub const CHUNK_END: u8 = 0x04;
+pub const MAX_CHUNK_STREAMS: usize = 16;
+pub const MAX_REASSEMBLED_BYTES: usize = 64 * 1024 * 1024;
 
 const OFF_HEAD: usize = 0x40;
 const OFF_TAIL: usize = 0x80;
@@ -290,6 +304,71 @@ impl ShmRingOwner {
         Ok(out)
     }
 
+    /// `strict_shm_v1` response read: every integrity failure is an error
+    /// instead of a silent stop at the corrupted frame.
+    pub fn drain_responses_strict(&self, max: usize) -> io::Result<Vec<RingFrame>> {
+        let ring = self.response.cap;
+        let base = PREFIX + self.request.cap;
+        let head_at = Self::atom(&self.response, OFF_RESP_HEAD);
+        let tail_at = Self::atom(&self.response, OFF_RESP_TAIL);
+        let tail = tail_at.load(Ordering::Acquire);
+        let head = head_at.load(Ordering::Acquire);
+        let available = head.wrapping_sub(tail);
+        if available > ring as u64 {
+            return Err(invalid_data("invalid SPSC ring available byte count"));
+        }
+        let map = Self::map(&self.response);
+        let mut out = Vec::new();
+        let mut pos = tail;
+        while (pos.wrapping_sub(tail) as usize) + FRAME_HEADER <= available as usize
+            && out.len() < max
+        {
+            let mut hdr = [0u8; FRAME_HEADER];
+            for (i, b) in hdr.iter_mut().enumerate() {
+                *b = map[base + ((pos as usize + i) & (ring - 1))];
+            }
+            let magic = u16::from_le_bytes([hdr[0], hdr[1]]);
+            if magic != MAGIC {
+                return Err(invalid_data("ring frame magic mismatch"));
+            }
+            let kind = u16::from_le_bytes([hdr[2], hdr[3]]);
+            let seq = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+            let len = u32::from_le_bytes([hdr[0x10], hdr[0x11], hdr[0x12], hdr[0x13]]) as usize;
+            let crc = u32::from_le_bytes([hdr[0x14], hdr[0x15], hdr[0x16], hdr[0x17]]);
+            let frame_len = len
+                .checked_add(FRAME_HEADER)
+                .map(|n| (n + 7) & !7)
+                .ok_or_else(|| invalid_data("ring frame payload length overflow"))?;
+            if len > ring || frame_len > ring {
+                return Err(invalid_data("ring frame exceeds total ring capacity"));
+            }
+            if pos.wrapping_sub(tail) as usize + frame_len > available as usize {
+                return Err(invalid_data("ring frame exceeds available bounds"));
+            }
+            let mut payload = vec![0u8; len];
+            for (i, b) in payload.iter_mut().enumerate() {
+                *b = map[base + ((pos as usize + FRAME_HEADER + i) & (ring - 1))];
+            }
+            let mut crc_input = Vec::with_capacity(0x14 + len);
+            crc_input.extend_from_slice(&hdr[..0x14]);
+            crc_input.extend_from_slice(&payload);
+            if crc32c(&crc_input) != crc {
+                return Err(invalid_data("ring frame CRC32C integrity check failed"));
+            }
+            pos = pos.wrapping_add(frame_len as u64);
+            out.push(RingFrame {
+                kind,
+                seq,
+                crc32c: crc,
+                payload,
+            });
+        }
+        if pos != tail {
+            tail_at.store(pos, Ordering::Release);
+        }
+        Ok(out)
+    }
+
     pub fn fds(&self) -> [i32; 5] {
         [
             self.request.file.as_raw_fd(),
@@ -313,4 +392,122 @@ impl ShmOwner {
 
 pub fn ring_header_bytes() -> usize {
     PREFIX
+}
+
+fn invalid_data(msg: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, msg)
+}
+
+/// Reassembles segmented `provider_sse_shm` / `native_tool_shm` payloads.
+#[derive(Default)]
+pub struct ShmChunkAssembler {
+    streams: std::collections::HashMap<u64, ChunkStream>,
+}
+
+#[derive(Default)]
+struct ChunkStream {
+    bytes: Vec<u8>,
+    seen_start: bool,
+}
+
+impl ShmChunkAssembler {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn active_streams(&self) -> usize {
+        self.streams.len()
+    }
+
+    /// Feed one chunk. Returns `Some(payload)` when the end flag is seen.
+    pub fn push(
+        &mut self,
+        stream_id: u64,
+        flags: u8,
+        bytes: &[u8],
+    ) -> io::Result<Option<Vec<u8>>> {
+        let start = flags & CHUNK_START != 0;
+        let cont = flags & CHUNK_CONTINUATION != 0;
+        let end = flags & CHUNK_END != 0;
+        if start && cont {
+            return Err(invalid_data("conflicting SHM chunk flags"));
+        }
+        match self.streams.get_mut(&stream_id) {
+            None => {
+                if !start {
+                    return Err(invalid_data("conflicting SHM chunk flags"));
+                }
+                if self.streams.len() >= MAX_CHUNK_STREAMS {
+                    return Err(invalid_data("too many concurrent chunked SHM streams"));
+                }
+                self.streams.insert(
+                    stream_id,
+                    ChunkStream {
+                        bytes: Vec::new(),
+                        seen_start: true,
+                    },
+                );
+            }
+            Some(_) if start => {
+                return Err(invalid_data("conflicting SHM chunk flags"));
+            }
+            Some(_) => {}
+        }
+        let stream = self.streams.get_mut(&stream_id).unwrap();
+        if stream.bytes.len().saturating_add(bytes.len()) > MAX_REASSEMBLED_BYTES {
+            return Err(invalid_data("reassembled SHM payload exceeds limit"));
+        }
+        stream.bytes.extend_from_slice(bytes);
+        if end {
+            let mut stream = self.streams.remove(&stream_id).unwrap();
+            stream.bytes.shrink_to_fit();
+            return Ok(Some(stream.bytes));
+        }
+        Ok(None)
+    }
+
+    pub fn abort(&mut self, stream_id: u64) {
+        self.streams.remove(&stream_id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chunk_assembler_joins_segments() {
+        let mut a = ShmChunkAssembler::new();
+        assert_eq!(a.push(1, CHUNK_START, b"hel").unwrap(), None);
+        assert_eq!(a.push(1, CHUNK_CONTINUATION, b"lo").unwrap(), None);
+        assert_eq!(
+            a.push(1, CHUNK_END, b"!").unwrap().unwrap(),
+            b"hello!".to_vec()
+        );
+        assert_eq!(a.active_streams(), 0);
+    }
+
+    #[test]
+    fn chunk_assembler_rejects_bad_flags() {
+        let mut a = ShmChunkAssembler::new();
+        assert!(a.push(1, 0, b"x").is_err());
+        assert!(a.push(1, CHUNK_START | CHUNK_CONTINUATION, b"x").is_err());
+        a.push(1, CHUNK_START, b"x").unwrap();
+        assert!(a.push(1, CHUNK_START, b"y").is_err());
+    }
+
+    #[test]
+    fn chunk_assembler_caps_concurrency() {
+        let mut a = ShmChunkAssembler::new();
+        for id in 0..MAX_CHUNK_STREAMS as u64 {
+            a.push(id, CHUNK_START, b"x").unwrap();
+        }
+        assert!(a.push(99, CHUNK_START, b"x").is_err());
+    }
+
+    #[test]
+    fn empty_ring_reads_nothing() {
+        let owner = ShmRingOwner::create(MIN_RING, MIN_RING).unwrap();
+        assert!(owner.drain_responses_strict(16).unwrap().is_empty());
+    }
 }

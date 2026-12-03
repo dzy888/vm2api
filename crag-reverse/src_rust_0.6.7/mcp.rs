@@ -14,6 +14,15 @@ use tokio::sync::{broadcast, oneshot, Mutex};
 
 pub static MCP_CONFIG_LOCK: OnceLock<std::sync::Mutex<()>> = OnceLock::new();
 pub const EVENT_CHANNEL: usize = 64;
+pub const EVENT_LOG_CAPACITY: usize = 256;
+pub const DEFAULT_MAX_SESSION_BRIDGES: usize = 32;
+pub const EVICTED_LRU: &str = "session MCP evicted (LRU)";
+
+pub const ROUTE_TOOLS: &str = "/internal/mcp/tools";
+pub const ROUTE_LISTED: &str = "/internal/mcp/listed";
+pub const ROUTE_CALL: &str = "/internal/mcp/call";
+pub const ROUTE_CANCEL: &str = "/internal/mcp/cancel";
+pub const ROUTE_EVENTS: &str = "/internal/mcp/events";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct McpToolSpec {
@@ -85,6 +94,8 @@ pub struct McpState {
 pub struct McpCoordinator {
     pub state: Arc<Mutex<McpState>>,
     pub events: broadcast::Sender<String>,
+    seq: std::sync::atomic::AtomicU64,
+    log: std::sync::Mutex<std::collections::VecDeque<(u64, String)>>,
 }
 
 impl Default for McpCoordinator {
@@ -93,6 +104,10 @@ impl Default for McpCoordinator {
         Self {
             state: Arc::new(Mutex::new(McpState::default())),
             events,
+            seq: std::sync::atomic::AtomicU64::new(0),
+            log: std::sync::Mutex::new(std::collections::VecDeque::with_capacity(
+                EVENT_LOG_CAPACITY,
+            )),
         }
     }
 }
@@ -103,9 +118,36 @@ impl McpCoordinator {
     }
 
     fn emit(&self, event: &str, data: Value) {
-        let _ = self
-            .events
-            .send(format!("event: {event}\ndata: {data}\n\n"));
+        use std::sync::atomic::Ordering;
+        let seq = self.seq.fetch_add(1, Ordering::AcqRel) + 1;
+        let frame = format!("id: {seq}\nevent: {event}\ndata: {data}\n\n");
+        {
+            let mut log = self.log.lock().unwrap();
+            if log.len() == EVENT_LOG_CAPACITY {
+                log.pop_front();
+            }
+            log.push_back((seq, frame.clone()));
+        }
+        let _ = self.events.send(frame);
+    }
+
+    /// `/internal/mcp/events?since=` replay: frames with `seq > since`.
+    pub fn events_since(&self, since: u64) -> Vec<String> {
+        let log = self.log.lock().unwrap();
+        log.iter()
+            .filter(|(seq, _)| *seq > since)
+            .map(|(_, frame)| frame.clone())
+            .collect()
+    }
+
+    pub fn last_event_seq(&self) -> u64 {
+        self.seq.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// `/internal/mcp/tools?defer_ack=1`.
+    pub async fn tools_response(&self, defer_ack: bool) -> Value {
+        let (revision, tools) = self.tools().await;
+        json!({ "revision": revision, "tools": tools, "defer_ack": defer_ack })
     }
 
     /// `server::handle_mcp_call` 0x1110e0: park and return the completion receiver.
@@ -242,4 +284,140 @@ fn write_atomic(path: &Path, value: &Value) -> std::io::Result<()> {
     std::fs::rename(tmp, path)
 }
 
+/// `?defer_ack=1` / `?defer_ack=true` on `/internal/mcp/tools`.
+pub fn parse_defer_ack(query: Option<&str>) -> bool {
+    query
+        .map(|q| {
+            q.split('&').any(|pair| {
+                matches!(
+                    pair.split_once('='),
+                    Some(("defer_ack", "1" | "true" | "yes"))
+                )
+            })
+        })
+        .unwrap_or(false)
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SessionMcpBridge {
+    pub slot_id: String,
+    pub tools_revision: u64,
+    pub tools: HashMap<String, McpToolSpec>,
+    pub pending_calls: HashMap<String, PendingToolCallSummary>,
+    pub last_used: u64,
+}
+
+impl SessionMcpBridge {
+    pub fn new(slot_id: impl Into<String>) -> Self {
+        Self {
+            slot_id: slot_id.into(),
+            ..Self::default()
+        }
+    }
+}
+
+/// LRU registry for `per_session_mcp_v1`. New sessions evict the least-recently
+/// used bridge once `max` is exceeded (`session MCP evicted (LRU)`).
+pub struct SessionMcpRegistry {
+    max: usize,
+    entries: HashMap<String, SessionMcpBridge>,
+    lru: std::collections::VecDeque<String>,
+    clock: u64,
+}
+
+impl Default for SessionMcpRegistry {
+    fn default() -> Self {
+        Self::new(DEFAULT_MAX_SESSION_BRIDGES)
+    }
+}
+
+impl SessionMcpRegistry {
+    pub fn new(max: usize) -> Self {
+        Self {
+            max: max.max(1),
+            entries: HashMap::new(),
+            lru: std::collections::VecDeque::new(),
+            clock: 0,
+        }
+    }
+
+    fn touch(&mut self, slot_id: &str) {
+        if let Some(pos) = self.lru.iter().position(|id| id == slot_id) {
+            self.lru.remove(pos);
+        }
+        self.lru.push_back(slot_id.to_string());
+        self.clock += 1;
+        if let Some(entry) = self.entries.get_mut(slot_id) {
+            entry.last_used = self.clock;
+        }
+    }
+
+    /// Insert or refresh a bridge. Returns the evicted slot id, if any.
+    pub fn insert(&mut self, mut bridge: SessionMcpBridge) -> Option<String> {
+        let slot_id = bridge.slot_id.clone();
+        let evicted = if !self.entries.contains_key(&slot_id) && self.entries.len() >= self.max {
+            let victim = self.lru.pop_front();
+            if let Some(id) = &victim {
+                self.entries.remove(id);
+            }
+            victim
+        } else {
+            None
+        };
+        self.clock += 1;
+        bridge.last_used = self.clock;
+        self.entries.insert(slot_id.clone(), bridge);
+        self.touch(&slot_id);
+        evicted
+    }
+
+    pub fn get(&mut self, slot_id: &str) -> Option<&SessionMcpBridge> {
+        if !self.entries.contains_key(slot_id) {
+            return None;
+        }
+        self.touch(slot_id);
+        self.entries.get(slot_id)
+    }
+
+    pub fn remove(&mut self, slot_id: &str) -> Option<SessionMcpBridge> {
+        if let Some(pos) = self.lru.iter().position(|id| id == slot_id) {
+            self.lru.remove(pos);
+        }
+        self.entries.remove(slot_id)
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
 pub use crate::mcp_stdio as stdio;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defer_ack_query_is_recognised() {
+        assert!(parse_defer_ack(Some("defer_ack=1")));
+        assert!(parse_defer_ack(Some("x=2&defer_ack=true")));
+        assert!(!parse_defer_ack(Some("defer_ack=0")));
+        assert!(!parse_defer_ack(None));
+    }
+
+    #[test]
+    fn session_registry_evicts_lru() {
+        let mut reg = SessionMcpRegistry::new(2);
+        assert_eq!(reg.insert(SessionMcpBridge::new("a")), None);
+        assert_eq!(reg.insert(SessionMcpBridge::new("b")), None);
+        reg.get("a");
+        assert_eq!(reg.insert(SessionMcpBridge::new("c")), Some("b".into()));
+        assert!(reg.get("a").is_some());
+        assert!(reg.get("b").is_none());
+        assert_eq!(reg.len(), 2);
+    }
+}

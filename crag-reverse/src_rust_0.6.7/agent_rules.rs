@@ -26,6 +26,12 @@ pub const SETTINGS_FILE: &str = "settings.json";
 #[serde(transparent)]
 pub struct RulesMode(pub u8);
 
+impl Default for RulesMode {
+    fn default() -> Self {
+        Self::ZERO
+    }
+}
+
 impl RulesMode {
     /// No rule injection. `rules_text` must be absent in this mode.
     pub const ZERO: RulesMode = RulesMode(0);
@@ -190,4 +196,40 @@ fn clean_rules_dir(dir: &Path) -> Result<(), RulesError> {
         fs::remove_file(path)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zero_mode_forbids_text() {
+        assert!(validate(RulesMode::ZERO, Some("hello")).is_err());
+        assert!(validate(RulesMode::ZERO, None).is_ok());
+    }
+
+    #[test]
+    fn text_mode_limits_length_and_controls() {
+        assert!(validate(RulesMode::TEXT, Some("hello")).is_ok());
+        assert!(validate(RulesMode::TEXT, Some("")).is_err());
+        assert!(validate(RulesMode::TEXT, Some("bad\u{7}bell")).is_err());
+        let long = "a".repeat(MAX_RULES_TEXT_BYTES + 1);
+        assert!(validate(RulesMode::TEXT, Some(&long)).is_err());
+    }
+
+    #[test]
+    fn apply_writes_rule_documents() {
+        let dir = std::env::temp_dir().join(format!("rules-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        apply(&dir, RulesMode::TEXT, Some("be nice")).unwrap();
+        assert_eq!(fs::read_to_string(dir.join("AGENTS.md")).unwrap(), "be nice");
+        assert_eq!(fs::read_to_string(dir.join("GEMINI.md")).unwrap(), "be nice");
+        assert!(dir.join(".agents/rules").is_dir());
+        assert_eq!(
+            fs::read_to_string(dir.join(".gemini/AGENTS.md")).unwrap(),
+            "be nice"
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
 }

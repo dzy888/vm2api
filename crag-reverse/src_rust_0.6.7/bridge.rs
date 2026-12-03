@@ -348,7 +348,7 @@ impl Bridge {
         let Some(ring) = &self.ring else {
             return Ok(Vec::new());
         };
-        let frames = ring.drain_responses(max)?;
+        let frames = ring.drain_responses_strict(max)?;
         for f in &frames {
             self.buffer.extend(&f.payload);
         }
@@ -564,7 +564,7 @@ impl Bridge {
         if let Some(ring) = &self.ring {
             loop {
                 let frames = ring
-                    .drain_responses(1)
+                    .drain_responses_strict(1)
                     .map_err(|e| Failure::new(502, "provider_sse", &e.to_string()))?;
                 if let Some(frame) = frames.first() {
                     return Self::decode_frame(frame);
@@ -593,7 +593,7 @@ impl Bridge {
             return Err(Failure::new(503, "native_unavailable", "no shared ring"));
         };
         let frames = ring
-            .drain_responses(1)
+            .drain_responses_strict(1)
             .map_err(|e| Failure::new(502, "provider_sse", &e.to_string()))?;
         let Some(frame) = frames.first() else {
             return Err(Failure::new(502, "provider_sse", "empty ring frame"));
@@ -878,7 +878,7 @@ async fn next_frame_static(ring: &ShmRingOwner) -> Result<FromBridge, Failure> {
     // timeout owns the deadline).
     loop {
         let frames = ring
-            .drain_responses(1)
+            .drain_responses_strict(1)
             .map_err(|e| Failure::new(502, "provider_sse", &e.to_string()))?;
         if let Some(frame) = frames.first() {
             return Bridge::decode_frame(frame);

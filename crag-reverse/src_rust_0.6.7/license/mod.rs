@@ -565,7 +565,7 @@ impl LicenseGate {
             });
             return Ok(LicenseStatus {
                 valid: true,
-                status: "valid".into(),
+                status: "bound".into(),
                 binding: "host".into(),
                 scope: "host".into(),
                 vm_id: permit.vm_id.clone(),
@@ -598,7 +598,7 @@ impl LicenseGate {
         });
         Ok(LicenseStatus {
             valid: true,
-            status: "valid".into(),
+            status: "bound".into(),
             binding: if universal {
                 "kernel".into()
             } else {
