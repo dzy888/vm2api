@@ -310,6 +310,38 @@ test('托管 Magpie 版本发布校验资源并仅切换 Magpie current', async 
   assert.ok(calls.length > originalRequestCount)
 })
 
+test('同一官方版本组合可发布新内核，旧槽位仍可使用原发行目录', async (t) => {
+  const { projectRoot, store, calls } = setup(t)
+  const versions = { magpie: '0.1.100', agy: '1.5.22', claude: '2.1.335' }
+  const install = async () => waitForJob(startManagedMagpieInstall(projectRoot, versions).job_id, projectRoot)
+  const first = await install()
+  assert.equal(first.state, 'completed', first.error)
+  const original = first.result.store_version
+  const legacy = original.replace(/\.kernel\.[a-f0-9]+$/, '')
+  const legacyPath = path.join(store, 'magpie', legacy)
+  fs.renameSync(path.join(store, 'magpie', original), legacyPath)
+  const manifestPath = path.join(legacyPath, 'manifest.json')
+  const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'))
+  fs.writeFileSync(manifestPath, JSON.stringify({ ...manifest, version: legacy }))
+  const current = path.join(store, 'magpie', 'current')
+  fs.unlinkSync(current)
+  fs.symlinkSync(legacy, current)
+  assert.equal((await install()).result.store_version, legacy)
+
+  fs.writeFileSync(path.join(projectRoot, 'image-magpie-kernel', 'amd64'), 'updated kernel')
+  const requestCount = calls.length
+  const second = await install()
+  assert.equal(second.state, 'completed', second.error)
+  assert.notEqual(second.result.store_version, legacy)
+  assert.equal(fs.readlinkSync(current), second.result.store_version)
+  assert.equal(calls.length, requestCount)
+  assert.deepEqual(managedMagpieStoreStatus(projectRoot).versions, versions)
+  assert.equal(validateManagedMagpiePayload(projectRoot, { managed: true, magpie_version: legacy }).ok, true)
+  assert.equal(fs.readFileSync(path.join(current, 'bin', 'magpie-kernel-amd64'), 'utf8'), 'updated kernel')
+  assert.equal((await install()).result.store_version, second.result.store_version)
+  assert.equal(calls.length, requestCount)
+})
+
 test('托管 Magpie 发布会拒绝与所选版本不一致的 CLI', async (t) => {
   const { projectRoot, store } = setup(t, { magpieReportedVersion: '0.1.101' })
   const receipt = startManagedMagpieInstall(projectRoot, {

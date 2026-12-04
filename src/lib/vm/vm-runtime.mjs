@@ -4,7 +4,7 @@
  * The slot joins the bound SOCKS5's transparent network; the worker
  * dials origin directly. Missing bound proxy refuses start.
  */
-import { execFile, execFileSync } from 'node:child_process'
+import { execFile, execFileSync, spawnSync } from 'node:child_process'
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -298,6 +298,33 @@ function sh(argv, opts = {}) {
       stderr: String(e.stderr || e.message || '').trim(),
       code: e.status,
     }
+  }
+}
+
+export function managedMagpieBootDiagnostic(name, wired, { run = spawnSync } = {}) {
+  const options = { encoding: 'utf8', timeout: 3000, maxBuffer: 64 * 1024 }
+  const state = run('docker', ['inspect', '--format', '{{.State.Status}} (exit={{.State.ExitCode}})', name], options)
+  const logs = run('docker', ['logs', '--tail', '40', name], options)
+  const output = [logs.stdout, logs.stderr].join('\n')
+  const container = state.stdout?.trim()
+  const status = /^(created|running|paused|restarting|removing|exited|dead) \(exit=\d+\)$/.test(container) ? container : null
+  let code = wired.code
+  let hint
+  // Classify known launch errors without returning arbitrary guest log content.
+  if (/gateway-worker: json: unknown field|invalid Antigravity OAuth token|gateway-worker: open [^\r\n]*antigravity-oauth-token/i.test(output)) {
+    code = 'magpie_gateway_outdated'
+    hint = '当前槽位使用的 Magpie 内核版本过旧，请发布并选择新发行版'
+  } else if (/address already in use/i.test(output)) {
+    hint = 'Magpie 网关监听地址已被占用'
+  } else if (/store SHA-256 mismatch|configured artifact must use store path|unsupported Magpie manifest member/i.test(output)) {
+    hint = 'Magpie 内核与共享 store 的发行清单不匹配'
+  } else if (code === 'magpie_gateway_not_listening' && /Magpie gateway-worker ready socket=/.test(output)) {
+    hint = '容器内网关已监听，请检查 kernel.sock 的宿主机挂载或 KVM 转发'
+  }
+  return {
+    ...wired,
+    code,
+    error: [wired.error, status ? `容器状态 ${status}` : null, hint].filter(Boolean).join('。'),
   }
 }
 
@@ -2116,7 +2143,7 @@ async function startVmRuntimeAdmitted(
       timeoutMs: kvm ? (accelOpt === 'tcg' ? 480000 : 120000) : 25000,
       allowUpstreamPending: managedMagpieAllowsPendingUpstream(vm),
     })
-    if (!wired.ok) return wired
+    if (!wired.ok) return managedMagpieBootDiagnostic(name, wired)
     const webPort = publishedMagpieWebPort(name, magpieWebContainerPort(vm))
     if (!webPort) return { ok: false, code: 'magpie_web_port_missing', error: 'Managed Magpie Web port was not published' }
     runtimePatch(vm, info, {

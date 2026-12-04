@@ -133,7 +133,7 @@ export function MagpieSlotsDialog({
             <label className='mt-1 flex items-center gap-2'>
               <span>切换托管版本</span>
               <select aria-label={`Magpie 版本 ${slot.account || slot.id}`} className='h-8 rounded-md border border-input bg-background px-2' value={slot.magpie_version || slot.available_versions?.find((item) => item.current)?.version || ''} disabled={slot.status !== 'running' || versionAction.isPending} onChange={(event) => versionAction.mutate({ id: slot.id, version: event.target.value })}>
-                {slot.available_versions?.map((item) => <option key={item.version} value={item.version}>Magpie {item.magpie_cli_version || item.version} · AgY {item.agy_version} · Claude {item.claude_version || '—'}{item.current ? ' · 当前' : ''}</option>)}
+                {slot.available_versions?.map((item) => <option key={item.version} value={item.version}>Magpie {item.magpie_cli_version || item.version} · AgY {item.agy_version} · Claude {item.claude_version || '—'}{item.version.includes('.kernel.') ? ` · 内核 ${item.version.split('.kernel.').at(-1)?.slice(0, 8)}` : ''}{item.current ? ' · 当前' : ''}</option>)}
               </select>
             </label>
           </details> : null}

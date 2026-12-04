@@ -156,3 +156,53 @@ func TestGatewayManifestChecksNestedAssets(t *testing.T) {
 		t.Fatal("modified nested asset accepted")
 	}
 }
+
+func TestGatewayManifestUsesPinnedPublishedRelease(t *testing.T) {
+	m := gatewayManifestFixture(t)
+	root := m.StoreRoot
+	const release = "0.1.5478+agy.1.5.23.claude.2.1.332.kernel.0123456789abcdef"
+	manifest, err := readGatewayManifest(root, filepath.Join(root, "magpie/current/manifest.json"), "magpie-store-v1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, rename := range [][2]string{{"magpie/release", "magpie/" + release}, {"agy/release", "agy/1.5.23"}, {"claude/release", "claude/2.1.332"}} {
+		if err := os.Rename(filepath.Join(root, rename[0]), filepath.Join(root, rename[1])); err != nil {
+			t.Fatal(err)
+		}
+	}
+	m.StoreVersion = release
+	m.MagpieBin = filepath.Join(root, "magpie", release, "magpie")
+	m.AdapterBin = filepath.Join(root, "magpie", release, "bin", "magpie-kernel-amd64")
+	m.AgYBin = filepath.Join(root, "agy/1.5.23/agy")
+	m.CLIBin = filepath.Join(root, "claude/2.1.332/claude")
+	manifest.Version, manifest.MagpieCLIVersion = release, "0.1.5478"
+	manifest.AgYVersion, manifest.RuntimeArch, manifest.KernelArches = "1.5.23", "amd64", []string{"amd64", "arm64"}
+	manifest.SHA256["claude/2.1.332/claude"] = manifest.SHA256["claude/current/claude"]
+	delete(manifest.SHA256, "claude/current/claude")
+	for _, arch := range manifest.KernelArches {
+		name := "magpie-kernel-" + arch
+		if err := os.WriteFile(filepath.Join(filepath.Dir(m.AdapterBin), name), []byte("kernel"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		manifest.SHA256["bin/"+name] = manifest.SHA256["bin/magpie-kernel"]
+	}
+	manifestPath := filepath.Join(filepath.Dir(m.MagpieBin), "manifest.json")
+	writeGatewayManifestFixture(t, manifestPath, manifest)
+	writeGatewayManifestFixture(t, filepath.Join(filepath.Dir(m.AgYBin), "manifest.json"), gatewayStoreManifest{
+		Version: "1.5.23", RuntimeArch: "amd64", Format: "agy-store-v1", AgYSHA256: manifest.AgYSHA256,
+	})
+	if err := verifyGatewayManifest(m); err != nil {
+		t.Fatal(err)
+	}
+
+	other := m
+	other.AdapterBin = filepath.Join(root, "magpie/current/bin/magpie-kernel-amd64")
+	if err := verifyGatewayManifest(other); err == nil {
+		t.Fatal("mixed Magpie releases accepted")
+	}
+	delete(manifest.SHA256, "bin/magpie-kernel-amd64")
+	writeGatewayManifestFixture(t, manifestPath, manifest)
+	if err := verifyGatewayManifest(m); err == nil {
+		t.Fatal("unlisted configured adapter accepted")
+	}
+}

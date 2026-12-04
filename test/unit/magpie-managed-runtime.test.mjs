@@ -18,7 +18,7 @@ import { seedFreshCliHome, buildRecreatedVmRecord } from '../../src/lib/vm/vm-re
 import { writeKernelConfig } from '../../src/lib/transport/rust-kernel-supervisor.mjs'
 import { rustKernelPaths } from '../../src/lib/transport/rust-kernel-client.mjs'
 import { resolveHopEngine } from '../../src/lib/transport/kernel-router.mjs'
-import { buildKvmRunArgs, cleanupFailedManagedMagpieBoot, computerDockerArgs, destroyVmRuntime, slotContainerCommand } from '../../src/lib/vm/vm-runtime.mjs'
+import { buildKvmRunArgs, cleanupFailedManagedMagpieBoot, computerDockerArgs, destroyVmRuntime, managedMagpieBootDiagnostic, slotContainerCommand } from '../../src/lib/vm/vm-runtime.mjs'
 
 const managedVm = (runtime = 'docker') => ({
   id: 'magpie-managed-1', managed: true, kernel: 'magpie', os_kernel: 'ubuntu-24.04',
@@ -515,6 +515,18 @@ test('健康等待通过标准 kernel.sock 并使用内部 token', async (t) => 
   await new Promise((resolve) => server.listen(paths.socket, resolve))
   t.after(() => new Promise((resolve) => server.close(resolve)))
   assert.equal((await waitManagedMagpie(paths, vm.id)).ok, true)
+})
+
+test('Magpie 启动失败能识别旧内核且不返回任意容器日志', () => {
+  const wait = { ok: false, code: 'magpie_gateway_not_listening', error: 'Magpie 网关尚未创建 kernel.sock' }
+  const diagnostic = managedMagpieBootDiagnostic('kin-gemini-1', wait, {
+    run: (_bin, [action]) => action === 'inspect'
+      ? { stdout: 'exited (exit=1)\n' }
+      : { stderr: 'gateway-worker: json: unknown field "magpie_cli_version"\nprivate test log' },
+  })
+  assert.equal(diagnostic.code, 'magpie_gateway_outdated')
+  assert.match(diagnostic.error, /exited \(exit=1\).*内核版本过旧/)
+  assert.doesNotMatch(diagnostic.error, /private test log/)
 })
 
 test('健康等待只将已连接的 AgY 账号待就绪响应视为启动成功', async (t) => {

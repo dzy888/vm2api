@@ -418,17 +418,29 @@ function preserveLegacyClaudeReleases(store) {
   }
 }
 
-function releaseStoreVersion(magpieVersion, agyVersion, claudeVersion) {
-  return `${magpieVersion}+agy.${agyVersion}.claude.${claudeVersion}`
+const KERNEL_ARCHES = ['amd64', 'arm64']
+
+function releaseStoreVersion(magpie, agy, claude) {
+  return `${magpie}+agy.${agy}.claude.${claude}`
 }
 
-function manifestFor(magpieRoot, agyRoot, claudeRoot, magpieVersion, agyVersion, claudeVersion, architecture) {
-  const releaseVersion = releaseStoreVersion(magpieVersion, agyVersion, claudeVersion)
+function installKernelBinaries(release, binaries) {
+  for (const [arch, source] of Object.entries(binaries)) {
+    const target = path.join(release, 'bin', `magpie-kernel-${arch}`)
+    fs.copyFileSync(source, target)
+    fs.chmodSync(target, 0o755)
+  }
+  const fallback = path.join(release, 'bin', 'magpie-kernel')
+  fs.copyFileSync(binaries.amd64, fallback)
+  fs.chmodSync(fallback, 0o755)
+}
+
+function manifestFor(magpieRoot, agyRoot, claudeRoot, magpieVersion, agyVersion, claudeVersion, architecture, releaseVersion) {
   const claudeFile = path.join(claudeRoot, 'claude')
   const agyFile = path.join(agyRoot, 'agy')
   const magpieFile = path.join(magpieRoot, 'magpie')
   const kernelFiles = Object.fromEntries(
-    ['amd64', 'arm64'].map((architecture) => [
+    KERNEL_ARCHES.map((architecture) => [
       `bin/magpie-kernel-${architecture}`,
       sha256File(path.join(magpieRoot, `bin/magpie-kernel-${architecture}`)),
     ]),
@@ -449,7 +461,7 @@ function manifestFor(magpieRoot, agyRoot, claudeRoot, magpieVersion, agyVersion,
       agy_version: agyVersion,
       runtime_arch: architecture,
       format: 'magpie-store-v1',
-      kernel_arches: ['amd64', 'arm64'],
+      kernel_arches: KERNEL_ARCHES,
       sha256: {
         'bin/magpie-kernel': sha256File(path.join(magpieRoot, 'bin', 'magpie-kernel')),
         ...kernelFiles,
@@ -588,42 +600,67 @@ async function installManagedMagpie(projectRoot, versions, updateProgress) {
   try {
     fs.writeFileSync(lock, `${process.pid} ${new Date().toISOString()}\n`)
     for (const family of ['magpie', 'agy', 'claude']) ensureDirectory(path.join(storeRealPath, family))
-    const selectedStoreVersion = releaseStoreVersion(magpieVersion, agyVersion, claudeVersion)
-    const installed = managedMagpieStoreStatus(projectRoot)
-    if (
-      installed.ready &&
-      installed.versions.magpie === magpieVersion &&
-      installed.versions.agy === agyVersion &&
-      installed.versions.claude === claudeVersion
-    ) {
-      return {
-        versions: installed.versions,
-        store_version: installed.store_version,
-      }
+    const baseVersion = releaseStoreVersion(magpieVersion, agyVersion, claudeVersion)
+    const binaries = Object.fromEntries(KERNEL_ARCHES.map((arch) => [arch, readKernelBinary(projectRoot, arch)]))
+    const kernelDigests = Object.fromEntries(KERNEL_ARCHES.map((arch) => [
+      `bin/magpie-kernel-${arch}`, sha256File(binaries[arch]),
+    ]))
+    kernelDigests['bin/magpie-kernel'] = kernelDigests['bin/magpie-kernel-amd64']
+    const revision = createHash('sha256').update(JSON.stringify({ architecture, kernelDigests })).digest('hex').slice(0, 16)
+    const releaseVersion = `${baseVersion}.kernel.${revision}`
+    if (!STORE_VERSION_PATTERN.test(releaseVersion)) throw managerError('magpie_version_invalid', '组合版本格式无效')
+    const result = {
+      versions: { magpie: magpieVersion, agy: agyVersion, claude: claudeVersion },
+      store_version: releaseVersion,
     }
-    const existingPayload = validateManagedMagpiePayload(projectRoot, {
-      managed: true,
-      magpie_version: selectedStoreVersion,
-      magpie_agy_version: agyVersion,
-    })
-    if (
-      existingPayload.ok &&
-      existingPayload.manifest.magpie_cli_version === magpieVersion &&
-      existingPayload.manifest.claude_version === claudeVersion &&
-      existingPayload.manifest.agy_version === agyVersion
-    ) {
-      setCurrentMagpieVersion(storeRealPath, selectedStoreVersion)
-      return {
-        versions: {
-          magpie: magpieVersion,
-          agy: agyVersion,
-          claude: claudeVersion,
-        },
-        store_version: selectedStoreVersion,
+    const candidates = [
+      releaseVersion,
+      baseVersion,
+      ...listDirectories(path.join(storeRealPath, 'magpie')).filter((version) =>
+        version !== releaseVersion && version.startsWith(`${baseVersion}.kernel.`)),
+    ]
+    let cached = null
+    for (const version of candidates) {
+      const payload = validateManagedMagpiePayload(projectRoot, {
+        managed: true,
+        runtime_type: 'docker',
+        runtime: { arch: architecture },
+        magpie_version: version,
+        magpie_agy_version: agyVersion,
+      })
+      if (!payload.ok || payload.manifest.magpie_cli_version !== magpieVersion ||
+        payload.manifest.claude_version !== claudeVersion || payload.manifest.agy_version !== agyVersion) continue
+      if (Object.entries(kernelDigests).every(([name, digest]) => payload.manifest.sha256[name] === digest) &&
+        KERNEL_ARCHES.every((arch) => payload.manifest.kernel_arches?.includes(arch))) {
+        setCurrentMagpieVersion(storeRealPath, version)
+        return { ...result, store_version: version }
       }
+      cached ??= payload
     }
+
     workDirectory = fs.mkdtempSync(path.join(storeRealPath, '.magpie-stage-'))
     const magpieRootStage = path.join(workDirectory, 'magpie')
+    const magpieTarget = path.join(storeRealPath, 'magpie', releaseVersion)
+    if (cached && Object.hasOwn(cached.manifest.sha256, `claude/${claudeVersion}/claude`)) {
+      fs.mkdirSync(path.join(magpieRootStage, 'bin'), { recursive: true })
+      fs.cpSync(cached.files.assets, path.join(magpieRootStage, 'assets'), { recursive: true, dereference: true })
+      fs.copyFileSync(cached.files.magpie, path.join(magpieRootStage, 'magpie'))
+      installKernelBinaries(magpieRootStage, binaries)
+      const manifest = {
+        ...cached.manifest,
+        version: releaseVersion,
+        runtime_arch: architecture,
+        kernel_arches: KERNEL_ARCHES,
+        sha256: { ...cached.manifest.sha256, ...kernelDigests },
+      }
+      fs.writeFileSync(path.join(magpieRootStage, 'manifest.json'), `${JSON.stringify(manifest, null, 2)}\n`)
+      updateProgress('publishing')
+      publishDirectory(magpieRootStage, magpieTarget)
+      publishedDirectories.push(magpieTarget)
+      setCurrentMagpieVersion(storeRealPath, releaseVersion)
+      return result
+    }
+
     const agyRootStage = path.join(workDirectory, 'agy')
     const claudeRootStage = path.join(workDirectory, 'claude')
     fs.mkdirSync(path.join(magpieRootStage, 'bin'), { recursive: true })
@@ -633,23 +670,13 @@ async function installManagedMagpie(projectRoot, versions, updateProgress) {
     updateProgress('downloading_magpie')
     const magpieFile = path.join(magpieRootStage, 'magpie')
     await downloadMagpie(magpieVersion, magpieFile, architecture)
-    const kernelBinaries = Object.fromEntries(
-      ['amd64', 'arm64'].map((arch) => [arch, readKernelBinary(projectRoot, arch)]),
-    )
-    for (const [arch, source] of Object.entries(kernelBinaries)) {
-      fs.copyFileSync(source, path.join(magpieRootStage, 'bin', `magpie-kernel-${arch}`))
-      fs.chmodSync(path.join(magpieRootStage, 'bin', `magpie-kernel-${arch}`), 0o755)
-    }
-    fs.copyFileSync(kernelBinaries.amd64, path.join(magpieRootStage, 'bin', 'magpie-kernel'))
-    fs.chmodSync(path.join(magpieRootStage, 'bin', 'magpie-kernel'), 0o755)
+    installKernelBinaries(magpieRootStage, binaries)
     updateProgress('downloading_agy')
     const agyFile = path.join(agyRootStage, 'agy')
     await downloadAgy(agyVersion, agyFile, workDirectory, architecture)
     updateProgress('downloading_claude')
     const claudeFile = path.join(claudeRootStage, 'claude')
     await downloadClaude(claudeVersion, claudeFile, architecture)
-    const releaseVersion = releaseStoreVersion(magpieVersion, agyVersion, claudeVersion)
-    if (!STORE_VERSION_PATTERN.test(releaseVersion)) throw managerError('magpie_version_invalid', '组合版本格式无效')
     const stagedManifest = manifestFor(
       magpieRootStage,
       agyRootStage,
@@ -658,6 +685,7 @@ async function installManagedMagpie(projectRoot, versions, updateProgress) {
       agyVersion,
       claudeVersion,
       architecture,
+      releaseVersion,
     )
     fs.writeFileSync(
       path.join(magpieRootStage, 'manifest.json'),
@@ -673,7 +701,6 @@ async function installManagedMagpie(projectRoot, versions, updateProgress) {
 
     const agyTarget = path.join(storeRealPath, 'agy', agyVersion)
     const claudeTarget = path.join(storeRealPath, 'claude', claudeVersion)
-    const magpieTarget = path.join(storeRealPath, 'magpie', releaseVersion)
     preserveLegacyClaudeReleases(storeRealPath)
     if (publishOrReuse(agyRootStage, agyTarget, 'agy', sha256File(path.join(agyRootStage, 'agy'))))
       publishedDirectories.push(agyTarget)
@@ -695,14 +722,7 @@ async function installManagedMagpie(projectRoot, versions, updateProgress) {
       publishedDirectories.push(magpieTarget)
     }
     setCurrentMagpieVersion(storeRealPath, releaseVersion)
-    return {
-      versions: {
-        magpie: magpieVersion,
-        agy: agyVersion,
-        claude: claudeVersion,
-      },
-      store_version: releaseVersion,
-    }
+    return result
   } catch (error) {
     for (const directory of publishedDirectories.reverse()) {
       fs.rmSync(directory, { recursive: true, force: true })

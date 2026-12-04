@@ -659,7 +659,9 @@ export async function waitManagedMagpie(paths, id, {
   let last
   do {
     try {
-      if (!fs.statSync(paths.socket).isSocket()) throw failure('magpie_kernel_unhealthy', 'Kernel path is not a Unix socket')
+      const socket = fs.statSync(paths.socket, { throwIfNoEntry: false })
+      if (!socket) throw failure('magpie_gateway_not_listening', 'Magpie 网关尚未创建 kernel.sock')
+      if (!socket.isSocket()) throw failure('magpie_kernel_unhealthy', 'Kernel path is not a Unix socket')
       const { status, health } = await request(paths, '/internal/health?gateway=1&slot=' + encodeURIComponent(id), 'GET', requestTimeoutMs, null, {
         allowUpstreamPendingFor: allowUpstreamPending ? id : undefined,
       })
