@@ -477,8 +477,14 @@ test('Gemini internal Magpie callbacks bind prefs, roll back failures, remove pr
     geminiSlotPrefs: slotPrefs,
     getMagpieSlotsService: { list: async () => { throw new Error('slot lookup failed') } },
     callHost: async (op, payload) => {
-      if (op === 'create') return { id: payload.id }
-      if (op === 'delete') return { deleted: true }
+      if (op === 'create') {
+        assert.equal(Object.hasOwn(payload, 'id'), false)
+        return { id: 'env-rollback' }
+      }
+      if (op === 'delete') {
+        assert.equal(payload.id, 'env-rollback')
+        return { deleted: true }
+      }
       throw new Error(`unexpected host op: ${op}`)
     },
   })

@@ -2568,6 +2568,21 @@ export function createPanelHandler(ctx) {
       invalidateVmSlotReadCache(cfg.paths.project, id)
       try { removeVmFromDb(id) } catch {}
     }
+    const rollbackManagedMagpieRuntime = async (vm, cause) => {
+      try {
+        const result = await (ctx.destroySlot || destroySlot)(vm, { projectRoot: cfg.paths.project, requireConfirmation: true })
+        if (!result?.ok) throw new Error(result?.error || '无法确认托管 Magpie 容器已删除')
+      } catch (error) {
+        patchVmRecord(cfg.paths.project, id, { status: 'error' })
+        markUnschedulable(cfg.paths.project, id, 'runtime_start_failed', { message: String(cause?.message || cause).slice(0, 240) })
+        throw Object.assign(new Error(`托管 Magpie 创建失败，无法清理容器：${String(error?.message || error)}`), {
+          code: 'managed_magpie_rollback_failed',
+          status: 503,
+          cause,
+        })
+      }
+      cleanupManagedMagpieCreate()
+    }
     if (magpieIntent && (!magpieCreate || ident.role !== 'admin')) {
       throw Object.assign(new Error({
         ok: false,
@@ -3275,10 +3290,9 @@ export function createPanelHandler(ctx) {
           startError = boot.error || '已创建 CRAG 槽位，当前暂未启动'
         } else {
           if (managedMagpieCreate) {
-            try { await stopSlot(getVm(cfg.paths.project, id) || vm) } catch {}
-            cleanupManagedMagpieCreate()
             const bootCode = boot.code || boot.rust?.code || boot.kernel?.code || 'managed_magpie_start_failed'
             const bootError = boot.error || boot.rust?.error || boot.kernel?.error || 'runtime start failed'
+            await rollbackManagedMagpieRuntime(getVm(cfg.paths.project, id) || vm, bootError)
             throw Object.assign(new Error(String(bootError)), {
               status: 503,
               code: bootCode,
@@ -3322,10 +3336,8 @@ export function createPanelHandler(ctx) {
           magpie_slot_id: saved.magpie_slot || saved.id,
         }, { internalOnly: true })
       } catch (error) {
-        if (saved.status === 'running') {
-          try { await stopSlot(saved, cfg.paths.project) } catch {}
-        }
-        cleanupManagedMagpieCreate()
+        if (startNow) await rollbackManagedMagpieRuntime(saved, error)
+        else cleanupManagedMagpieCreate()
         throw Object.assign(new Error(String(error?.message || error)), {
           status: error?.status || 503,
           code: error?.code || 'gemini_environment_create_failed',

@@ -315,6 +315,7 @@ const STALE_INVENTORY_TTL_MS = 60_000
 const HOST_ERRORS = {
   ...RUN_ERRORS,
   gemini_operation_busy: [409, '此 Gemini 环境正在执行其他操作，请稍后重试'],
+  gemini_environment_create_rejected: [400, 'Gemini 宿主服务拒绝创建环境，请检查槽位和代理配置'],
   gemini_computer_unavailable: [503, '原生电脑指纹服务不可用（缺少 bin/kin-computer）'],
   gemini_invalid_concurrency: [400, '并发数必须为 1 到 64 的整数'],
   gemini_proxy_calibration_mismatch: [409, '绑定代理校验摘要不匹配，请重新校准代理'],
@@ -609,6 +610,8 @@ function hostRequest(socketPath, operation, payload = {}, { signal = null, conne
                 throw hostError('gemini_environment_conflict', 409)
               if (!terminal && operation !== 'redeem' && response.statusCode === 429 && !data?.code)
                 throw hostError('gemini_quota_exhausted', 429)
+              if (operation === 'create' && response.statusCode === 400)
+                throw hostError('gemini_environment_create_rejected', 400)
               if (terminal && response.statusCode === 404) throw hostError('gemini_terminal_unavailable')
               if (response.statusCode !== 200) throw hostError(FAILURE)
               resolve(data)
@@ -2919,22 +2922,25 @@ export function createGeminiPanelHandler({
   const createGeminiEnvironment = async (slot, options = {}) => {
     const id = slot?.id || options?.id
     const reloadExisting = options.reload || options.repair
+    // The host accepts a different ID format from the Magpie VM registry.
+    const requestedEnvId = /^gemini-[0-9a-f]{24}$/.test(id || '') ? id : undefined
     const proxyId = slot?.proxy_id || options?.proxy_id
     const ownerUserId = normalizeOwnerId(slot?.owner_user_id || options?.owner_user_id)
     const pool = typeof proxyPool === 'function' ? proxyPool() : proxyPool
     const proxyUrl = proxyId ? proxyFor(pool, proxyId, { ownerUserId, forBinding: true }) : null
     const egressOptions = proxyId ? proxyEgressOptionsFor(pool, proxyId, { ownerUserId }) : null
     const createPayload = reloadExisting ? null : {
-      ...(id ? { id } : {}),
+      ...(requestedEnvId ? { id: requestedEnvId } : {}),
       name: slot?.name || options?.name || id,
       ...(proxyId ? { proxy_id: proxyId, proxy_url: proxyUrl } : {}),
       ...(egressOptions ? { egress_options: egressOptions } : {}),
       ...(Number.isSafeInteger(slot?.max_concurrency || options?.max_concurrency) ? { max_concurrency: slot?.max_concurrency || options.max_concurrency } : {}),
     }
     const created = reloadExisting ? await callHost('get', { id }) : await callHost('create', createPayload)
-    const envId = created?.id || id
+    const envId = created?.id || requestedEnvId
     if (reloadExisting) return created
     try {
+      if (!validId(envId)) throw hostError(PROTOCOL_ERROR)
       const backend = slot?.inference_backend || slot?.magpie_backend || slot?.magpie_provider || slot?.provider || slot?.backend || options?.inference_backend || options?.provider || options?.backend
       const model = slot?.magpie_model || slot?.model || options?.magpie_model || options?.model
       const magpieSlotId = slot?.magpie_slot_id || slot?.magpie_slot || options?.magpie_slot_id || options?.magpie_slot || slot?.id
