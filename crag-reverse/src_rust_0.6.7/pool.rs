@@ -16,6 +16,17 @@ use crate::guard::GuardHandle;
 use crate::protocol::Failure;
 use crate::shm::ShmRingOwner;
 
+/// `Config::strategy` — pool scheduling policy. Variant spellings recovered
+/// from the serde blob at `.rodata` (order: balanced, fill, round_robin).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PoolStrategy {
+    #[default]
+    Balanced,
+    Fill,
+    RoundRobin,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SlotState {
     Spawning,
@@ -479,7 +490,14 @@ impl PoolManager {
             config: Arc::new(config.clone()),
             policy: PoolSchedulingPolicy {
                 max_concurrency_per_account: config.max_concurrency,
-                min_warm_slots: config.min_warm_slots,
+                // 0.6.7 moved warm-slot policy onto the account entry; take the
+                // first enabled account, falling back to one warm slot.
+                min_warm_slots: config
+                    .accounts
+                    .iter()
+                    .find(|a| a.enabled)
+                    .and_then(|a| a.min_warm_slots)
+                    .unwrap_or(1),
                 max_queue: config.max_queue,
                 queue_timeout_ms: config.queue_timeout_ms,
                 session_idle_ttl_secs: config.session_idle_ttl_secs,
@@ -495,7 +513,7 @@ impl PoolManager {
     /// this the first requests hit a cold pool and the control plane returns
     /// `gemini_pool_overloaded` (429) while the TUI is still initializing.
     pub async fn warm_min(&mut self) -> Result<(), Failure> {
-        let target = self.config.min_warm_slots.max(1) as usize;
+        let target = self.policy.min_warm_slots.max(1) as usize;
         while self.idle.len() < target {
             let binding = AccountBindingConfig::from_config(&self.config);
             let slot = AgySlot::spawn(

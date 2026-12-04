@@ -56,9 +56,18 @@ pub struct Config {
     #[serde(default)]
     pub idle_timeout_ms: u64,
     #[serde(default)]
+    pub queue_timeout_ms: u64,
+    #[serde(default)]
     pub max_queue: usize,
+    #[serde(default)]
     pub vm_id: String,
+    #[serde(default)]
     pub license_dir: PathBuf,
+    #[serde(default)]
+    pub host_license_dir: Option<PathBuf>,
+    /// Explicit ring path; empty means `<run_dir>/shm`.
+    #[serde(default)]
+    pub shm_path: String,
     #[serde(default)]
     pub shm_request_bytes: usize,
     #[serde(default)]
@@ -75,46 +84,9 @@ pub struct Config {
     pub bridge_so: Option<PathBuf>,
     #[serde(default)]
     pub verify_agy_sha256: bool,
+    /// 0.6.7 headless ACP switch (the only remaining global ACP gate).
     #[serde(default)]
-    pub strict_unique_proxy: bool,
-    #[serde(default)]
-    pub require_proxy_calibration: bool,
-    #[serde(default)]
-    pub auto_calibrate_on_start: bool,
-    #[serde(default = "default_concurrency")]
-    pub max_concurrency: u32,
-    #[serde(default = "default_idle_ttl")]
-    pub session_idle_ttl_secs: u64,
-    #[serde(default)]
-    pub system_prompt_mode: protocol::SystemPromptMode,
-    #[serde(default)]
-    pub max_accounts: usize,
-    #[serde(default)]
-    pub sticky_enabled: bool,
-    #[serde(default)]
-    pub sticky_ttl_secs: u64,
-    #[serde(default)]
-    pub require_shm: bool,
-    #[serde(default = "default_circuit")]
-    pub circuit_failure_threshold: u32,
-    #[serde(default = "default_circuit_ms")]
-    pub circuit_open_ms: u64,
-    #[serde(default)]
-    pub queue_timeout_ms: u64,
-    #[serde(default)]
-    pub host_license_dir: Option<PathBuf>,
-    #[serde(default)]
-    pub prewarm: bool,
-    #[serde(default)]
-    pub min_warm_slots: u32,
-    #[serde(default)]
-    pub netns: String,
-    /// Pool mode: per-account bindings the control plane projects into
-    /// `kernel.json`. The first enabled entry supplies home, work dir, args and
-    /// egress settings for spawned slots.
-    #[serde(default)]
-    pub accounts: Vec<ConfigAccount>,
-    // ---- 0.5.0 ---------------------------------------------------------
+    pub acp_mode: bool,
     /// Extra allowed agy digests (rotation while a release rolls out).
     #[serde(default)]
     pub allowed_agy_sha256s: Vec<String>,
@@ -127,8 +99,33 @@ pub struct Config {
     /// 0.6.7: per-account live ACP session cap (`1..=256`, manifest default 32).
     #[serde(default = "default_live_acp_sessions")]
     pub max_live_acp_sessions_per_account: u32,
-    #[serde(default = "default_global_slots")]
-    pub global_max_slots: u32,
+    #[serde(default)]
+    pub strict_unique_proxy: bool,
+    #[serde(default)]
+    pub require_proxy_calibration: bool,
+    #[serde(default)]
+    pub auto_calibrate_on_start: bool,
+    #[serde(default = "default_concurrency")]
+    pub max_concurrency: u32,
+    #[serde(default = "default_idle_ttl")]
+    pub session_idle_ttl_secs: u64,
+    #[serde(default)]
+    pub system_prompt_mode: protocol::SystemPromptMode,
+    /// Pool scheduling policy: `balanced` (default), `fill`, `round_robin`.
+    #[serde(default)]
+    pub strategy: pool::PoolStrategy,
+    #[serde(default)]
+    pub max_accounts: usize,
+    #[serde(default)]
+    pub sticky_enabled: bool,
+    #[serde(default)]
+    pub sticky_ttl_secs: u64,
+    #[serde(default)]
+    pub require_shm: bool,
+    #[serde(default = "default_circuit")]
+    pub circuit_failure_threshold: u32,
+    #[serde(default = "default_circuit_ms")]
+    pub circuit_open_ms: u64,
     #[serde(default = "default_memory_limit")]
     pub memory_limit_bytes: u64,
     #[serde(default = "default_memory_reserve")]
@@ -137,23 +134,13 @@ pub struct Config {
     pub slot_memory_estimate_bytes: u64,
     #[serde(default = "default_slot_rss")]
     pub slot_rss_soft_limit_bytes: u64,
-    // ---- 0.6.7 account policy ------------------------------------------
+    #[serde(default = "default_global_slots")]
+    pub global_max_slots: u32,
+    /// Pool mode: per-account bindings the control plane projects into
+    /// `kernel.json`. The first enabled entry supplies home, work dir, args and
+    /// egress settings for spawned slots.
     #[serde(default)]
-    pub rules_mode: agent_rules::RulesMode,
-    #[serde(default)]
-    pub rules_text: Option<String>,
-    #[serde(default)]
-    pub locale: Option<String>,
-    #[serde(default)]
-    pub timezone: Option<String>,
-    #[serde(default)]
-    pub request_ip_address: Option<String>,
-    #[serde(default)]
-    pub computer_profile_path: Option<PathBuf>,
-    #[serde(default)]
-    pub computer_system_dir: Option<PathBuf>,
-    #[serde(default = "default_installation_prefix")]
-    pub installation_id_prefix: String,
+    pub accounts: Vec<ConfigAccount>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -175,15 +162,7 @@ pub struct ConfigAccount {
     #[serde(default)]
     pub proxy_sha256: String,
     #[serde(default)]
-    pub license_dir: Option<PathBuf>,
-    #[serde(default)]
-    pub netns: String,
-    #[serde(default)]
     pub netns_transparent_egress: bool,
-    #[serde(default)]
-    pub oauth_proxy_required: bool,
-    #[serde(default)]
-    pub allow_loopback_proxy: bool,
     #[serde(default)]
     pub max_concurrency: Option<u32>,
     #[serde(default)]
@@ -193,9 +172,42 @@ pub struct ConfigAccount {
     #[serde(default)]
     pub model: String,
     #[serde(default)]
+    pub agy_bin: Option<PathBuf>,
+    #[serde(default)]
+    pub bridge_so: Option<PathBuf>,
+    #[serde(default)]
     pub agy_args: Vec<String>,
+    #[serde(default)]
+    pub netns: String,
+    #[serde(default)]
+    pub oauth_proxy_required: bool,
+    #[serde(default)]
+    pub allow_loopback_proxy: bool,
+    #[serde(default)]
+    pub calibration_target: Option<String>,
+    #[serde(default)]
+    pub vm_id: String,
+    #[serde(default)]
+    pub license_dir: Option<PathBuf>,
     #[serde(default = "default_true")]
     pub enabled: bool,
+    // ---- 0.6.7 per-account identity / rules -----------------------------
+    #[serde(default)]
+    pub rules_mode: agent_rules::RulesMode,
+    #[serde(default)]
+    pub rules_text: Option<String>,
+    #[serde(default)]
+    pub timezone: Option<String>,
+    #[serde(default)]
+    pub locale: Option<String>,
+    #[serde(default)]
+    pub request_ip_address: Option<String>,
+    #[serde(default)]
+    pub computer_profile_path: Option<PathBuf>,
+    #[serde(default)]
+    pub computer_system_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub enable_telemetry: bool,
 }
 
 fn default_true() -> bool {
@@ -291,6 +303,7 @@ impl Default for Config {
             max_queue: 40,
             vm_id: String::new(),
             license_dir: PathBuf::from("/run/kin/crag-license"),
+            shm_path: String::new(),
             shm_request_bytes: 0,
             shm_response_bytes: 0,
             mcp_tool_timeout_ms: 300_000,
@@ -299,12 +312,14 @@ impl Default for Config {
             agy_bin: PathBuf::new(),
             bridge_so: None,
             verify_agy_sha256: true,
+            acp_mode: false,
             strict_unique_proxy: false,
             require_proxy_calibration: false,
             auto_calibrate_on_start: false,
             max_concurrency: default_concurrency(),
             session_idle_ttl_secs: default_idle_ttl(),
             system_prompt_mode: protocol::SystemPromptMode::OfficialFull,
+            strategy: pool::PoolStrategy::Balanced,
             max_accounts: 0,
             sticky_enabled: false,
             sticky_ttl_secs: 0,
@@ -313,9 +328,6 @@ impl Default for Config {
             circuit_open_ms: default_circuit_ms(),
             queue_timeout_ms: 30_000,
             host_license_dir: None,
-            prewarm: false,
-            min_warm_slots: 1,
-            netns: String::new(),
             accounts: Vec::new(),
             allowed_agy_sha256s: Vec::new(),
             acp_include_default_customizations: false,
@@ -327,14 +339,6 @@ impl Default for Config {
             memory_reserve_bytes: default_memory_reserve(),
             slot_memory_estimate_bytes: default_slot_estimate(),
             slot_rss_soft_limit_bytes: default_slot_rss(),
-            rules_mode: agent_rules::RulesMode::ZERO,
-            rules_text: None,
-            locale: None,
-            timezone: None,
-            request_ip_address: None,
-            computer_profile_path: None,
-            computer_system_dir: None,
-            installation_id_prefix: default_installation_prefix(),
         }
     }
 }
@@ -451,36 +455,8 @@ impl Config {
         if !(1..=1024).contains(&self.max_concurrency) {
             return Err("invalid craggemini configuration: max_concurrency out of range".into());
         }
-        crate::agent_rules::validate(self.rules_mode, self.rules_text.as_deref()).map_err(
-            |err| match err {
-                crate::agent_rules::RulesError::TextNotPermitted => {
-                    "rules_text cannot be combined with rules_mode zero".to_string()
-                }
-                crate::agent_rules::RulesError::TextInvalid => "rules_text must be non-empty text of at most 24000 bytes without control characters".to_string(),
-                _ => "invalid_rules_config".to_string(),
-            },
-        )?;
-        if let Some(path) = &self.computer_profile_path {
-            if !path.is_absolute() {
-                return Err("computer_profile_path must be an absolute path".into());
-            }
-        }
-        if let Some(path) = &self.computer_system_dir {
-            if !path.is_absolute() {
-                return Err("computer_system_dir must be an absolute path".into());
-            }
-        }
-        if let Some(locale) = &self.locale {
-            crate::identity_env::validate_locale(locale)
-                .map_err(|e| e.to_string())?;
-        }
-        if let Some(timezone) = &self.timezone {
-            crate::identity_env::validate_timezone(timezone)
-                .map_err(|e| e.to_string())?;
-        }
-        if let Some(ip) = &self.request_ip_address {
-            crate::identity_env::validate_request_ip(ip)
-                .map_err(|e| e.to_string())?;
+        if !self.shm_path.is_empty() && !std::path::Path::new(&self.shm_path).is_absolute() {
+            return Err("invalid craggemini configuration: shm_path must be absolute".into());
         }
         for account in &self.accounts {
             if let Some(dir) = &account.license_dir {
@@ -490,6 +466,35 @@ impl Config {
             }
             if !account.proxy_sha256.is_empty() && !is_lower_hex64(&account.proxy_sha256) {
                 return Err("proxy_sha256 must be lowercase 64-character hex".into());
+            }
+            // 0.6.7 moved the identity/rules validation into the account loop;
+            // the exact strings are shared with `IdentityEnv::validate`.
+            crate::agent_rules::validate(account.rules_mode, account.rules_text.as_deref())
+                .map_err(|err| match err {
+                    crate::agent_rules::RulesError::TextNotPermitted => {
+                        "rules_text cannot be combined with rules_mode zero".to_string()
+                    }
+                    crate::agent_rules::RulesError::TextInvalid => "rules_text must be non-empty text of at most 24000 bytes without control characters".to_string(),
+                    _ => "invalid_rules_config".to_string(),
+                })?;
+            if let Some(path) = &account.computer_profile_path {
+                if !path.is_absolute() {
+                    return Err("computer_profile_path must be an absolute path".into());
+                }
+            }
+            if let Some(path) = &account.computer_system_dir {
+                if !path.is_absolute() {
+                    return Err("computer_system_dir must be an absolute path".into());
+                }
+            }
+            if let Some(locale) = &account.locale {
+                crate::identity_env::validate_locale(locale).map_err(|e| e.to_string())?;
+            }
+            if let Some(timezone) = &account.timezone {
+                crate::identity_env::validate_timezone(timezone).map_err(|e| e.to_string())?;
+            }
+            if let Some(ip) = &account.request_ip_address {
+                crate::identity_env::validate_request_ip(ip).map_err(|e| e.to_string())?;
             }
         }
         check_run_dir(&self.run_dir)?;
@@ -547,6 +552,7 @@ mod config_tests {
             max_queue: 8,
             vm_id: "vm".into(),
             license_dir: "/tmp/lic".into(),
+            shm_path: String::new(),
             shm_request_bytes: 0,
             shm_response_bytes: 0,
             mcp_tool_timeout_ms: 30_000,
@@ -555,12 +561,14 @@ mod config_tests {
             agy_bin: PathBuf::from("/usr/bin/agy"),
             bridge_so: None,
             verify_agy_sha256: false,
+            acp_mode: false,
             strict_unique_proxy: false,
             require_proxy_calibration: false,
             auto_calibrate_on_start: false,
             max_concurrency: 4,
             session_idle_ttl_secs: 300,
             system_prompt_mode: protocol::SystemPromptMode::default(),
+            strategy: pool::PoolStrategy::Balanced,
             max_accounts: 4,
             sticky_enabled: false,
             sticky_ttl_secs: 0,
@@ -569,9 +577,6 @@ mod config_tests {
             circuit_open_ms: 30_000,
             queue_timeout_ms: 0,
             host_license_dir: None,
-            prewarm: false,
-            min_warm_slots: 0,
-            netns: String::new(),
             accounts: Vec::new(),
             allowed_agy_sha256s: Vec::new(),
             acp_include_default_customizations: false,
@@ -583,14 +588,6 @@ mod config_tests {
             memory_reserve_bytes: 0,
             slot_memory_estimate_bytes: 256 * 1024 * 1024,
             slot_rss_soft_limit_bytes: 256 * 1024 * 1024,
-            rules_mode: agent_rules::RulesMode::ZERO,
-            rules_text: None,
-            locale: None,
-            timezone: None,
-            request_ip_address: None,
-            computer_profile_path: None,
-            computer_system_dir: None,
-            installation_id_prefix: default_installation_prefix(),
         }
     }
 
@@ -602,16 +599,34 @@ mod config_tests {
 
     #[test]
     fn validates_rules_and_timezone() {
+        // 0.6.7: rules and identity live on the account entry, not on `Config`.
         let mut cfg = base();
-        cfg.rules_text = Some("hello".into());
+        let mut account = ConfigAccount {
+            account_id: "acct".into(),
+            enabled: true,
+            ..Default::default()
+        };
+        account.rules_text = Some("hello".into());
+        cfg.accounts = vec![account];
         assert_eq!(
             cfg.validate().unwrap_err(),
             "rules_text cannot be combined with rules_mode zero"
         );
-        cfg.rules_text = None;
-        cfg.timezone = Some("Asia/Shanghai".into());
+        cfg.accounts[0].rules_text = None;
+        cfg.accounts[0].timezone = Some("Asia/Shanghai".into());
         assert!(cfg.validate().is_ok());
-        cfg.timezone = Some("../etc".into());
+        cfg.accounts[0].timezone = Some("../etc".into());
         assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn config_matches_binary_arity() {
+        // Config has 48 serde fields in 0.6.7 (`.rodata` field array at
+        // 0x604238..0x604528, terminated by `accounts`); ConfigAccount has 31
+        // (0x6048c8..0x604a28). Guards the account-arity reconciliation.
+        let value = serde_json::to_value(Config::default()).unwrap();
+        assert_eq!(value.as_object().unwrap().len(), 48);
+        let account = serde_json::to_value(ConfigAccount::default()).unwrap();
+        assert_eq!(account.as_object().unwrap().len(), 31);
     }
 }

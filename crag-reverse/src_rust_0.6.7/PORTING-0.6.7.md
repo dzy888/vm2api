@@ -264,10 +264,63 @@ calibration document (`min/calibrated_agy_version`, `limits`, `media`,
 `text_hygiene`, `unknown_policy`, `escape_slash_in_acp`); `escape_slash_in_acp`
 moved out of `media`. Validation and accessors are unchanged.
 
+## Increment 18 — Config/ConfigAccount arity reconciled with the binary
+
+The 0.6.7 serde field-name array in `.rodata` starts at VMA `0x604238`. Because
+the binary is non-PIE and the `PT_LOAD` containing `.data.rel.ro` maps file
+offset `0x601ad0` to VMA `0x603ad0` (delta `0x2000`), every `{ptr,len}` string
+descriptor can be dereferenced directly from the file. Walking the contiguous
+run from `0x604238` gives the authoritative layout:
+
+- **`Config` = 48 fields**, `0x604238`..`0x604528`:
+  `run_dir internal_token external_api_token session_id model agy_sha256
+  timeout_ms first_byte_timeout_ms idle_timeout_ms queue_timeout_ms max_queue
+  vm_id license_dir host_license_dir shm_path shm_request_bytes
+  shm_response_bytes mcp_tool_timeout_ms mcp_config_path resume_conversation_id
+  agy_bin bridge_so verify_agy_sha256 acp_mode allowed_agy_sha256s
+  acp_include_default_customizations acp_startup_timeout_ms
+  acp_max_sessions_per_worker max_live_acp_sessions_per_account
+  strict_unique_proxy require_proxy_calibration auto_calibrate_on_start
+  max_concurrency session_idle_ttl_secs system_prompt_mode strategy
+  max_accounts sticky_enabled sticky_ttl_secs require_shm
+  circuit_failure_threshold circuit_open_ms memory_limit_bytes
+  memory_reserve_bytes slot_memory_estimate_bytes slot_rss_soft_limit_bytes
+  global_max_slots accounts`
+- **`ConfigAccount` = 31 fields**, `0x6048c8`..`0x604a28`:
+  `account_id env_id agy_home work_dir run_dir proxy_id proxy_url
+  proxy_sha256 netns_transparent_egress max_concurrency min_warm_slots
+  session_idle_ttl_secs model agy_bin bridge_so agy_args netns
+  oauth_proxy_required allow_loopback_proxy calibration_target vm_id
+  license_dir enabled rules_mode rules_text timezone locale
+  request_ip_address computer_profile_path computer_system_dir
+  enable_telemetry`
+
+Consequences applied:
+
+- `prewarm`, `min_warm_slots` and `netns` are **not** top-level fields; they
+  live on the account entry. `Config` no longer declares them, and
+  `binding.rs` / `pool.rs` derive them from the first enabled account.
+- `rules_mode`, `rules_text`, `locale`, `timezone`, `request_ip_address`,
+  `computer_profile_path`, `computer_system_dir` and `installation_id_prefix`
+  were wrongly top-level; the account entry now owns them and
+  `Config::validate` runs the rules/identity checks inside the account loop.
+  `installation_id_prefix` is no longer a config field at all — it stays a
+  serde-defaulted `IdentityEnv` field (`default_installation_id_prefix`).
+- New top-level fields `shm_path: String` and `strategy: PoolStrategy`
+  (`balanced` default, `fill`, `round_robin`), and `acp_mode: bool`.
+- `acp_mode` is a boolean: `FUN_002f36d0` (the `acp_mode` arm of
+  `FUN_002e8960`, the `Config` deserializer with the `0x65646f6d5f706361`
+  ("acp_mode") 8-byte compare) parses the literal `true`/`false` only.
+- `ConfigAccount::enable_telemetry: bool` mirrored onto
+  `IdentityEnv::enable_telemetry`.
+- Guard test `config_matches_binary_arity` serialises `Config::default()`
+  and `ConfigAccount::default()` and asserts 48 / 31 keys, so an accidental
+  field add/remove fails the suite.
+
 ## Verification
 
 - `cargo check --offline` on `rustc 1.100.0`: passes.
-- `cargo test --lib`: 42 passed (obfuscate, config validation, protocol
+- `cargo test --lib`: 43 passed (obfuscate, config validation, protocol
   shapes/images, ACP client/rotation/lifecycle/reactor/update mapping/turn/
   stream, MCP defer-ack/LRU, SHM chunks/strict read/kind gate, bridge
   envelope decode, agent rules, identity env).
@@ -277,9 +330,12 @@ moved out of `media`. Validation and accessors are unchanged.
 
 ## Remaining work
 
-1. Exercise the ACP path against a live `agy` binary (all current tests are
-   compile/unit level); tune the session/update field names if the wire
-   differs from the recovered strings.
+1. ~~Exercise the ACP path against a live `agy` binary~~ — **done in the
+   0.6.7 live smoke** (see `HANDOFF-0.6.7.md`): `initialize` / `session/new` /
+   `session/prompt` complete against the real `agy`; the only failure is
+   `{"code":-32000,"message":"Authentication required"}` because the smoke
+   HOME holds an expired Antigravity OAuth token. Authenticated
+   `session/update` field-name confirmation is still pending.
 2. Route `/internal/mcp/{tools,listed,call,cancel,events}` through
    `SessionMcpRegistry` as well as the global coordinator; the global path and
    replay/LRU surfaces are done.

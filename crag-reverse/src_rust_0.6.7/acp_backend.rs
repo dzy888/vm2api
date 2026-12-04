@@ -50,12 +50,20 @@ impl AcpWorkerConfig {
             .map(|a| a.env_id.clone())
             .filter(|id| !id.is_empty())
             .unwrap_or_else(|| config.vm_id.clone());
+        // 0.6.7 puts the identity fields on the account entry; a config without
+        // accounts keeps `IdentityEnv::new`'s defaults.
         let mut identity = crate::identity_env::IdentityEnv::new(env_id);
-        identity.installation_id_prefix = config.installation_id_prefix.clone();
-        identity.locale = config.locale.clone();
-        identity.timezone = config.timezone.clone();
-        identity.computer_profile_path = config.computer_profile_path.clone();
-        identity.computer_system_dir = config.computer_system_dir.clone();
+        if let Some(a) = account {
+            identity.locale = a.locale.clone();
+            identity.timezone = a.timezone.clone();
+            identity.request_ip_address = a
+                .request_ip_address
+                .as_deref()
+                .and_then(|ip| ip.parse().ok());
+            identity.computer_profile_path = a.computer_profile_path.clone();
+            identity.computer_system_dir = a.computer_system_dir.clone();
+            identity.enable_telemetry = a.enable_telemetry;
+        }
         Self {
             agy_bin: config.agy_bin.clone(),
             acp_home,
@@ -66,8 +74,8 @@ impl AcpWorkerConfig {
             memory_limit_bytes: config.memory_limit_bytes,
             slot_rss_soft_limit_bytes: config.slot_rss_soft_limit_bytes,
             acp_worker_base_rss_mib: 96,
-            rules_mode: config.rules_mode,
-            rules_text: config.rules_text.clone(),
+            rules_mode: account.map(|a| a.rules_mode).unwrap_or_default(),
+            rules_text: account.and_then(|a| a.rules_text.clone()),
             identity: Some(identity),
         }
     }

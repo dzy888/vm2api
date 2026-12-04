@@ -37,7 +37,7 @@ RetDec + 0.5.x baseline as cross-checks.
 
 ## Current state
 
-- Compiles and passes **42 lib tests** (`cargo test --offline --lib`).
+- Compiles and passes **43 lib tests** (`cargo test --offline --lib`).
 - Not yet a faithful full kernel: bridge/pool paths are from the 0.5.x
   baseline; 0.6.7 additions are ported at the module/API level and validated
   by unit tests + live smoke.
@@ -146,10 +146,17 @@ them into the ACP home did not refresh in headless mode.
 
 ## Pending work (priority order)
 
-1. **Config/account arity reconciliation**: binary says `Config` 48 fields,
-   current struct has 54; `AccountBindingConfig` 31 vs ~19. Extract the field
-   lists from the serde string blob and prune/add. Low risk: adding
-   `#[serde(default)]` fields.
+1. ~~**Config/account arity reconciliation**~~ — **done**, see
+   `PORTING-0.6.7.md` increment 18. `Config` is now exactly the binary's 48
+   fields and `ConfigAccount` its 31. Extracted mechanically from the
+   `.rodata` serde descriptor array at VMA `0x604238` (file offset is VMA for
+   `.rodata`; `data.rel.ro` slots need `-0x2000`). Key corrections:
+   `prewarm`/`min_warm_slots`/`netns` are account fields, not global;
+   `rules_*`/`locale`/`timezone`/`request_ip_address`/`computer_*` are account
+   fields; `installation_id_prefix` is not a config field at all; the missing
+   globals were `shm_path`, `acp_mode` (a **bool**, from `FUN_002f36d0`) and
+   `strategy` (`balanced|fill|round_robin`). Guard test
+   `config_matches_binary_arity` pins 48/31.
 2. **Authenticated ACP turn**: obtain a fresh OAuth token (or a Gemini
    account credential) and confirm the text path/update field names against
    real `session/update` output. Adjust `classify_update` if the wire differs.

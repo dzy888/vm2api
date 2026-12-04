@@ -51,6 +51,10 @@ pub struct IdentityEnv {
     pub timezone: Option<String>,
     #[serde(default)]
     pub request_ip_address: Option<IpAddr>,
+    /// 0.6.7 `AccountBindingConfig::enable_telemetry`: gates the telemetry
+    /// opt-out env vars applied to the spawned `agy`.
+    #[serde(default)]
+    pub enable_telemetry: bool,
 }
 
 impl IdentityEnv {
@@ -63,6 +67,7 @@ impl IdentityEnv {
             locale: None,
             timezone: None,
             request_ip_address: None,
+            enable_telemetry: false,
         }
     }
 
