@@ -532,6 +532,11 @@ mod tests {
     }
 
     #[test]
+    fn crc32c_matches_castagnoli_vector() {
+        assert_eq!(crc32c(b"123456789"), 0xE306_9283);
+    }
+
+    #[test]
     fn frame_kind_gate_matches_0_6_7() {
         for kind in [1u16, 2, 3, 10, 11, 12, 13, 14, 15] {
             assert!(frame_kind_supported(kind), "kind {kind}");
