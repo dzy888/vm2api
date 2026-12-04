@@ -16,6 +16,7 @@ import { Textarea } from '@/components/ui/textarea'
 import {
   kernelRouteHint,
   kernelRouteLabel,
+  vmMagpieKernelLabel,
 } from '@/features/vm/dataplane-contract'
 import { TestChatResultCard } from '@/features/vm/test-chat-result-card'
 import type { TestChatResult } from '@/features/vm/test-chat-types'
@@ -87,6 +88,7 @@ export function VmTestPanel(props: VmTestTabProps & { className?: string }) {
     canRefreshModels = true,
     schedule,
   } = props
+  const magpieKernel = vmMagpieKernelLabel(vm)
 
   return (
     <>
@@ -161,21 +163,27 @@ export function VmTestPanel(props: VmTestTabProps & { className?: string }) {
             <p className='text-xs text-muted-foreground'>
               {isCodex
                 ? 'GPT OAuth · Codex kernel / OpenAI Responses'
-                : credType === 'none'
-                  ? '无凭证 · 测试会被拒绝，请先导入凭证'
-                  : `${credTypeLabel(credType)}${
-                      credType === 'setup-token' || credType === 'apikey'
-                        ? ' · 按 inference 入站，不走官方 Claude Code 四门'
-                        : ' · 官方 Claude Code 入站'
-                    }`}
+                : magpieKernel
+                  ? '上游账号由 Magpie 管理'
+                  : credType === 'none'
+                    ? '无凭证 · 测试会被拒绝，请先导入凭证'
+                    : `${credTypeLabel(credType)}${
+                        credType === 'setup-token' || credType === 'apikey'
+                          ? ' · 按 inference 入站，不走官方 Claude Code 四门'
+                          : ' · 官方 Claude Code 入站'
+                      }`}
             </p>
           </div>
           {isCodex ? null : (
             <div className='space-y-1'>
               <Label>内核</Label>
               <p className='text-xs text-muted-foreground'>
-                {kernelRouteLabel(dataplane, cragKernelVersion)}。
-                {kernelRouteHint(dataplane, cragKernelVersion)}
+                {magpieKernel || (
+                  <>
+                    {kernelRouteLabel(dataplane, cragKernelVersion)}。
+                    {kernelRouteHint(dataplane, cragKernelVersion)}
+                  </>
+                )}
               </p>
             </div>
           )}

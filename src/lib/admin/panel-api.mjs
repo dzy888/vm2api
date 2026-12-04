@@ -216,15 +216,20 @@ export function publicRuntimeView(runtime) {
   }
 }
 
+function isMagpieGeminiSlot(vm) {
+  return vm.kernel === 'magpie' && (vm.magpie_provider || vm.magpie_backend) === 'agy-cli'
+}
+
 /** Start/create responses expose slot state, never account, proxy, fingerprint, or host runtime details. */
 export function publicVmBootView(vm) {
   if (!vm || typeof vm !== 'object') return vm
+  const gemini = isMagpieGeminiSlot(vm)
   return {
     id: vm.id,
     name: vm.name,
     status: vm.status || 'unknown',
-    platform: vm.platform || null,
-    family: vm.family || null,
+    platform: gemini ? 'gemini' : vm.platform || null,
+    family: gemini ? 'gemini' : vm.family || null,
     inference_engine: vm.inference_engine || null,
     persona_preset: vm.persona_preset || null,
     schedulable: vm.schedulable !== false,
@@ -2480,6 +2485,7 @@ function enrichVm(v, accountQuota, active, extras = {}) {
   const expiresAt = normalizePanelExpiresAt(v.expires_at, workerCred?.expires_at)
   const magpieRuntime = typeof v.magpie_slot === 'string' && !!v.magpie_slot
   const managedMagpie = magpieRuntime && v.managed === true
+  const gemini = isMagpieGeminiSlot(v)
   const hasToken = isCodex ? !!(v.has_token || v.has_refresh) : !!(v.has_token || workerCred?.has_access)
   const hasSchedulableCredential = hasToken || magpieRuntime
   const tierKey = isCodex
@@ -2704,8 +2710,8 @@ function enrichVm(v, accountQuota, active, extras = {}) {
     timezone: v.timezone || null,
     timezone_source: v.timezone_source || 'auto',
     locale: v.locale || null,
-    platform: isCodex ? 'openai' : v.platform || 'anthropic',
-    family: isCodex ? 'codex' : v.family || 'claude',
+    platform: gemini ? 'gemini' : isCodex ? 'openai' : v.platform || 'anthropic',
+    family: gemini ? 'gemini' : isCodex ? 'codex' : v.family || 'claude',
     codex_kernel: !!isCodex,
     email: v.email || acc?.email || workerCred?.email || slotIdent?.email || null,
     ...(credLifecycle !== undefined ? { credential_lifecycle: credLifecycle } : {}),

@@ -574,9 +574,9 @@ export type Vm = {
     at?: string | null
     until?: string | null
   } | null
-  /** anthropic | openai。缺省按 Claude 槽展示。 */
+  /** anthropic | openai | gemini。缺省按槽位字段推断。 */
   platform?: string | null
-  /** claude | codex */
+  /** claude | codex | gemini */
   family?: string | null
   codex_kernel?: boolean
   inference_engine?: 'go' | 'rust' | null

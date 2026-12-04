@@ -16,7 +16,7 @@ import {
   type WeeklySplitSummary,
 } from '@/lib/fable-status'
 import { fmtNum, fmtUsd } from '@/lib/format'
-import { isCodexVm } from '@/lib/vm-kind'
+import { isCodexVm, isGeminiVm } from '@/lib/vm-kind'
 import {
   accountStatus,
   accountUsable,
@@ -37,7 +37,7 @@ import { StatusMark } from '@/components/status-mark'
 import { ActiveUsageAction } from '@/features/vm/active-usage-action'
 import { ClaudeResetActions } from '@/features/vm/claude-reset-actions'
 import { CodexKernelHealthFields } from '@/features/vm/codex-kernel-health-card'
-import { kernelRouteLabel } from '@/features/vm/dataplane-contract'
+import { kernelRouteLabel, vmMagpieKernelLabel } from '@/features/vm/dataplane-contract'
 import { CircuitField } from '@/features/vm/detail-circuit-field'
 import {
   Field,
@@ -225,6 +225,7 @@ export function VmStatusBoard(props: Props) {
   const spendFable = formatWindowSpend(fableCost, vm.estimate_fable)
   const telemetry = kernel?.telemetry
   const topology = kernel?.process_topology
+  const magpieKernel = vmMagpieKernelLabel(vm)
   const route = kernelRouteLabel(
     vm.resolved_dataplane,
     vm.resolved_crag_kernel_version
@@ -332,6 +333,19 @@ export function VmStatusBoard(props: Props) {
                   cost7={cost7}
                 />
                 <PrevWindowMeter w={billing?.prev_window_5h} />
+              </>
+            ) : isGeminiVm(vm) ? (
+              <>
+                <Meter
+                  label='本窗口 5H 已用'
+                  value={u5}
+                  hint={quotaWindowHint(u5, reset5, now)}
+                />
+                <Meter
+                  label='7 天已用'
+                  value={u7}
+                  hint={quotaWindowHint(u7, reset7, now)}
+                />
               </>
             ) : (
               <>
@@ -505,6 +519,10 @@ export function VmStatusBoard(props: Props) {
             )}
             {isCodexVm(vm) ? (
               <CodexKernelHealthFields health={kernel?.codex_health} />
+            ) : magpieKernel ? (
+              <Field label='内核' compact>
+                {magpieKernel}
+              </Field>
             ) : (
               <>
                 <Field

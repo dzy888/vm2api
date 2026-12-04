@@ -37,7 +37,7 @@ export function isCodexVm(vm: Vm | undefined): boolean {
 
 export function isGeminiVm(vm: Vm | undefined): boolean {
   if (!vm) return false
-  if (vm.gemini) return true
+  if (vm.gemini || labelOf(vm, 'platform') === 'gemini') return true
   if (
     String(vm.kernel || '')
       .trim()
@@ -52,8 +52,8 @@ export function isGeminiVm(vm: Vm | undefined): boolean {
   )
 }
 
-export function platformLabel(vm: Vm | undefined): 'Claude' | 'GPT' {
-  return isCodexVm(vm) ? 'GPT' : 'Claude'
+export function platformLabel(vm: Vm | undefined): 'Claude' | 'GPT' | 'Gemini' {
+  return isGeminiVm(vm) ? 'Gemini' : platformLabelOf(vmKindOf(vm))
 }
 
 export function platformLabelOf(kind: VmKind): 'Claude' | 'GPT' {

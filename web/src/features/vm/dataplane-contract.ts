@@ -1,4 +1,19 @@
+import type { Vm } from '@/types/panel-vm'
+import { isGeminiVm } from '@/lib/vm-kind'
+
 export type KernelDataplane = 'wrap' | 'cc' | 'crag'
+
+export function magpieKernelLabel(platform: 'claude' | 'gemini') {
+  return platform === 'gemini' ? 'Magpie + Gemini' : 'Magpie + Claude'
+}
+
+export function vmMagpieKernelLabel(vm: Vm): string | null {
+  if (vm.kernel !== 'magpie' && !vm.magpie_slot) return null
+  if (isGeminiVm(vm)) return magpieKernelLabel('gemini')
+  return (vm.magpie_provider || vm.magpie_backend) === 'claude'
+    ? magpieKernelLabel('claude')
+    : 'Magpie'
+}
 
 export function kernelRouteLabel(
   dataplane: unknown,

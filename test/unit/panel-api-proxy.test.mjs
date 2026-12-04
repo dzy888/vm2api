@@ -8,6 +8,7 @@ import {
   buildVmDetail,
   buildVmList,
   publicAllocatedProxy,
+  publicVmBootView,
   summarizeProxyPool,
 } from '../../src/lib/admin/panel-api.mjs'
 import net from 'node:net'
@@ -33,7 +34,7 @@ function writeVm(project, rec) {
   fs.writeFileSync(path.join(dir, `${rec.id}.json`), JSON.stringify(rec, null, 2))
 }
 
-test('VM list exposes the provider of a managed Magpie slot', async (t) => {
+test('VM list, detail and boot view identify Magpie AgY as Gemini', async (t) => {
   const project = tmpDir()
   t.after(() => fs.rmSync(project, { recursive: true, force: true }))
   writeVm(project, {
@@ -43,12 +44,29 @@ test('VM list exposes the provider of a managed Magpie slot', async (t) => {
     managed: true,
     magpie_slot: 'gemini-1',
     magpie_backend: 'agy-cli',
+    platform: 'anthropic',
+    family: 'claude',
+  })
+  writeVm(project, {
+    id: 'magpie-claude', status: 'stopped', kernel: 'magpie', managed: true,
+    magpie_slot: 'magpie-claude', magpie_backend: 'claude',
   })
   const cfg = { paths: { project }, rewrite: { enabled: false }, base_url: 'http://127.0.0.1' }
   const listed = await buildVmList({ cfg, accountQuota: fakeQuota() })
   const vm = listed.data.items.find((item) => item.id === 'gemini-1')
   assert.equal(vm.managed, true)
   assert.equal(vm.magpie_provider, 'agy-cli')
+  assert.equal(vm.platform, 'gemini')
+  assert.equal(vm.family, 'gemini')
+  const claude = listed.data.items.find((item) => item.id === 'magpie-claude')
+  assert.equal(claude.platform, 'anthropic')
+  assert.equal(claude.family, 'claude')
+  const detail = await buildVmDetail({ cfg, accountQuota: fakeQuota(), id: 'gemini-1' })
+  assert.equal(detail.data.vm.platform, 'gemini')
+  assert.equal(detail.data.vm.family, 'gemini')
+  const stored = JSON.parse(fs.readFileSync(path.join(project, 'vms/gemini-1.json'), 'utf8'))
+  assert.equal(stored.platform, 'anthropic')
+  assert.equal(publicVmBootView(stored).platform, 'gemini')
 })
 
 test('admin vm list and detail carry tenant owner and origin', async () => {

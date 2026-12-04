@@ -51,6 +51,7 @@ import {
   isCragDebian13Kernel,
   kernelProfile,
 } from '@/features/vm/create-options'
+import { magpieKernelLabel } from '@/features/vm/dataplane-contract'
 import {
   TCG_WARNING,
   VM_DISK_GB_MAX,
@@ -97,10 +98,6 @@ const DATAPLANE_LABEL: Record<CreateVmDataplane, string> = {
 const CRAG_UNSUPPORTED = '此机器不支持 CRAG，只安装标准内核'
 const CRAG_OS_PLATFORM_REASON = 'CRAG Debian 13 仅支持 Claude / CRAG 槽位'
 const MAGPIE_LOCAL_ONLY = '托管 Magpie 目前仅支持本机节点'
-
-function magpieKernelLabel(platform: CreateVmPlatform) {
-  return platform === 'gemini' ? 'Magpie + Gemini' : 'Magpie + Claude'
-}
 
 function cragDisabledReason(
   placement: Placement,
@@ -655,7 +652,7 @@ export function draftSpecRows(d: CreateVmDraft): SpecRow[] {
       label: '推理内核',
       value:
         d.engine === 'magpie'
-          ? magpieKernelLabel(d.platform)
+          ? magpieKernelLabel(d.platform === 'gemini' ? 'gemini' : 'claude')
           : d.platform === 'openai'
             ? 'Codex'
             : DATAPLANE_LABEL[d.engine === 'crag' ? 'crag' : 'wrap'],
@@ -811,7 +808,7 @@ export function CreateVmForm({
 
   const magpieChoice = {
     value: 'magpie' as const,
-    title: magpieKernelLabel(d.platform),
+    title: magpieKernelLabel(d.platform === 'gemini' ? 'gemini' : 'claude'),
     disabled: remote,
     detail: remote ? MAGPIE_LOCAL_ONLY : undefined,
   }

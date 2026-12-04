@@ -11,11 +11,21 @@ const vm = {
 } as Vm
 
 describe('status board today cost wording', () => {
-  it('names Shanghai-calendar spend as Beijing time', () => {
+  it.each([
+    { slot: vm, kernelLabel: 'cli-node + wrap kernel' },
+    {
+      slot: { ...vm, kernel: 'magpie', magpie_provider: 'agy-cli', platform: 'anthropic' },
+      kernelLabel: 'Magpie + Gemini',
+    },
+    {
+      slot: { ...vm, kernel: 'magpie', magpie_provider: 'claude' },
+      kernelLabel: 'Magpie + Claude',
+    },
+  ])('shows $kernelLabel and labels spend in Beijing time', ({ slot, kernelLabel }) => {
     const html = renderToStaticMarkup(
       <QueryClientProvider client={new QueryClient()}>
         <VmStatusBoard
-          vm={vm}
+          vm={slot}
           acc={{ today_cost: 1.25 }}
           proxy={{}}
           dash={{ data: undefined }}
@@ -44,6 +54,8 @@ describe('status board today cost wording', () => {
     expect(html).not.toContain('>今日<')
     expect(html).not.toContain('Go telemetry')
     expect(html).not.toContain('cc-node')
+    expect(html).toContain(kernelLabel)
+    if (slot.kernel === 'magpie') expect(html).not.toContain('cli-hop')
   })
 
   it('renders daily new-session usage, timezone, and reset hint on Claude slots', () => {
