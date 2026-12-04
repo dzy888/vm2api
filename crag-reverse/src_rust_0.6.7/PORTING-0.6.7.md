@@ -317,6 +317,84 @@ Consequences applied:
   and `ConfigAccount::default()` and asserts 48 / 31 keys, so an accidental
   field add/remove fails the suite.
 
+## Increment 19 — `validate` messages and order taken from the binary
+
+The `Config::validate` error strings are one **contiguous NUL-separated
+run** in `.rodata`, starting at file offset `0x6fe7d` with `configuration
+exceeds 256 KiB`. Because the run is contiguous there is no ambiguity about
+membership or order, so it gives the authoritative check sequence:
+
+```
+ 1 configuration exceeds 256 KiB
+ 2 invalid craggemini configuration: run_dir must be absolute
+ 3 invalid craggemini configuration: license directories must be absolute
+ 4 invalid craggemini configuration: invalid vm_id
+ 5 invalid craggemini configuration: internal_token must be 24..=4096 ASCII graphic chars
+ 6 invalid craggemini configuration: invalid session_id
+ 7 invalid craggemini configuration: model must not be empty
+ 8 invalid craggemini configuration: agy_sha256 must be 64 lowercase hex chars
+ 9 run_dir must be an owned 0700 directory
+10 external_api_token must be distinct from internal_token and match [A-Za-z0-9_-]{32,128}
+11 invalid craggemini configuration: max_queue must be <= 64
+12 invalid craggemini configuration: timeout values must be in 100..=600000 ms
+13 invalid craggemini configuration: allowed_agy_sha256s entries must be 64 lowercase hex chars
+14 invalid craggemini configuration: invalid resume_conversation_id
+15 invalid craggemini configuration: max_live_acp_sessions_per_account must be in 1..=256
+16 invalid craggemini configuration: acp_max_sessions_per_worker must be in 1..=256
+17 invalid craggemini configuration: global_max_slots must be in 1..=1024
+18 invalid craggemini configuration: slot_rss_soft_limit_bytes must be >= 64 MiB
+19 invalid craggemini configuration: slot_memory_estimate_bytes must be in 32 MiB..=8 GiB
+20 invalid craggemini configuration: memory_reserve_bytes exceeds 16 GiB
+21 invalid craggemini configuration: memory_limit_bytes must be >= 128 MiB
+22 invalid craggemini configuration: circuit_open_ms must be in 100..=600000
+23 invalid craggemini configuration: circuit_failure_threshold must be <= 20
+24 invalid craggemini configuration: sticky_ttl_secs must be <= 604800
+25 invalid craggemini configuration: max_accounts out of range
+26 invalid craggemini configuration: session_idle_ttl_secs must be in 10..=86400
+27 invalid craggemini configuration: max_concurrency out of range
+   optional file paths must be absolute
+```
+
+Three corrections against the earlier reconstruction:
+
+- `external_api_token` is checked **after** `run_dir must be an owned 0700
+  directory` (position 10), not before `session_id` (position 6).
+- `check_run_dir` therefore runs mid-function, not at the end.
+- There is **no** `shm_path must be absolute` message in the binary. The
+  `shm_path` rule is a plain `shm_path` field, and the only
+  shared-memory path message is `shared-memory path must be absolute` (at
+  `0x72019`), which belongs to the ring/SHM setup, not to `Config`.
+
+The account block is likewise contiguous, starting at `0x760ae` with
+`invalid_account_paths`. It is a **code + detail** pair sequence; the codes
+are returned bare and the details are attached by the caller:
+
+```
+invalid_account_paths        agy_home and work_dir must be absolute paths
+                             session_idle_ttl_secs must be 0 (never reap) or within 10..=86400
+                             bridge_so must be an absolute path
+invalid_netns                netns name contains invalid characters
+invalid_vm_id                account vm_id contains invalid characters
+                             account license_dir must be an absolute path
+invalid_rules_config         rules_text cannot be combined with rules_mode zero
+                             rules_text must be non-empty text of at most 24000 bytes without control characters
+                             computer_profile_path must be an absolute path
+                             computer_system_dir must be an absolute path
+                             configured proxy_sha256 does not match proxy_url digest
+                             netns_transparent_egress requires pinned 64-hex proxy_sha256
+                             proxy_sha256 must be lowercase 64-character hex
+                             account run_dir must be an absolute path
+                             netns_transparent_egress forbids passing raw proxy_url credentials into sandbox config
+invalid_warm_slots           min_warm_slots cannot exceed max_concurrency
+                             proxy_id must match [A-Za-z0-9][A-Za-z0-9._-]{0,63}
+invalid_env_id               env_id must match [A-Za-z0-9][A-Za-z0-9._-]{0,63}
+                             account_id must match [A-Za-z0-9][A-Za-z0-9._-]{0,63}
+```
+
+`ConfigAccount::validate` grew from the 5 checks the reconstruction carried
+to all 20, in binary order. New helpers: `valid_netns_name`,
+`valid_account_slug`, `proxy_sha256_matches`.
+
 ## Verification
 
 - `cargo check --offline` on `rustc 1.100.0`: passes.

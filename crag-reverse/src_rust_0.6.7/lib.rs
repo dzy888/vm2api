@@ -384,11 +384,6 @@ impl Config {
         if !is_internal_token(&self.internal_token) {
             return Err("invalid craggemini configuration: internal_token must be 24..=4096 ASCII graphic chars".into());
         }
-        if let Some(token) = &self.external_api_token {
-            if token == &self.internal_token || !is_external_token(token) {
-                return Err("external_api_token must be distinct from internal_token and match [A-Za-z0-9_-]{32,128}".into());
-            }
-        }
         if !crate::license::valid_vm_id(&self.session_id) {
             return Err("invalid craggemini configuration: invalid session_id".into());
         }
@@ -397,6 +392,14 @@ impl Config {
         }
         if !self.agy_sha256.is_empty() && !is_lower_hex64(&self.agy_sha256) {
             return Err("invalid craggemini configuration: agy_sha256 must be 64 lowercase hex chars".into());
+        }
+        // Binary order: `run_dir must be an owned 0700 directory` sits between
+        // the agy_sha256 check and the external_api_token check.
+        check_run_dir(&self.run_dir)?;
+        if let Some(token) = &self.external_api_token {
+            if token == &self.internal_token || !is_external_token(token) {
+                return Err("external_api_token must be distinct from internal_token and match [A-Za-z0-9_-]{32,128}".into());
+            }
         }
         if self.max_queue > 64 {
             return Err("invalid craggemini configuration: max_queue must be <= 64".into());
@@ -456,19 +459,41 @@ impl Config {
             return Err("invalid craggemini configuration: max_concurrency out of range".into());
         }
         if !self.shm_path.is_empty() && !std::path::Path::new(&self.shm_path).is_absolute() {
-            return Err("invalid craggemini configuration: shm_path must be absolute".into());
+            return Err("shared-memory path must be absolute".into());
         }
         for account in &self.accounts {
+            // 0.6.7 `AccountBindingConfig::validate`: 20 checks in binary order,
+            // recovered from the contiguous message block at .rodata 0x760ae.
+            if account.agy_home.is_empty()
+                || account.work_dir.is_empty()
+                || !std::path::Path::new(&account.agy_home).is_absolute()
+                || !std::path::Path::new(&account.work_dir).is_absolute()
+            {
+                return Err("agy_home and work_dir must be absolute paths".into());
+            }
+            if let Some(ttl) = account.session_idle_ttl_secs {
+                if ttl != 0 && !(10..=86_400).contains(&ttl) {
+                    return Err(
+                        "session_idle_ttl_secs must be 0 (never reap) or within 10..=86400".into(),
+                    );
+                }
+            }
+            if let Some(so) = &account.bridge_so {
+                if !so.is_absolute() {
+                    return Err("bridge_so must be an absolute path".into());
+                }
+            }
+            if !account.netns.is_empty() && !valid_netns_name(&account.netns) {
+                return Err("invalid_netns".into());
+            }
+            if !account.vm_id.is_empty() && !crate::license::valid_vm_id(&account.vm_id) {
+                return Err("invalid_vm_id".into());
+            }
             if let Some(dir) = &account.license_dir {
                 if !dir.is_absolute() {
                     return Err("account license_dir must be an absolute path".into());
                 }
             }
-            if !account.proxy_sha256.is_empty() && !is_lower_hex64(&account.proxy_sha256) {
-                return Err("proxy_sha256 must be lowercase 64-character hex".into());
-            }
-            // 0.6.7 moved the identity/rules validation into the account loop;
-            // the exact strings are shared with `IdentityEnv::validate`.
             crate::agent_rules::validate(account.rules_mode, account.rules_text.as_deref())
                 .map_err(|err| match err {
                     crate::agent_rules::RulesError::TextNotPermitted => {
@@ -487,6 +512,50 @@ impl Config {
                     return Err("computer_system_dir must be an absolute path".into());
                 }
             }
+            let sha_pinned = !account.proxy_sha256.is_empty();
+            if sha_pinned && !account.proxy_url.is_empty() {
+                if !proxy_sha256_matches(account.proxy_url.trim(), &account.proxy_sha256) {
+                    return Err("configured proxy_sha256 does not match proxy_url digest".into());
+                }
+            }
+            if account.netns_transparent_egress {
+                if !sha_pinned {
+                    return Err(
+                        "netns_transparent_egress requires pinned 64-hex proxy_sha256".into(),
+                    );
+                }
+                let has_creds = account
+                    .proxy_url
+                    .split_once("://")
+                    .map(|(_, rest)| rest.contains('@'))
+                    .unwrap_or(false);
+                if has_creds {
+                    return Err("netns_transparent_egress forbids passing raw proxy_url credentials into sandbox config".into());
+                }
+            }
+            if sha_pinned && !is_lower_hex64(&account.proxy_sha256) {
+                return Err("proxy_sha256 must be lowercase 64-character hex".into());
+            }
+            if !account.run_dir.is_empty() && !std::path::Path::new(&account.run_dir).is_absolute() {
+                return Err("account run_dir must be an absolute path".into());
+            }
+            if let Some(warm) = account.min_warm_slots {
+                if let Some(cap) = account.max_concurrency {
+                    if warm > cap {
+                        return Err("invalid_warm_slots".into());
+                    }
+                }
+            }
+            if !account.proxy_id.is_empty() && !valid_account_slug(&account.proxy_id) {
+                return Err("proxy_id must match [A-Za-z0-9][A-Za-z0-9._-]{0,63}".into());
+            }
+            if !account.env_id.is_empty() && !valid_account_slug(&account.env_id) {
+                return Err("invalid_env_id".into());
+            }
+            if !valid_account_slug(&account.account_id) {
+                return Err("account_id must match [A-Za-z0-9][A-Za-z0-9._-]{0,63}".into());
+            }
+            // IdentityEnv-level checks still apply per account.
             if let Some(locale) = &account.locale {
                 crate::identity_env::validate_locale(locale).map_err(|e| e.to_string())?;
             }
@@ -497,9 +566,55 @@ impl Config {
                 crate::identity_env::validate_request_ip(ip).map_err(|e| e.to_string())?;
             }
         }
-        check_run_dir(&self.run_dir)?;
+        // Last message in the binary's validate block.
+        if let Some(so) = &self.bridge_so {
+            if !so.is_absolute() {
+                return Err("optional file paths must be absolute".into());
+            }
+        }
+        if let Some(p) = &self.mcp_config_path {
+            if !p.is_absolute() {
+                return Err("optional file paths must be absolute".into());
+            }
+        }
+        if !self.agy_bin.as_os_str().is_empty() && !self.agy_bin.is_absolute() {
+            return Err("optional file paths must be absolute".into());
+        }
         Ok(())
     }
+}
+
+/// `AccountBindingConfig::validate` netns rule: a bare interface name or a
+/// `netns://<name>` reference, never containing a path separator.
+fn valid_netns_name(value: &str) -> bool {
+    let name = value.strip_prefix("netns://").unwrap_or(value);
+    !name.is_empty()
+        && name.len() <= 64
+        && !name.contains('/')
+        && !name.contains('\0')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'@'))
+}
+
+/// `[A-Za-z0-9][A-Za-z0-9._-]{0,63}` — shared by account_id, env_id and proxy_id.
+fn valid_account_slug(value: &str) -> bool {
+    let b = value.as_bytes();
+    !b.is_empty()
+        && b.len() <= 64
+        && b[0].is_ascii_alphanumeric()
+        && b.iter()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b'-'))
+}
+
+/// `sha256(proxy_url)` compared against the pinned hex digest.
+fn proxy_sha256_matches(proxy_url: &str, expected: &str) -> bool {
+    use sha2::{Digest, Sha256};
+    if !is_lower_hex64(expected) {
+        return false;
+    }
+    let digest = Sha256::digest(proxy_url.as_bytes());
+    digest.iter().map(|b| format!("{b:02x}")).collect::<String>() == expected
 }
 
 fn is_lower_hex64(value: &str) -> bool {
@@ -597,15 +712,25 @@ mod config_tests {
         assert!(Config::from_json(&raw).is_err());
     }
 
+    /// Minimal account that satisfies `AccountBindingConfig::validate`.
+    fn account_base() -> ConfigAccount {
+        ConfigAccount {
+            account_id: "acct".into(),
+            env_id: "env".into(),
+            agy_home: "/tmp/agy-home".into(),
+            work_dir: "/tmp/work".into(),
+            run_dir: "/tmp/run".into(),
+            proxy_id: "proxy".into(),
+            enabled: true,
+            ..Default::default()
+        }
+    }
+
     #[test]
     fn validates_rules_and_timezone() {
         // 0.6.7: rules and identity live on the account entry, not on `Config`.
         let mut cfg = base();
-        let mut account = ConfigAccount {
-            account_id: "acct".into(),
-            enabled: true,
-            ..Default::default()
-        };
+        let mut account = account_base();
         account.rules_text = Some("hello".into());
         cfg.accounts = vec![account];
         assert_eq!(
@@ -617,6 +742,121 @@ mod config_tests {
         assert!(cfg.validate().is_ok());
         cfg.accounts[0].timezone = Some("../etc".into());
         assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn account_validate_messages_match_binary() {
+        // Every expected string below is byte-for-byte from the contiguous
+        // message block at .rodata 0x760ae; order matches the binary.
+        let mut cfg = base();
+        cfg.accounts = vec![account_base()];
+        assert!(cfg.validate().is_ok());
+
+        let mut c = cfg.clone();
+        c.accounts[0].agy_home = "relative/home".into();
+        assert_eq!(
+            c.validate().unwrap_err(),
+            "agy_home and work_dir must be absolute paths"
+        );
+
+        let mut c = cfg.clone();
+        c.accounts[0].session_idle_ttl_secs = Some(5);
+        assert_eq!(
+            c.validate().unwrap_err(),
+            "session_idle_ttl_secs must be 0 (never reap) or within 10..=86400"
+        );
+        c.accounts[0].session_idle_ttl_secs = Some(0);
+        assert!(c.validate().is_ok());
+
+        let mut c = cfg.clone();
+        c.accounts[0].bridge_so = Some("rel/so".into());
+        assert_eq!(c.validate().unwrap_err(), "bridge_so must be an absolute path");
+
+        let mut c = cfg.clone();
+        c.accounts[0].netns = "bad/ns".into();
+        assert_eq!(c.validate().unwrap_err(), "invalid_netns");
+        c.accounts[0].netns = "netns://kin-egress".into();
+        assert!(c.validate().is_ok());
+
+        let mut c = cfg.clone();
+        c.accounts[0].vm_id = "  spaced  ".into();
+        assert_eq!(c.validate().unwrap_err(), "invalid_vm_id");
+
+        let mut c = cfg.clone();
+        c.accounts[0].license_dir = Some("rel/lic".into());
+        assert_eq!(
+            c.validate().unwrap_err(),
+            "account license_dir must be an absolute path"
+        );
+
+        let mut c = cfg.clone();
+        c.accounts[0].netns_transparent_egress = true;
+        assert_eq!(
+            c.validate().unwrap_err(),
+            "netns_transparent_egress requires pinned 64-hex proxy_sha256"
+        );
+
+        let mut c = cfg.clone();
+        c.accounts[0].netns_transparent_egress = true;
+        c.accounts[0].proxy_sha256 = "A".repeat(64);
+        assert_eq!(
+            c.validate().unwrap_err(),
+            "proxy_sha256 must be lowercase 64-character hex"
+        );
+
+        let mut c = cfg.clone();
+        c.accounts[0].proxy_sha256 = "a".repeat(64);
+        c.accounts[0].proxy_url = "socks5://127.0.0.1:1080".into();
+        assert_eq!(
+            c.validate().unwrap_err(),
+            "configured proxy_sha256 does not match proxy_url digest"
+        );
+
+        let mut c = cfg.clone();
+        c.accounts[0].run_dir = "rel/run".into();
+        assert_eq!(c.validate().unwrap_err(), "account run_dir must be an absolute path");
+
+        let mut c = cfg.clone();
+        c.accounts[0].min_warm_slots = Some(9);
+        c.accounts[0].max_concurrency = Some(2);
+        assert_eq!(c.validate().unwrap_err(), "invalid_warm_slots");
+
+        let mut c = cfg.clone();
+        c.accounts[0].proxy_id = "-bad".into();
+        assert_eq!(
+            c.validate().unwrap_err(),
+            "proxy_id must match [A-Za-z0-9][A-Za-z0-9._-]{0,63}"
+        );
+
+        let mut c = cfg.clone();
+        c.accounts[0].env_id = "bad env".into();
+        assert_eq!(c.validate().unwrap_err(), "invalid_env_id");
+
+        let mut c = cfg.clone();
+        c.accounts[0].account_id = String::new();
+        assert_eq!(
+            c.validate().unwrap_err(),
+            "account_id must match [A-Za-z0-9][A-Za-z0-9._-]{0,63}"
+        );
+    }
+
+    #[test]
+    fn global_validate_messages_match_binary() {
+        let mut cfg = base();
+        cfg.accounts = vec![account_base()];
+        assert!(cfg.validate().is_ok());
+
+        let mut c = cfg.clone();
+        c.shm_path = "rel/shm".into();
+        assert_eq!(c.validate().unwrap_err(), "shared-memory path must be absolute");
+
+        let mut c = cfg.clone();
+        c.bridge_so = Some("rel/so".into());
+        assert_eq!(c.validate().unwrap_err(), "optional file paths must be absolute");
+
+        let mut c = cfg.clone();
+        c.mcp_config_path = Some("rel/mcp.json".into());
+        assert_eq!(c.validate().unwrap_err(), "optional file paths must be absolute");
     }
 
     #[test]
