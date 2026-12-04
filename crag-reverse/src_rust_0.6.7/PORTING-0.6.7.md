@@ -398,7 +398,7 @@ to all 20, in binary order. New helpers: `valid_netns_name`,
 ## Verification
 
 - `cargo check --offline` on `rustc 1.100.0`: passes.
-- `cargo test --lib`: 43 passed (obfuscate, config validation, protocol
+- `cargo test --lib`: 45 passed (obfuscate, config validation, protocol
   shapes/images, ACP client/rotation/lifecycle/reactor/update mapping/turn/
   stream, MCP defer-ack/LRU, SHM chunks/strict read/kind gate, bridge
   envelope decode, agent rules, identity env).

@@ -37,7 +37,7 @@ RetDec + 0.5.x baseline as cross-checks.
 
 ## Current state
 
-- Compiles and passes **43 lib tests** (`cargo test --offline --lib`).
+- Compiles and passes **45 lib tests** (`cargo test --offline --lib`).
 - Not yet a faithful full kernel: bridge/pool paths are from the 0.5.x
   baseline; 0.6.7 additions are ported at the module/API level and validated
   by unit tests + live smoke.
@@ -157,21 +157,41 @@ them into the ACP home did not refresh in headless mode.
    globals were `shm_path`, `acp_mode` (a **bool**, from `FUN_002f36d0`) and
    `strategy` (`balanced|fill|round_robin`). Guard test
    `config_matches_binary_arity` pins 48/31.
-2. **Authenticated ACP turn**: obtain a fresh OAuth token (or a Gemini
+2. ~~**`validate` message set and order**~~ — **done**, see
+   `PORTING-0.6.7.md` increment 19. Both message sets are single contiguous
+   `.rodata` runs, so membership and order are unambiguous:
+   `Config::validate` at `0x6fe7d` (27 messages), `ConfigAccount::validate` at
+   `0x760ae` (20 checks, code+detail pairs). Three old bugs fixed:
+   `external_api_token` is checked **after** `run_dir must be an owned 0700
+   directory` (so `check_run_dir` runs mid-function); there is **no**
+   `shm_path must be absolute` message (only `shared-memory path must be
+   absolute` at `0x72019`, a ring error); and the trailing rule is
+   `optional file paths must be absolute` over `bridge_so` /
+   `mcp_config_path` / `agy_bin`. Account validation grew 5 → 20 checks.
+   Tests: 45 passed, with byte-for-byte assertions on every message.
+3. **`Config::Default` value audit** — field *count* now matches the binary,
+   but the default *values* have not been individually reconciled. Note
+   `45000` (`default_acp_startup()`) occurs **zero times** in the entire
+   binary, so that constant is still a guess; the only plausible trace of a
+   1800-second TTL is a single `u64` at `0x2696e5`, and `manifest.json`'s
+   `limits` block (`max_live_acp_sessions_per_account: 32`,
+   `session_idle_ttl_secs: 1800`, `acp_worker_base_rss_mib: 250`,
+   `acp_per_session_rss_mib: 16`) is the best available cross-check.
+4. **Authenticated ACP turn**: obtain a fresh OAuth token (or a Gemini
    account credential) and confirm the text path/update field names against
    real `session/update` output. Adjust `classify_update` if the wire differs.
-3. **Real license gate check**: issue a v2 entitlement with `legacy_until` and
+5. **Real license gate check**: issue a v2 entitlement with `legacy_until` and
    verify `license_format_superseded` vs accepted; keep the bypass returning
    `bound`.
-4. **identity_env bwrap mounts**: destination mapping for `dmi/id` (likely
+6. **identity_env bwrap mounts**: destination mapping for `dmi/id` (likely
    `/sys/class/dmi/id`) is inferred; verify against `agy`/bwrap expectations.
-5. **Malformed v3 envelopes**: surface `missing tool name in ring envelope`,
+7. **Malformed v3 envelopes**: surface `missing tool name in ring envelope`,
    non-UTF8 payload variants, chunk overlap/digest errors (currently generic
    meta decode).
-6. **Bridge/pool regression**: if a native handshake is available, run a
+8. **Bridge/pool regression**: if a native handshake is available, run a
    non-ACP turn through the 0.5.x bridge path to ensure the strict SHM changes
    didn’t regress it.
-7. **186 failed decompiles**: none appear in `targets.tsv`; only investigate
+9. **186 failed decompiles**: none appear in `targets.tsv`; only investigate
    if a specific serde type is needed.
 
 ## Git hygiene
