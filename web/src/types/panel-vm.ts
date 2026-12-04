@@ -404,6 +404,7 @@ export type Vm = {
   slot_code?: string | null
   slot_seq?: number | null
   gemini?: GeminiEnvironment
+  linkedGeminiEnvironment?: GeminiEnvironment
   name?: string
   owner_user_id?: string | null
   supplier?: SupplierTag | null
@@ -590,6 +591,7 @@ export type Vm = {
   os_kernel?: string | null
   /** docker | kvm。缺省按 docker 展示。 */
   runtime_type?: RuntimeType | null
+  managed?: boolean
   magpie_slot?: string | null
   magpie_backend?: 'claude' | 'agy-cli' | string | null
   magpie_provider?: 'claude' | 'agy-cli' | string | null

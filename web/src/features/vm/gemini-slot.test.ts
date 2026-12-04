@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { isGeminiVm } from '@/lib/vm-kind'
 import type { GeminiEnvironment } from '@/features/import/gemini-environments'
-import { geminiQuotaWindows, geminiSlot } from './gemini-slot'
+import { geminiQuotaWindows, geminiSlot, slotsWithGeminiEnvironments } from './gemini-slot'
 
 const now = '2026-11-29T12:00:00Z'
 const future = '2026-11-30T12:00:00Z'
@@ -44,6 +45,59 @@ function environment(): GeminiEnvironment {
     },
   }
 }
+
+describe('managed Magpie rows in the slot list', () => {
+  it.each(['agy-cli', 'claude'] as const)(
+    'keeps one VM row for a linked %s environment with a different ID',
+    (backend) => {
+      const vm = {
+        id: 'vm-01',
+        kernel: 'magpie',
+        managed: true,
+        magpie_slot: 'slot-01',
+        status: 'running',
+      }
+      const linked = {
+        ...environment(),
+        inference_backend: backend,
+        magpie_slot_id: vm.magpie_slot,
+      }
+      const rows = slotsWithGeminiEnvironments([vm], {
+        available: true,
+        environments: [linked],
+      })
+      expect(rows).toEqual([
+        { ...vm, magpie_provider: backend, linkedGeminiEnvironment: linked },
+      ])
+      expect(isGeminiVm(rows[0])).toBe(backend === 'agy-cli')
+    }
+  )
+
+  it('keeps native, external, and unmatched environments visible', () => {
+    const managed = {
+      id: 'managed-01',
+      name: 'Same name',
+      kernel: 'magpie',
+      managed: true,
+      magpie_provider: 'agy-cli',
+    }
+    const external = { id: 'external-01', kernel: 'magpie', managed: false }
+    const vms = [managed, external]
+    const environments: GeminiEnvironment[] = [
+      { ...environment(), id: 'native', name: managed.name, inference_backend: 'native' },
+      { ...environment(), id: 'external', inference_backend: 'agy-cli', magpie_slot_id: external.id },
+      { ...environment(), id: 'missing', inference_backend: 'agy-cli', magpie_slot_id: 'missing-01' },
+      { ...environment(), id: 'mismatch', inference_backend: 'claude', magpie_slot_id: managed.id },
+    ]
+    const rows = slotsWithGeminiEnvironments(vms, { available: true, environments })
+    expect(rows.map((row) => row.id)).toEqual([
+      ...vms.map((vm) => vm.id),
+      ...environments.map((env) => env.id),
+    ])
+    expect(slotsWithGeminiEnvironments(vms)).toBe(vms)
+    expect(isGeminiVm(managed)).toBe(true)
+  })
+})
 
 describe('Gemini quota window freshness', () => {
   beforeEach(() => vi.useFakeTimers({ now: new Date(now) }))

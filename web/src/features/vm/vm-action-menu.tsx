@@ -41,6 +41,7 @@ import {
 } from '@/features/import/gemini-operations'
 import { isActiveVmPointer } from '@/features/vm/active-vm'
 import { restrictionTitle } from '@/features/vm/clear-restriction'
+import { geminiSlot } from '@/features/vm/gemini-slot'
 import { useVmActions } from '@/features/vm/vm-actions-context'
 import { canReclaimVm } from '@/features/vm/vm-owner'
 import { VmPackageDialog } from '@/features/vm/vm-package-dialog'
@@ -93,6 +94,7 @@ export function VmActionMenu({
       : '当前没有冷却或熔断')
   const admin = me.data?.role === 'admin'
   const perms = useVmPerms()
+  const linkedEnvironment = vm.linkedGeminiEnvironment
   if (vm.gemini) {
     const env = vm.gemini
     const canUsage =
@@ -263,7 +265,15 @@ export function VmActionMenu({
             <BarChart3 className='text-[color:var(--tier-pro-solid)]' />
             查看统计
           </DropdownMenuItem>
-          {perms.credential ? (
+          {admin && linkedEnvironment ? (
+            <DropdownMenuItem
+              onSelect={() => actions.openDetail(geminiSlot(linkedEnvironment))}
+            >
+              <SlidersHorizontal />
+              关联 Gemini 环境
+            </DropdownMenuItem>
+          ) : null}
+          {perms.credential && !linkedEnvironment ? (
             <>
               <DropdownMenuItem onSelect={() => actions.openReauth(vm)}>
                 <Link2 />

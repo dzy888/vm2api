@@ -65,7 +65,7 @@ import {
   type VmDeleteResult,
 } from '@/features/vm/delete-vm'
 import { FleetPulse } from '@/features/vm/fleet-pulse'
-import { geminiSlot } from '@/features/vm/gemini-slot'
+import { slotsWithGeminiEnvironments } from '@/features/vm/gemini-slot'
 import { VmListSkeleton } from '@/features/vm/list-skeleton'
 import { vmsListQueryOptions } from '@/features/vm/queries'
 import { usePoolSeatStream } from '@/features/vm/use-pool-seat-stream'
@@ -427,14 +427,11 @@ export function VmListPage() {
   const poolsByNode = buildNodePoolsIndex(
     isAdmin ? schedulerPools.data : undefined
   )
-  const rawSlots = geminiInventory?.available
-    ? [
-        ...vms,
-        ...geminiInventory.environments.map((environment) =>
-          geminiSlot(environment, geminiInventory, proxies.data?.proxies)
-        ),
-      ]
-    : vms
+  const rawSlots = slotsWithGeminiEnvironments(
+    vms,
+    geminiInventory,
+    proxies.data?.proxies
+  )
   const slots = poolsByNode.size
     ? rawSlots.map((slot) => {
         const pools = poolsByNode.get(slot.id)

@@ -249,6 +249,7 @@ export type GeminiEnvironment = GeminiPanelEvidence & {
   proxy_ready?: boolean
   auth_method: 'oauth' | 'api_key'
   inference_backend?: 'native' | 'agy-cli' | 'claude'
+  magpie_slot_id?: string | null
   magpie_model?: string | null
   oauth_imported?: boolean
   kernel_version: string | null

@@ -136,6 +136,52 @@ export function geminiQuotaWindows(environment: GeminiEnvironment): {
   }
 }
 
+export function slotsWithGeminiEnvironments(
+  vms: Vm[],
+  inventory?: GeminiInventory,
+  proxies?: VmProxySnap[]
+): Vm[] {
+  if (!inventory?.available) return vms
+
+  const managedSlots = new Map(
+    vms
+      .filter((vm) => vm.managed && vm.kernel === 'magpie')
+      .map((vm) => [vm.magpie_slot || vm.id, vm])
+  )
+  const linkedEnvironments = new Map<
+    string,
+    { environment: GeminiEnvironment; backend: 'agy-cli' | 'claude' }
+  >()
+  const standaloneSlots: Vm[] = []
+  for (const environment of inventory.environments) {
+    const backend = environment.inference_backend
+    const managedSlot = managedSlots.get(environment.magpie_slot_id || '')
+    const provider = managedSlot?.magpie_provider || managedSlot?.magpie_backend
+    if (
+      managedSlot &&
+      (backend === 'agy-cli' || backend === 'claude') &&
+      (!provider || provider === backend) &&
+      !linkedEnvironments.has(managedSlot.id)
+    ) {
+      linkedEnvironments.set(managedSlot.id, { environment, backend })
+    } else {
+      standaloneSlots.push(geminiSlot(environment, inventory, proxies))
+    }
+  }
+
+  // Keep the VM identity and actions. Older VM list responses omit the provider.
+  const vmRows = vms.map((vm) => {
+    const linked = linkedEnvironments.get(vm.id)
+    if (!linked) return vm
+    return {
+      ...vm,
+      magpie_provider: vm.magpie_provider || vm.magpie_backend || linked.backend,
+      linkedGeminiEnvironment: linked.environment,
+    }
+  })
+  return [...vmRows, ...standaloneSlots]
+}
+
 export function geminiSlot(
   environment: GeminiEnvironment,
   inventory?: GeminiInventory,

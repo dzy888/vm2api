@@ -2677,6 +2677,7 @@ function enrichVm(v, accountQuota, active, extras = {}) {
     runtime_type: runtimeKind(v),
     managed: managedMagpie,
     magpie_slot: v.magpie_slot || null,
+    magpie_provider: magpieRuntime ? v.magpie_provider || v.magpie_backend || null : null,
     magpie_account: v.magpie_account || null,
     magpie_model: v.magpie_model || null,
     magpie_models: Array.isArray(v.magpie_models) ? v.magpie_models : null,

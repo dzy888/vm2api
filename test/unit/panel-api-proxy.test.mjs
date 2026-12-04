@@ -33,6 +33,24 @@ function writeVm(project, rec) {
   fs.writeFileSync(path.join(dir, `${rec.id}.json`), JSON.stringify(rec, null, 2))
 }
 
+test('VM list exposes the provider of a managed Magpie slot', async (t) => {
+  const project = tmpDir()
+  t.after(() => fs.rmSync(project, { recursive: true, force: true }))
+  writeVm(project, {
+    id: 'gemini-1',
+    status: 'stopped',
+    kernel: 'magpie',
+    managed: true,
+    magpie_slot: 'gemini-1',
+    magpie_backend: 'agy-cli',
+  })
+  const cfg = { paths: { project }, rewrite: { enabled: false }, base_url: 'http://127.0.0.1' }
+  const listed = await buildVmList({ cfg, accountQuota: fakeQuota() })
+  const vm = listed.data.items.find((item) => item.id === 'gemini-1')
+  assert.equal(vm.managed, true)
+  assert.equal(vm.magpie_provider, 'agy-cli')
+})
+
 test('admin vm list and detail carry tenant owner and origin', async () => {
   const project = tmpDir()
   fs.mkdirSync(path.join(project, 'data'), { recursive: true })

@@ -31,6 +31,7 @@ import {
 } from '@/features/import/gemini-operations'
 import { dashboardQueryOptions } from '@/features/overview/queries'
 import { clearVmRestriction } from '@/features/vm/clear-restriction'
+import { geminiSlot } from '@/features/vm/gemini-slot'
 import { vmQueryOptions, vmsListQueryOptions } from '@/features/vm/queries'
 import {
   SchedulableSwitch,
@@ -299,9 +300,15 @@ export function VmActionsProvider({
     ]
   )
 
-  const liveGeminiTarget = geminiTarget
-    ? (byId(geminiTarget.vm.id) ?? geminiTarget.vm)
-    : null
+  let liveGeminiTarget = null
+  if (geminiTarget) {
+    const id = geminiTarget.vm.id
+    const row = byId(id)
+    const linked = slots?.find(
+      (vm) => vm.linkedGeminiEnvironment?.id === id
+    )?.linkedGeminiEnvironment
+    liveGeminiTarget = row?.gemini ? row : linked ? geminiSlot(linked) : geminiTarget.vm
+  }
 
   return (
     <VmActionsContext.Provider value={actions}>
@@ -370,7 +377,7 @@ export function VmActionsProvider({
       {statsOpened ? (
         <Suspense fallback={null}>
           <VmStatsDialog
-            vm={byId(statsId)}
+            vm={statsId && liveGeminiTarget?.id === statsId ? liveGeminiTarget : byId(statsId)}
             accounts={accounts}
             onOpenChange={(open) => !open && setStatsId(null)}
           />
