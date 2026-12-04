@@ -159,7 +159,7 @@
 
 ### 5.5 调度器 `scheduler.mjs`
 
-- Claude Code 槽从 VM 列表的“创建 Magpie 槽”入口登记；Gemini 环境在新建表单选择 `Magpie / agy CLI` 或 `Magpie / Claude Code` 并指定模型。Gemini 环境 ID 必须作为 Magpie kernel manifest 的 slot ID，backend/model 也要一致，再开启调度。
+- 从「内核 → 管理 Magpie 槽」登记和同步外部槽。在槽位列表点「创建」，选择 Claude 或 Gemini 平台及对应的 Magpie 内核，即可新建托管槽。同步外部槽时，manifest 的 slot ID 必须与对应 Gemini 环境 ID 一致，backend 和 model 也要匹配，再开启调度。
 
 - 保持 Magpie 槽位不要求 Google 授权/代理，且跨槽位故障转移：
   `magpie_slot_unavailable`、`magpie_slot_key_unavailable`、`magpie_queue_full`、`magpie_queue_timeout`、`magpie_account_resting`、`magpie_unavailable` 进入 `FAILOVER_ERRORS`。

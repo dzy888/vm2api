@@ -18,9 +18,6 @@ const baseDraft = {
   isAdmin: true,
   engine: 'cli-node',
   setEngine: () => {},
-  magpieBackend: 'claude',
-  setMagpieBackend: () => {},
-  magpieValid: true,
   name: '',
   setName: () => {},
   platform: 'anthropic',
@@ -75,15 +72,17 @@ const requestInput = {
   memory: '1g',
   vcpus: 2,
   diskGb: 20,
-  magpieBackend: 'claude' as const,
 }
 
 describe('unified Magpie create form', () => {
-  it('renders the standard form by default and adds only backend for Magpie', () => {
+  it('offers three platforms and shows only the selected platform’s inference kernels', () => {
     const standard = renderToStaticMarkup(
       <CreateVmForm draft={baseDraft as never} variant='dialog' />
     )
     expect(standard).toContain('aria-label="推理内核"')
+    expect(standard).toContain('value="anthropic"')
+    expect(standard).toContain('value="openai"')
+    expect(standard).toContain('value="gemini"')
     expect(standard).not.toContain('id="magpie-backend"')
     expect(standard).not.toContain('id="magpie-account"')
     expect(standard).toContain('形态')
@@ -98,10 +97,31 @@ describe('unified Magpie create form', () => {
         variant='dialog'
       />
     )
-    expect(magpie).toContain('id="magpie-backend"')
+    expect(magpie).toContain('Magpie + Claude')
+    expect(magpie).not.toContain('Magpie + Gemini')
+    expect(magpie).not.toContain('id="magpie-backend"')
     expect(magpie).not.toContain('id="magpie-account"')
     expect(magpie).not.toContain('magpie-model')
     expect(magpie).not.toContain('magpie-concurrency')
+
+    const gemini = renderToStaticMarkup(
+      <CreateVmForm
+        draft={{ ...baseDraft, platform: 'gemini', engine: 'magpie' } as never}
+        variant='dialog'
+      />
+    )
+    expect(gemini).toContain('Magpie + Gemini')
+    expect(gemini).not.toContain('Magpie + Claude')
+    expect(gemini).not.toContain('id="magpie-backend"')
+
+    const gpt = renderToStaticMarkup(
+      <CreateVmForm
+        draft={{ ...baseDraft, platform: 'openai', engine: 'codex' } as never}
+        variant='dialog'
+      />
+    )
+    expect(gpt).toContain('value="codex"')
+    expect(gpt).not.toContain('value="magpie"')
 
     const nonAdmin = renderToStaticMarkup(
       <CreateVmForm
@@ -133,7 +153,7 @@ describe('unified Magpie create form', () => {
 
     const gemini = buildCreateVmRequest({
       ...requestInput,
-      magpieBackend: 'agy-cli',
+      platform: 'gemini',
     })
     expect(gemini).toMatchObject({
       magpie_backend: 'agy-cli',
@@ -143,12 +163,20 @@ describe('unified Magpie create form', () => {
 
     const customModel = buildCreateVmRequest({
       ...requestInput,
-      magpieBackend: 'agy-cli',
+      platform: 'gemini',
       magpieModel: 'agy-cli/gemini-2.5-pro',
     })
     expect(customModel).toMatchObject({
       magpie_model: 'agy-cli/gemini-2.5-pro',
     })
+
+    const gpt = buildCreateVmRequest({
+      ...requestInput,
+      platform: 'openai',
+      engine: 'codex',
+    })
+    expect(gpt).toMatchObject({ platform: 'openai', family: 'codex' })
+    expect(gpt).not.toHaveProperty('magpie_backend')
   })
 
   it('keeps explicit exit selection and shared machine settings in the request', () => {

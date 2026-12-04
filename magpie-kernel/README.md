@@ -183,7 +183,7 @@ Prometheus alert rules, scrape guidance and a Grafana dashboard are in `deploy/m
 
 ### Register Claude Code slots in vm2api
 
-After the Magpie instances and adapter are running, use the administrator VM list's **创建 Magpie 槽** action to register or synchronize the Claude slots. It edits the full slot set for one kernel socket and rejects duplicate accounts across kernels by default. The same operation is available through `POST /api/panel/vms/magpie-slots` for automation. The API accepts this shape:
+After the Magpie instances and adapter are running, open **内核** → **管理 Magpie 槽** → **旧版托管清单同步（兼容）** as an administrator to register or synchronize external Claude slots. This edits the full slot set for one kernel socket and rejects duplicate accounts across kernels by default. The same operation is available through `POST /api/panel/vms/magpie-slots` for automation. The API accepts this shape:
 
 For a Gemini host environment, choose **Magpie / agy CLI** or **Magpie / Claude Code** in the Gemini environment creation form and set its Magpie model. The generated Gemini environment ID is the kernel slot ID, so add that exact ID with the same backend and model to the Magpie kernel manifest before enabling scheduler traffic. Gemini environments remain managed by the Gemini host; they are not VM slot records.
 

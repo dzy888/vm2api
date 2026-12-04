@@ -10,7 +10,6 @@ import {
   Hash,
   LayoutGrid,
   List,
-  Network,
   Palette,
 } from 'lucide-react'
 import { toast } from 'sonner'
@@ -68,8 +67,6 @@ import {
 import { FleetPulse } from '@/features/vm/fleet-pulse'
 import { geminiSlot } from '@/features/vm/gemini-slot'
 import { VmListSkeleton } from '@/features/vm/list-skeleton'
-import { MagpieSlotsDialog } from '@/features/vm/magpie-slots-dialog'
-import type { MagpieBackend } from '@/features/vm/magpie-slots-contract'
 import { vmsListQueryOptions } from '@/features/vm/queries'
 import { usePoolSeatStream } from '@/features/vm/use-pool-seat-stream'
 import { VmActionsProvider } from '@/features/vm/vm-actions-provider'
@@ -341,9 +338,6 @@ export function VmListPage() {
   const [forceDelete, setForceDelete] = useState(false)
   const nodeGone = useNodeGone(deleteTarget)
   const [createOpen, setCreateOpen] = useState(false)
-  const [magpieOpen, setMagpieOpen] = useState(false)
-  const [createMagpieOpen, setCreateMagpieOpen] = useState(false)
-  const [createMagpieBackend, setCreateMagpieBackend] = useState<MagpieBackend | undefined>()
   const [batchMode, setBatchMode] = useState(false)
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set())
   const [selectAnchor, setSelectAnchor] = useState<string | null>(null)
@@ -557,18 +551,6 @@ export function VmListPage() {
           <Link to='/import' search={{ tab: 'gemini' }}>
             导入 Gemini
           </Link>
-        </Button>
-      ) : null}
-      {isAdmin ? (
-        <Button
-          size={isOpsTheme ? 'sm' : 'default'}
-          variant='outline'
-          onClick={() => {
-            setCreateMagpieOpen(true)
-            setCreateOpen(true)
-          }}
-        >
-          <Network /> 创建 Magpie 槽
         </Button>
       ) : null}
       {isAdmin && kind !== 'gemini' && geminiNeedsMaintenance ? (
@@ -1109,29 +1091,8 @@ export function VmListPage() {
       />
       <CreateVmDialog
         open={createOpen}
-        startWithMagpie={createMagpieOpen}
-        initialMagpieBackend={createMagpieBackend}
-        onOpenChange={(open) => {
-          setCreateOpen(open)
-          if (!open) {
-            setCreateMagpieOpen(false)
-            setCreateMagpieBackend(undefined)
-          }
-        }}
-        onUseMagpie={() => {
-          setCreateOpen(false)
-          setMagpieOpen(true)
-        }}
-      />
-      <MagpieSlotsDialog
-        open={magpieOpen}
-        onOpenChange={setMagpieOpen}
-        onCreateSlot={(backend) => {
-          setCreateMagpieBackend(backend)
-          setMagpieOpen(false)
-          setCreateMagpieOpen(true)
-          setCreateOpen(true)
-        }}
+        initialPlatform={isAdmin && kind === 'gemini' ? 'gemini' : undefined}
+        onOpenChange={setCreateOpen}
       />
     </>
   )

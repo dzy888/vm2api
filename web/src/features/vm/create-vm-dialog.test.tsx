@@ -26,7 +26,7 @@ vi.mock('@/features/vm/create-vm-form', async () => {
       draft,
       variant,
     }: {
-      draft: { engine: string; backend?: string }
+      draft: { engine: string; platform?: string }
       variant: string
     }) =>
       React.createElement(
@@ -34,7 +34,7 @@ vi.mock('@/features/vm/create-vm-form', async () => {
         {
           'data-testid': 'unified-create-form',
           'data-engine': draft.engine,
-          'data-backend': draft.backend,
+          'data-platform': draft.platform,
           'data-variant': variant,
         },
         '官方创建表单'
@@ -42,17 +42,13 @@ vi.mock('@/features/vm/create-vm-form', async () => {
   }
 })
 
-vi.mock('@/features/vm/vm-perms', () => ({
-  useVmPerms: () => ({ admin: true }),
-}))
-
 describe('CreateVmDialog', () => {
   beforeEach(() => {
     useDraftMock.mockReset()
     useDraftMock.mockImplementation(
-      (options: { initialEngine: string; initialMagpieBackend?: string }) => ({
+      (options: { initialEngine: string; initialPlatform?: string }) => ({
         engine: options.initialEngine,
-        backend: options.initialMagpieBackend,
+        platform: options.initialPlatform,
       })
     )
   })
@@ -78,20 +74,21 @@ describe('CreateVmDialog', () => {
     expect(magpie).toContain('创建槽位')
     expect(magpie).toContain('data-engine="magpie"')
     expect(magpie).toContain('data-testid="unified-create-form"')
+    expect(magpie).not.toContain('管理 Magpie')
     expect(magpie).not.toContain('创建普通槽位')
     expect(magpie).not.toContain('创建 Magpie 槽位')
   })
 
-  it('passes the selected Magpie backend into a fresh form draft', () => {
+  it('presets the Gemini platform when opened from Magpie management', () => {
     const markup = renderToStaticMarkup(
       createElement(CreateVmDialog, {
         open: true,
         onOpenChange: () => {},
         startWithMagpie: true,
-        initialMagpieBackend: 'agy-cli',
+        initialPlatform: 'gemini',
       })
     )
     expect(markup).toContain('data-engine="magpie"')
-    expect(markup).toContain('data-backend="agy-cli"')
+    expect(markup).toContain('data-platform="gemini"')
   })
 })

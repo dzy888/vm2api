@@ -36,9 +36,10 @@ export function isCodexVm(vm: Vm | undefined): boolean {
 }
 
 export function isGeminiVm(vm: Vm | undefined): boolean {
-  if (vm?.gemini) return true
+  if (!vm) return false
+  if (vm.gemini) return true
   if (
-    String(vm?.kernel || '')
+    String(vm.kernel || '')
       .trim()
       .toLowerCase() !== 'magpie'
   )

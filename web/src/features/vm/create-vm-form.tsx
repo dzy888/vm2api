@@ -66,10 +66,7 @@ import {
   type KvmAvailability,
   type VmMemoryOption,
 } from '@/features/vm/machine-spec'
-import {
-  MAGPIE_DEFAULT_MODELS,
-  type MagpieBackend,
-} from '@/features/vm/magpie-slots-contract'
+import { MAGPIE_DEFAULT_MODELS } from '@/features/vm/magpie-slots-contract'
 import { preflightChecksFromError } from '@/features/vm/placement'
 import {
   PlacementField,
@@ -85,10 +82,10 @@ import {
 /** 「之后」的 5 档，对齐 index.html `createVmFromPage()` 的派生逻辑。 */
 export type CreateVmAfter = 'idle' | 'start' | 'proxy' | 'active' | 'full'
 
-type Platform = 'anthropic' | 'openai'
+export type CreateVmPlatform = 'anthropic' | 'openai' | 'gemini'
 
 type CreateVmDataplane = 'wrap' | 'crag'
-export type InferenceKernel = 'cli-node' | 'crag' | 'magpie'
+export type InferenceKernel = 'cli-node' | 'crag' | 'magpie' | 'codex'
 
 export const CREATE_VM_ENDPOINT = '/api/panel/vms/create'
 
@@ -98,6 +95,12 @@ const DATAPLANE_LABEL: Record<CreateVmDataplane, string> = {
 }
 
 const CRAG_UNSUPPORTED = '此机器不支持 CRAG，只安装标准内核'
+const CRAG_OS_PLATFORM_REASON = 'CRAG Debian 13 仅支持 Claude / CRAG 槽位'
+const MAGPIE_LOCAL_ONLY = '托管 Magpie 目前仅支持本机节点'
+
+function magpieKernelLabel(platform: CreateVmPlatform) {
+  return platform === 'gemini' ? 'Magpie + Gemini' : 'Magpie + Claude'
+}
 
 function cragDisabledReason(
   placement: Placement,
@@ -162,12 +165,9 @@ export interface CreateVmDraft {
   isAdmin: boolean
   engine: InferenceKernel
   setEngine: (next: InferenceKernel) => void
-  magpieBackend: MagpieBackend
-  setMagpieBackend: (next: MagpieBackend) => void
-  magpieValid: boolean
   pinnedAfter?: CreateVmAfter
-  platform: Platform
-  setPlatform: (next: Platform) => void
+  platform: CreateVmPlatform
+  setPlatform: (next: CreateVmPlatform) => void
   dataplane: CreateVmDataplane
   setDataplane: (next: CreateVmDataplane) => void
   cragDisabledReason: string | null
@@ -215,14 +215,14 @@ export interface CreateVmDraft {
  */
 export function resolveCreateVmDefaults(input: {
   vmCfg: VmRoutingConfig
-  platformOverride: Platform | null
+  platformOverride: CreateVmPlatform | null
   dataplaneOverride: CreateVmDataplane | null
   kernelOverride: string | null
   regionOverride: string | null
   localeOverride: string | null
   cragDisabledReason: string | null
 }): {
-  platform: Platform
+  platform: CreateVmPlatform
   kernel: string
   dataplane: CreateVmDataplane
   region: string
@@ -232,8 +232,8 @@ export function resolveCreateVmDefaults(input: {
 } {
   const platform = input.platformOverride ?? input.vmCfg.default_platform
   const cragOsDisabledReason =
-    platform === 'openai'
-      ? 'CRAG Debian 13 仅支持 Claude / CRAG 槽位'
+    platform !== 'anthropic'
+      ? CRAG_OS_PLATFORM_REASON
       : input.cragDisabledReason
   const preferredKernel = input.kernelOverride ?? input.vmCfg.default_kernel
   const kernel =
@@ -273,7 +273,7 @@ export function useCreateVmDraft({
   onCreated,
   nodeId,
   initialEngine,
-  initialMagpieBackend,
+  initialPlatform,
 }: {
   pinnedAfter?: CreateVmAfter
   onCreated?: (id: string) => void
@@ -281,18 +281,16 @@ export function useCreateVmDraft({
   nodeId?: string
   /** 槽位管理页可以预选 Magpie，表单结构仍与普通创建相同。 */
   initialEngine?: InferenceKernel
-  initialMagpieBackend?: MagpieBackend
+  initialPlatform?: CreateVmPlatform
 } = {}): CreateVmDraft {
   const qc = useQueryClient()
-  const [platformOverride, setPlatformOverride] = useState<Platform | null>(
-    null
-  )
+  const [platformOverride, setPlatformOverride] =
+    useState<CreateVmPlatform | null>(initialPlatform ?? null)
   const [dataplaneOverride, setDataplaneOverride] =
     useState<CreateVmDataplane | null>(null)
   const [engineState, setEngineState] = useState<InferenceKernel>(
     initialEngine ?? 'cli-node'
   )
-  const [magpieBackend, setMagpieBackend] = useState<MagpieBackend>(initialMagpieBackend ?? 'claude')
   const [kernelOverride, setKernelOverride] = useState<string | null>(null)
   const [name, setName] = useState('')
   const [after, setAfter] = useState<string>(pinnedAfter || 'start')
@@ -312,17 +310,17 @@ export function useCreateVmDraft({
   const platform =
     platformOverride ??
     (initialEngine === 'magpie' ? 'anthropic' : vmCfg.default_platform)
+  const usesMagpie =
+    platform === 'gemini' ||
+    (isAdmin && platform === 'anthropic' && engineState === 'magpie')
   const preferredRuntime =
-    runtimeOverride ??
-    (isAdmin && platform === 'anthropic' && engineState === 'magpie'
-      ? 'docker'
-      : vmCfg.default_runtime)
+    runtimeOverride ?? (usesMagpie ? 'docker' : vmCfg.default_runtime)
   const memory = memoryOverride ?? vmCfg.memory
   const vcpus = vcpusOverride ?? vmCfg.vcpus
   const diskGb = diskOverride ?? vmCfg.disk_gb
   const rawPreferredKernel = kernelOverride ?? vmCfg.default_kernel
   const placementKernel =
-    platform === 'openai' && isCragDebian13Kernel(rawPreferredKernel)
+    platform !== 'anthropic' && isCragDebian13Kernel(rawPreferredKernel)
       ? KERNELS[0].id
       : rawPreferredKernel
 
@@ -335,7 +333,7 @@ export function useCreateVmDraft({
   )
   const resolved = resolveCreateVmDefaults({
     vmCfg,
-    platformOverride,
+    platformOverride: platform,
     dataplaneOverride,
     kernelOverride,
     regionOverride,
@@ -389,17 +387,14 @@ export function useCreateVmDraft({
   const exit = useCreateExit(placement.nodeId)
   const wantsExit = after !== 'idle'
   const [desktop, setDesktop] = useState(false)
-  const engine: InferenceKernel =
-    isAdmin && platform === 'anthropic'
-      ? engineState === 'magpie'
-        ? 'magpie'
-        : dataplane === 'crag'
-          ? 'crag'
-          : 'cli-node'
-      : 'cli-node'
-  const magpieValid =
-    engine !== 'magpie' ||
-    (['claude', 'agy-cli'].includes(magpieBackend) && !placement.nodeId)
+  const engine: InferenceKernel = usesMagpie
+    ? 'magpie'
+    : platform === 'openai'
+      ? 'codex'
+      : dataplane === 'crag'
+        ? 'crag'
+        : 'cli-node'
+  const magpieBlocked = usesMagpie && (!isAdmin || !!placement.nodeId)
   // 桌面伴生仅管理员可开（后端同口径），且只对 Claude 容器槽有意义。
   const desktopAllowed =
     isAdmin &&
@@ -429,7 +424,6 @@ export function useCreateVmDraft({
         memory,
         vcpus,
         diskGb,
-        magpieBackend,
       })
       const data = await api<CreateVmResponse>(CREATE_VM_ENDPOINT, {
         method: 'POST',
@@ -482,15 +476,9 @@ export function useCreateVmDraft({
       if (next === 'cli-node') setDataplaneOverride('wrap')
       if (next === 'magpie') setDesktop(false)
     },
-    magpieBackend,
-    setMagpieBackend,
-    magpieValid,
     pinnedAfter,
     platform,
-    setPlatform: (next: Platform) => {
-      setPlatformOverride(next)
-      if (next === 'openai') setEngineState('cli-node')
-    },
+    setPlatform: setPlatformOverride,
     dataplane,
     setDataplane: (next: CreateVmDataplane) => setDataplaneOverride(next),
     cragDisabledReason: disabledReason,
@@ -529,7 +517,7 @@ export function useCreateVmDraft({
     setDesktop,
     desktopAllowed,
     create,
-    blocked: placement.blocked || kvmPending || !magpieValid,
+    blocked: placement.blocked || kvmPending || magpieBlocked,
     placementChecks: preflightChecksFromError(create.error),
   }
 }
@@ -539,7 +527,7 @@ export function buildCreateVmRequest(input: {
   id?: string
   typedName: string
   engine: InferenceKernel
-  platform: Platform
+  platform: CreateVmPlatform
   dataplane: CreateVmDataplane
   kernel: string
   locale: string
@@ -552,10 +540,16 @@ export function buildCreateVmRequest(input: {
   memory: string
   vcpus: number
   diskGb: number
-  magpieBackend: MagpieBackend
   magpieModel?: string
 }): Record<string, unknown> {
   const magpie = input.engine === 'magpie'
+  if (
+    (input.platform === 'gemini' && !magpie) ||
+    (input.platform === 'openai' && magpie)
+  ) {
+    throw new Error('所选平台和推理内核不匹配')
+  }
+  const magpieBackend = input.platform === 'gemini' ? 'agy-cli' : 'claude'
   const body: Record<string, unknown> = {
     ...(input.id ? { id: input.id } : {}),
     ...(input.typedName ? { name: input.typedName } : {}),
@@ -565,11 +559,10 @@ export function buildCreateVmRequest(input: {
           managed: true,
           runtime_type: input.runtimeType,
           os_kernel: input.kernel,
-          magpie_backend: input.magpieBackend,
+          magpie_backend: magpieBackend,
           magpie_model:
-            input.magpieModel?.trim() ||
-            MAGPIE_DEFAULT_MODELS[input.magpieBackend],
-          magpie_models: [`${input.magpieBackend}/*`],
+            input.magpieModel?.trim() || MAGPIE_DEFAULT_MODELS[magpieBackend],
+          magpie_models: [`${magpieBackend}/*`],
           create_gemini_env: true,
         }
       : {
@@ -647,20 +640,26 @@ export function draftSpecRows(d: CreateVmDraft): SpecRow[] {
     {
       label: '平台',
       value: (
-        <PlatformChip kind={d.platform === 'openai' ? 'codex' : 'claude'} />
+        <PlatformChip
+          kind={
+            d.platform === 'openai'
+              ? 'codex'
+              : d.platform === 'gemini'
+                ? 'gemini'
+                : 'claude'
+          }
+        />
       ),
     },
-    ...(d.platform === 'anthropic'
-      ? [
-          {
-            label: '推理内核',
-            value:
-              d.engine === 'magpie'
-                ? 'Magpie'
-                : DATAPLANE_LABEL[d.engine === 'crag' ? 'crag' : 'wrap'],
-          },
-        ]
-      : []),
+    {
+      label: '推理内核',
+      value:
+        d.engine === 'magpie'
+          ? magpieKernelLabel(d.platform)
+          : d.platform === 'openai'
+            ? 'Codex'
+            : DATAPLANE_LABEL[d.engine === 'crag' ? 'crag' : 'wrap'],
+    },
     {
       label: '形态',
       value:
@@ -806,9 +805,31 @@ export function CreateVmForm({
   const cragOs = d.cragOsSelected ?? isCragDebian13Kernel(d.kernel)
   const cragOsDisabled =
     d.cragOsDisabledReason ??
-    (d.platform === 'openai'
-      ? 'CRAG Debian 13 仅支持 Claude / CRAG 槽位'
+    (d.platform !== 'anthropic'
+      ? CRAG_OS_PLATFORM_REASON
       : (d.cragDisabledReason ?? null))
+
+  const magpieChoice = {
+    value: 'magpie' as const,
+    title: magpieKernelLabel(d.platform),
+    disabled: remote,
+    detail: remote ? MAGPIE_LOCAL_ONLY : undefined,
+  }
+  const claudeKernels = [
+    {
+      value: 'cli-node' as const,
+      title: DATAPLANE_LABEL.wrap,
+      disabled: cragOs && d.engine !== 'magpie',
+      detail: cragOs ? 'CRAG Debian 13 仅支持 CRAG 推理内核' : null,
+    },
+    {
+      value: 'crag' as const,
+      title: DATAPLANE_LABEL.crag,
+      disabled: d.cragDisabledReason !== null,
+      detail: d.cragDisabledReason,
+    },
+    ...(d.isAdmin ? [magpieChoice] : []),
+  ]
 
   return (
     <div className='space-y-5'>
@@ -817,6 +838,7 @@ export function CreateVmForm({
           label='槽位平台'
           value={d.platform}
           onChange={d.setPlatform}
+          className='sm:grid-cols-3'
           choices={[
             {
               value: 'anthropic',
@@ -828,70 +850,41 @@ export function CreateVmForm({
               title: <PlatformChip kind='codex' />,
               detail: 'Codex OAuth 或 auth.json。只能放在本机。',
             },
+            {
+              value: 'gemini',
+              title: <PlatformChip kind='gemini' />,
+              disabled: !d.isAdmin || remote,
+              detail: !d.isAdmin
+                ? '需要管理员权限'
+                : remote
+                  ? MAGPIE_LOCAL_ONLY
+                  : '使用 Gemini 账号。',
+            },
           ]}
         />
       </Section>
 
-      {d.platform === 'anthropic' ? (
-        <Section
-          title='推理内核'
-          hint={
-            cragOs && d.engine !== 'magpie'
-              ? '已选 CRAG Debian 13：自动锁定 CRAG 推理内核，使用会占用 CRAG 槽位。'
-              : d.cragDisabledReason === null
-                ? '两套内核均预装，此处只选择运行内核'
-                : undefined
+      <Section
+        title='推理内核'
+        hint={
+          cragOs && d.engine !== 'magpie'
+            ? '已选 CRAG Debian 13，推理内核固定为 CRAG，使用会占用 CRAG 槽位。'
+            : undefined
+        }
+      >
+        <ChoiceTiles<InferenceKernel>
+          label='推理内核'
+          value={d.engine}
+          onChange={d.setEngine}
+          choices={
+            d.platform === 'gemini'
+              ? [magpieChoice]
+              : d.platform === 'openai'
+                ? [{ value: 'codex', title: 'Codex' }]
+                : claudeKernels
           }
-        >
-          <ChoiceTiles
-            label='推理内核'
-            value={d.engine}
-            onChange={d.setEngine}
-            choices={[
-              {
-                value: 'cli-node',
-                title: DATAPLANE_LABEL.wrap,
-                disabled: cragOs && d.engine !== 'magpie',
-                detail: cragOs ? 'CRAG Debian 13 仅支持 CRAG 推理内核' : null,
-              },
-              {
-                value: 'crag',
-                title: DATAPLANE_LABEL.crag,
-                disabled: d.cragDisabledReason !== null,
-                detail: d.cragDisabledReason,
-              },
-              ...(d.isAdmin
-                ? [
-                    {
-                      value: 'magpie' as const,
-                      title: 'Magpie',
-                      disabled: remote,
-                      detail: remote
-                        ? '托管 Magpie 目前仅支持本机节点'
-                        : 'Claude Code 或 Gemini，复用 Docker / KVM 生命周期',
-                    },
-                  ]
-                : []),
-            ]}
-          />
-          {d.engine === 'magpie' ? (
-            <div className='max-w-sm space-y-1.5'>
-              <Label htmlFor='magpie-backend'>Backend</Label>
-              <select
-                id='magpie-backend'
-                className='h-10 w-full rounded-md border border-input bg-background px-3 text-sm'
-                value={d.magpieBackend}
-                onChange={(event) =>
-                  d.setMagpieBackend(event.target.value as MagpieBackend)
-                }
-              >
-                <option value='claude'>Claude Code</option>
-                <option value='agy-cli'>Gemini</option>
-              </select>
-            </div>
-          ) : null}
-        </Section>
-      ) : null}
+        />
+      </Section>
 
       <Section
         title='形态'
@@ -1095,7 +1088,9 @@ export function CreateVmForm({
           placeholder={
             d.platform === 'openai'
               ? '留空自动编号，如 vm-c-01'
-              : '留空自动编号，如 vm-a-01'
+              : d.platform === 'gemini'
+                ? '留空自动编号'
+                : '留空自动编号，如 vm-a-01'
           }
           className='max-w-sm'
         />

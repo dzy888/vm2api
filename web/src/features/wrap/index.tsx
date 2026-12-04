@@ -44,8 +44,8 @@ import {
   CragRuntimeDetail,
 } from '@/features/vm/crag-runtime-counts'
 import { CreateVmDialog } from '@/features/vm/create-vm-dialog'
+import type { CreateVmPlatform } from '@/features/vm/create-vm-form'
 import { MagpieSlotsDialog } from '@/features/vm/magpie-slots-dialog'
-import type { MagpieBackend } from '@/features/vm/magpie-slots-contract'
 import {
   cragHostStatusQueryOptions,
   vmsListQueryOptions,
@@ -187,9 +187,7 @@ export function WrapSamplePage() {
     message: string
   } | null>(null)
   const [magpieOpen, setMagpieOpen] = useState(false)
-  const [createOpen, setCreateOpen] = useState(false)
-  const [createMagpieOpen, setCreateMagpieOpen] = useState(false)
-  const [createMagpieBackend, setCreateMagpieBackend] = useState<MagpieBackend | undefined>()
+  const [createPlatform, setCreatePlatform] = useState<CreateVmPlatform | null>(null)
   useEffect(() => {
     if (
       managedVersionsInitialized ||
@@ -1633,15 +1631,11 @@ export function WrapSamplePage() {
         />
       ) : null}
       <CreateVmDialog
-        open={createOpen}
-        startWithMagpie={createMagpieOpen}
-        initialMagpieBackend={createMagpieBackend}
+        open={createPlatform !== null}
+        startWithMagpie
+        initialPlatform={createPlatform ?? undefined}
         onOpenChange={(open) => {
-          setCreateOpen(open)
-          if (!open) {
-            setCreateMagpieOpen(false)
-            setCreateMagpieBackend(undefined)
-          }
+          if (!open) setCreatePlatform(null)
         }}
       />
       <MagpieSlotsDialog
@@ -1650,10 +1644,8 @@ export function WrapSamplePage() {
         onCreateSlot={
           canEdit
             ? (backend) => {
-                setCreateMagpieBackend(backend)
+                setCreatePlatform(backend === 'agy-cli' ? 'gemini' : 'anthropic')
                 setMagpieOpen(false)
-                setCreateMagpieOpen(true)
-                setCreateOpen(true)
               }
             : undefined
         }
