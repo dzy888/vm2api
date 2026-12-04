@@ -255,10 +255,19 @@ Same live socket, second pass:
 acceptable, while an older/unknown format is rejected with
 `license_format_superseded` unless `legacy_until` is still in the future.
 
+## Increment 17 — acp_spec struct split
+
+The serde metadata (`RawAcpSpec` 7, `RawMedia` 4, `RawTopLevelFields` 3)
+resolves the document layout: top-level fields (`schema_version`,
+`allowed_body_keys`, `extra_allowed_body_keys`) are parsed separately from the
+calibration document (`min/calibrated_agy_version`, `limits`, `media`,
+`text_hygiene`, `unknown_policy`, `escape_slash_in_acp`); `escape_slash_in_acp`
+moved out of `media`. Validation and accessors are unchanged.
+
 ## Verification
 
 - `cargo check --offline` on `rustc 1.100.0`: passes.
-- `cargo test --lib`: 39 passed (obfuscate, config validation, protocol
+- `cargo test --lib`: 42 passed (obfuscate, config validation, protocol
   shapes/images, ACP client/rotation/lifecycle/reactor/update mapping/turn/
   stream, MCP defer-ack/LRU, SHM chunks/strict read/kind gate, bridge
   envelope decode, agent rules, identity env).
