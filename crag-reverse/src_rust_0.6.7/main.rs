@@ -24,7 +24,7 @@ fn main() {
     while i < args.len() {
         match args[i].as_str() {
             "--version" => {
-                println!("craggemini 0.5.4");
+                println!("craggemini 0.6.7");
                 return;
             }
             "--help" => {
@@ -39,7 +39,8 @@ fn main() {
             "--license-machine-code" => mode = Mode::MachineCode,
             "--license-capabilities" => {
                 println!(
-                    "{{\"license\":[\"CRAGS1\",\"CRAGL1\",\"CRAGK1\"],\"shm\":true,\"native_handoff_v1\":true}}"
+                    "{}",
+                    craggemini_core::license::obfuscate::capabilities()
                 );
                 return;
             }
@@ -195,8 +196,12 @@ fn main() {
                 std::process::exit(64);
             };
             let raw = std::fs::read(path).expect("cannot read kernel config");
-            let config: craggemini_core::Config =
-                serde_json::from_slice(&raw).expect("cannot decode kernel config");
+            let config = craggemini_core::Config::from_json(&raw)
+                .expect("cannot decode kernel config");
+            if let Err(e) = config.validate() {
+                eprintln!("craggemini: {e}");
+                std::process::exit(64);
+            }
             let device = read_identity(&config.license_dir).unwrap_or_else(|_| {
                 serde_json::from_value(serde_json::json!({
                     "version": 1,

@@ -208,6 +208,29 @@ the prompt response with a `finishReason` frame. `server::dispatch_acp_stream`
 takes the cached worker for the stream's duration and returns it afterwards;
 `dispatch_turn` now picks the ACP JSON or SSE path for opt-in requests.
 
+## Increment 12 — CLI and startup
+
+`craggemini --version` now reports 0.6.7, `--license-capabilities` prints the
+recovered capability JSON from `license::obfuscate`, and the gateway loads
+configs through `Config::from_json` + `Config::validate` before starting.
+
+## Increment 13 — live ACP smoke test
+
+Built the debug binary and drove it over the kernel Unix socket with
+`CRAGGEMINI_LICENSE_BYPASS=1` and `x-craggemini-acp: 1`:
+
+- `--version` → `craggemini 0.6.7`;
+- `--license-capabilities` →
+  `{"entitlement_versions":[1,2,3],"host_subscription":2,"wrap_profiles":[1,2]}`;
+- `/healthz` → `ok`;
+- `/v1/messages` spawned the real `/opt/vm2api/share/gemini/current/agy`,
+  completed the ACP `initialize` + `session/new` + `session/prompt` exchange
+  and surfaced the provider error faithfully:
+  `{"code":-32000,"message":"Authentication required"}` (the smoke HOME had no
+  Antigravity credentials). This confirms the reactor, request/response
+  matching and error propagation; a credentialed `acp_home` is needed for a
+  content response.
+
 ## Verification
 
 - `cargo check --offline` on `rustc 1.100.0`: passes.

@@ -46,12 +46,11 @@ impl AcpWorkerConfig {
                 (!path.as_os_str().is_empty()).then_some(path)
             })
             .unwrap_or_else(|| acp_home.join("workspace"));
-        let mut identity = crate::identity_env::IdentityEnv::new(
-            account
-                .map(|a| a.env_id.clone())
-                .filter(|id| !id.is_empty())
-                .unwrap_or_default(),
-        );
+        let env_id = account
+            .map(|a| a.env_id.clone())
+            .filter(|id| !id.is_empty())
+            .unwrap_or_else(|| config.vm_id.clone());
+        let mut identity = crate::identity_env::IdentityEnv::new(env_id);
         identity.installation_id_prefix = config.installation_id_prefix.clone();
         identity.locale = config.locale.clone();
         identity.timezone = config.timezone.clone();
