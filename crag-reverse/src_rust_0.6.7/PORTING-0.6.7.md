@@ -231,6 +231,14 @@ Built the debug binary and drove it over the kernel Unix socket with
   matching and error propagation; a credentialed `acp_home` is needed for a
   content response.
 
+## Increment 14 — per-session MCP catalog
+
+`Runtime` now owns a `SessionMcpRegistry`. `/internal/mcp/listed` registers the
+catalog under `x-craggemini-slot-id`, `/internal/mcp/tools` returns that slot's
+revision/tools when the header is present (falling back to the global catalog),
+and `/internal/mcp/call` returns `mcp_slot_not_found` for an unknown slot. LRU
+eviction is handled by the registry.
+
 ## Verification
 
 - `cargo check --offline` on `rustc 1.100.0`: passes.

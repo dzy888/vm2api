@@ -84,6 +84,8 @@ pub struct Runtime {
     pub pool_mode: bool,
     /// 0.6.7 headless ACP worker, created on first ACP turn.
     pub acp: tokio::sync::Mutex<Option<crate::pool::AcpWorkerSlot>>,
+    /// `per_session_mcp_v1`: per-slot tool catalogs with LRU eviction.
+    pub mcp_sessions: tokio::sync::Mutex<crate::mcp::SessionMcpRegistry>,
 }
 
 impl Runtime {
@@ -282,6 +284,7 @@ pub async fn run_with_license(
         warm_ready: Arc::new(std::sync::atomic::AtomicBool::new(!pool_mode)),
         pool_mode,
         acp: tokio::sync::Mutex::new(None),
+        mcp_sessions: tokio::sync::Mutex::new(crate::mcp::SessionMcpRegistry::default()),
     });
     runtime.check_license()?;
     if pool_mode {
@@ -1084,11 +1087,24 @@ async fn mcp_tools(State(rt): State<Arc<Runtime>>, _headers: HeaderMap) -> Respo
 async fn mcp_tools_query(
     State(rt): State<Arc<Runtime>>,
     Query(query): Query<std::collections::HashMap<String, String>>,
+    headers: HeaderMap,
 ) -> Response {
     let defer_ack = matches!(
         query.get("defer_ack").map(String::as_str),
         Some("1" | "true" | "yes")
     );
+    let slot_id = header_str(&headers, SLOT_ID_HEADER).unwrap_or_default();
+    if !slot_id.is_empty() {
+        let mut registry = rt.mcp_sessions.lock().await;
+        if let Some(bridge) = registry.get(&slot_id) {
+            return axum::Json(json!({
+                "revision": bridge.tools_revision,
+                "tools": bridge.tools.values().collect::<Vec<_>>(),
+                "defer_ack": defer_ack,
+            }))
+            .into_response();
+        }
+    }
     axum::Json(rt.mcp.tools_response(defer_ack).await).into_response()
 }
 
@@ -1102,11 +1118,29 @@ async fn mcp_listed(State(rt): State<Arc<Runtime>>, _headers: HeaderMap, body: B
         Ok(v) => v,
         Err(e) => return error_response(Failure::new(400, "invalid_envelope", &e.to_string())),
     };
-    let revision = rt.mcp.listed(listed.tools).await;
+    let revision = rt.mcp.listed(listed.tools.clone()).await;
+    let slot_id = header_str(&_headers, SLOT_ID_HEADER).unwrap_or_default();
+    if !slot_id.is_empty() {
+        let mut bridge = crate::mcp::SessionMcpBridge::new(slot_id);
+        bridge.tools_revision = revision;
+        bridge.tools = listed
+            .tools
+            .iter()
+            .map(|tool| (tool.name.clone(), tool.clone()))
+            .collect();
+        rt.mcp_sessions.lock().await.insert(bridge);
+    }
     axum::Json(json!({ "revision": revision })).into_response()
 }
 
 async fn mcp_call(State(rt): State<Arc<Runtime>>, _headers: HeaderMap, body: Bytes) -> Response {
+    let slot_id = header_str(&_headers, SLOT_ID_HEADER).unwrap_or_default();
+    if !slot_id.is_empty() {
+        let mut registry = rt.mcp_sessions.lock().await;
+        if registry.get(&slot_id).is_none() {
+            return error_response(Failure::new(404, "mcp_slot_not_found", "mcp_slot_not_found"));
+        }
+    }
     let call: McpIncomingCall = match serde_json::from_slice(&body) {
         Ok(c) => c,
         Err(e) => return error_response(Failure::new(400, "invalid_envelope", &e.to_string())),
