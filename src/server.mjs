@@ -157,11 +157,11 @@ import {
   syncCodexQuotaSchedule,
 } from './lib/vm/vm-registry.mjs'
 import { createCragSubscription } from './lib/vm/crag-subscription.mjs'
-import { configureManagedMagpieEgress, magpieEgressReady, probeManagedMagpieEgress } from './lib/vm/magpie-egress.mjs'
+import { configureManagedMagpieEgress, magpieEgressReady, magpieProxyFingerprint, probeManagedMagpieEgress } from './lib/vm/magpie-egress.mjs'
 import { findManagedMagpieAccountOwner, managedMagpieLoginPlan, managedMagpieLoginPin } from './lib/vm/magpie-managed-login.mjs'
 import { enrollManagedMagpieAccount, installManagedMagpieAgyCredential, managedMagpiePaths, readManagedMagpieAccountCandidate, reloadManagedMagpie, readManagedMagpieWebURL, reportManagedMagpieLoginEgress, rotateManagedMagpieKey, waitManagedMagpie } from './lib/vm/magpie-managed.mjs'
 import { startMagpieEgressMonitor, stopMagpieEgressMonitor } from './lib/vm/magpie-egress-monitor.mjs'
-import { isManagedMagpieVm } from './lib/vm/vm-kind.mjs'
+import { isMagpieGeminiVm, isManagedMagpieVm } from './lib/vm/vm-kind.mjs'
 import { createMagpieSlotsService } from './lib/vm/magpie-slots-service.mjs'
 import { createCragRuntimeInventory } from './lib/vm/crag-runtime-inventory.mjs'
 import { configureCragRuntimeAdmission } from './lib/vm/slot-runtime-admission.mjs'
@@ -2179,8 +2179,28 @@ async function runManagedVmRecordAction(vm, action, body = {}) {
   return result
 }
 
+// Only the Gemini host authorization callback can supply a per-slot credential.
+const managedGeminiAuthorization = Symbol('managedGeminiAuthorization')
+
+function canAuthorizeManagedGemini(vm, { proxyId, proxyUrl }) {
+  return isManagedMagpieVm(vm) && isMagpieGeminiVm(vm) && vm.status === 'running' &&
+    magpieEgressReady(vm) && vm.proxy?.id === proxyId &&
+    magpieProxyFingerprint({ url: proxyUrl }) === vm.proxy_sha256
+}
+
 const handlePanel = createPanelHandler({
   dailySessionGate,
+  authorizeManagedGemini: async (binding) => {
+    const vm = getVm(cfg.paths.project, binding.vmId)
+    if (!canAuthorizeManagedGemini(vm, binding)) {
+      return { ok: false, code: 'magpie_login_egress_mismatch', message: '请启动槽位并校准绑定的 SOCKS5 出口后重新授权' }
+    }
+    if (typeof binding.credential !== 'string') return { ok: true, egressIp: vm.egress_ip }
+    return magpieSlotsService.action(vm.magpie_slot || vm.id, 'login', {
+      complete: true,
+      [managedGeminiAuthorization]: binding,
+    })
+  },
   removeManagedMagpieVm: async (vm) => {
     if (!vm?.id || !(vm.managed === true || vm.magpie_managed === true)) {
       throw Object.assign(new Error('托管 Magpie VM 不存在'), { code: 'managed_magpie_vm_not_found', status: 404 })
@@ -2358,8 +2378,10 @@ magpieSlotsService = createMagpieSlotsService({
     if (!latest || !(latest.managed === true || latest.magpie_managed === true)) {
       throw Object.assign(new Error('托管 Magpie VM 不存在'), { code: 'managed_magpie_vm_not_found', status: 404 })
     }
-    if (typeof magpieGeminiEnvironment?.park !== 'function') throw new Error('Gemini environment park callback is unavailable')
-    await magpieGeminiEnvironment.park(latest, { ...options, remove: true })
+    if (isMagpieGeminiVm(latest) && options.deleteEnvironment !== false) {
+      if (typeof magpieGeminiEnvironment?.park !== 'function') throw new Error('Gemini environment park callback is unavailable')
+      await magpieGeminiEnvironment.park(latest)
+    }
     return await handlePanel.removeManagedSlot(latest, options)
   },
   actionManaged: async (vm, action, body = {}) => {
@@ -2386,12 +2408,18 @@ magpieSlotsService = createMagpieSlotsService({
         ok: false, backend: plan.backend, authenticated: false, verified: false,
         schedulable: false, code, reason: code, message, method: plan.method,
       })
+      const oauth = body[managedGeminiAuthorization]
+      if (oauth && !canAuthorizeManagedGemini(target, oauth)) {
+        return agyBindingFailure('magpie_login_egress_mismatch', '槽位或出口已变更，请重新授权')
+      }
       if (agy && body.complete === true) {
         // Keep the slot out of the pool throughout credential installation and verification.
         recordManagedMagpieVerification(cfg.paths.project, target, false, Date.now(), { authFailed: true })
         target = getVm(cfg.paths.project, target.id)
         try {
-          installManagedMagpieAgyCredential(cfg.paths.project, target)
+          installManagedMagpieAgyCredential(cfg.paths.project, target, oauth
+            ? { oauthCredential: oauth.credential }
+            : undefined)
         } catch (error) {
           if (error.code === 'magpie_agy_auth_missing') return agyBindingFailure('magpie_agy_auth_required', error.message)
           if (error.code === 'magpie_agy_auth_invalid') return agyBindingFailure(error.code, error.message)
@@ -2557,7 +2585,7 @@ magpieSlotsService = createMagpieSlotsService({
           reason: accepted ? null : outcome.message || outcome.reason || 'magpie_account_or_egress_unverified',
           ...(outcome.message ? { message: outcome.message } : {}),
           method: plan.method,
-          ...(plan.method === 'deployment-credential' ? { message: outcome.message || (accepted ? 'AgY CLI 的部署凭据已通过内核账号和出口校验。' : 'AgY CLI 使用部署凭据，等待账号和出口校验通过。') } : {}),
+          ...(plan.method === 'deployment-credential' && !oauth ? { message: outcome.message || (accepted ? 'AgY CLI 的部署凭据已通过内核账号和出口校验。' : 'AgY CLI 使用部署凭据，等待账号和出口校验通过。') } : {}),
         }
       }
       return { ok: true, ...plan, ...(plan.method === 'magpie-web' ? { login_url: readManagedMagpieWebURL(cfg.paths.project, target) } : {}) }

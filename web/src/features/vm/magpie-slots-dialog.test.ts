@@ -25,7 +25,7 @@ describe('统一 Magpie 创建请求', () => {
       kernel: 'magpie',
       hypervisor: 'docker',
       runtime_type: 'docker',
-      create_gemini_env: true,
+      create_gemini_env: false,
     })
   })
 
@@ -40,9 +40,9 @@ describe('统一 Magpie 创建请求', () => {
     })
   })
 
-  it('默认创建 Gemini 环境，显式关闭仍然覆盖默认值', () => {
-    expect(buildMagpieCreateRequest({ backend: 'claude', account: 'person@example.test' }).create_gemini_env).toBe(true)
-    expect(buildMagpieCreateRequest({ backend: 'claude', account: 'person@example.test', createGeminiEnv: false }).create_gemini_env).toBe(false)
+  it('只为托管 AgY 创建 Gemini 环境', () => {
+    expect(buildMagpieCreateRequest({ backend: 'agy-cli' }).create_gemini_env).toBe(true)
+    expect(buildMagpieCreateRequest({ backend: 'claude' }).create_gemini_env).toBe(false)
   })
 
   it('显式模型、并发、KVM、OS 和 Gemini 环境选项覆盖默认值', () => {
@@ -61,7 +61,6 @@ describe('统一 Magpie 创建请求', () => {
         queueLimit: 8,
         queueWaitSeconds: 12,
         minIntervalMs: 250,
-        createGeminiEnv: true,
       })
     ).toEqual({
       backend: 'agy-cli',

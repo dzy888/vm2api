@@ -41,7 +41,6 @@ import {
 } from '@/features/import/gemini-operations'
 import { isActiveVmPointer } from '@/features/vm/active-vm'
 import { restrictionTitle } from '@/features/vm/clear-restriction'
-import { geminiSlot } from '@/features/vm/gemini-slot'
 import { useVmActions } from '@/features/vm/vm-actions-context'
 import { canReclaimVm } from '@/features/vm/vm-owner'
 import { VmPackageDialog } from '@/features/vm/vm-package-dialog'
@@ -94,7 +93,6 @@ export function VmActionMenu({
       : '当前没有冷却或熔断')
   const admin = me.data?.role === 'admin'
   const perms = useVmPerms()
-  const linkedEnvironment = vm.linkedGeminiEnvironment
   if (vm.gemini) {
     const env = vm.gemini
     const canUsage =
@@ -138,7 +136,7 @@ export function VmActionMenu({
             <SlidersHorizontal />
             管理详情
           </DropdownMenuItem>
-          {actions.openProxy && (!vm.magpie_slot || vm.managed) ? (
+          {actions.openProxy && !vm.magpie_slot ? (
             <DropdownMenuItem onSelect={() => actions.openProxy?.(vm)}>
               <Globe />
               代理配置
@@ -159,7 +157,7 @@ export function VmActionMenu({
             <RefreshCw />
             刷新数据
           </DropdownMenuItem>
-          {actions.pullModels && !vm.magpie_slot ? (
+          {actions.pullModels ? (
             <DropdownMenuItem
               disabled={!canModels || actions.pullingModelsId === vm.id}
               onSelect={() => actions.pullModels?.(vm)}
@@ -265,15 +263,7 @@ export function VmActionMenu({
             <BarChart3 className='text-[color:var(--tier-pro-solid)]' />
             查看统计
           </DropdownMenuItem>
-          {admin && linkedEnvironment ? (
-            <DropdownMenuItem
-              onSelect={() => actions.openDetail(geminiSlot(linkedEnvironment))}
-            >
-              <SlidersHorizontal />
-              关联 Gemini 环境
-            </DropdownMenuItem>
-          ) : null}
-          {admin && vm.managed && vm.magpie_slot ? (
+          {admin && vm.managed && vm.magpie_slot && (vm.magpie_backend || vm.magpie_provider) !== 'agy-cli' ? (
             <DropdownMenuItem onSelect={() => actions.openReauth(vm)}>
               <Link2 />
               {vm.magpie_account_verified ? '重新授权' : '绑定账号'}

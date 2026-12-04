@@ -38,11 +38,13 @@ test('claudeNodeGate: healthy slot passes', () => {
   assert.equal(claudeNodeGate({ vm: slot(), health: { ok: true, engine: 'rust' }, now: NOW }), null)
 })
 
-test('claudeNodeGate: managed Magpie slot uses its kernel health and does not require VM proxy or OAuth', () => {
+test('claudeNodeGate: verified Magpie Claude enters the Claude pool and AgY stays out', () => {
   const managed = {
     id: 'slot-claude',
+    kernel: 'magpie',
+    magpie_backend: 'claude',
     managed: true,
-    runtime_type: 'magpie-kernel',
+    runtime_type: 'docker',
     proxy_cli_enabled: true,
     proxy: { id: 'proxy-magpie', url: 'socks5://proxy.example.test:1080', enabled: true },
     proxy_sha256: '3c27a7a573d76f9ef830d0bf9e75a20df64011bd42771e6056f7b7cdd6ee14dc',
@@ -65,6 +67,10 @@ test('claudeNodeGate: managed Magpie slot uses its kernel health and does not re
     },
   }
   assert.equal(claudeNodeGate({ vm: managed, health: { ok: true, ready: true }, now: NOW }), null)
+  assert.equal(
+    claudeNodeGate({ vm: { ...managed, magpie_backend: 'agy-cli' }, health: { ok: true, ready: true }, now: NOW }),
+    'model_not_supported',
+  )
   assert.equal(claudeNodeGate({ vm: managed, health: { ok: false, ready: false }, now: NOW }), 'worker_unhealthy')
 })
 

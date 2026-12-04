@@ -1,3 +1,4 @@
+import { isMagpieGeminiVm } from '../vm/vm-kind.mjs'
 /**
  * Simplified Panel API — UI-friendly shapes for shadcn console.
  *
@@ -216,14 +217,10 @@ export function publicRuntimeView(runtime) {
   }
 }
 
-function isMagpieGeminiSlot(vm) {
-  return vm.kernel === 'magpie' && (vm.magpie_provider || vm.magpie_backend) === 'agy-cli'
-}
-
 /** Start/create responses expose slot state, never account, proxy, fingerprint, or host runtime details. */
 export function publicVmBootView(vm) {
   if (!vm || typeof vm !== 'object') return vm
-  const gemini = isMagpieGeminiSlot(vm)
+  const gemini = isMagpieGeminiVm(vm)
   return {
     id: vm.id,
     name: vm.name,
@@ -2485,7 +2482,7 @@ function enrichVm(v, accountQuota, active, extras = {}) {
   const expiresAt = normalizePanelExpiresAt(v.expires_at, workerCred?.expires_at)
   const magpieRuntime = typeof v.magpie_slot === 'string' && !!v.magpie_slot
   const managedMagpie = magpieRuntime && v.managed === true
-  const gemini = isMagpieGeminiSlot(v)
+  const gemini = isMagpieGeminiVm(v)
   const hasToken = isCodex ? !!(v.has_token || v.has_refresh) : !!(v.has_token || workerCred?.has_access)
   const hasSchedulableCredential = hasToken || magpieRuntime
   const tierKey = isCodex

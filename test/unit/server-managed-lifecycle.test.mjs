@@ -51,6 +51,7 @@ function managedAction(deps) {
 }
 
 function managedMagpieSlotAction(deps) {
+  deps = { managedGeminiAuthorization: Symbol(), ...deps }
   const serviceStart = source.indexOf('magpieSlotsService = createMagpieSlotsService(')
   const start = source.indexOf('  actionManaged: async (vm, action, body = {}) => {', serviceStart)
   const end = source.indexOf('\n  listAccounts:', start)

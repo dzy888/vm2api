@@ -148,38 +148,28 @@ export function slotsWithGeminiEnvironments(
       .filter((vm) => vm.managed && vm.kernel === 'magpie')
       .map((vm) => [vm.magpie_slot || vm.id, vm])
   )
-  const linkedEnvironments = new Map<
-    string,
-    { environment: GeminiEnvironment; backend: 'agy-cli' | 'claude' }
-  >()
-  const standaloneSlots: Vm[] = []
+  const representedSlots = new Set<string>()
+  const geminiRows: Vm[] = []
   for (const environment of inventory.environments) {
-    const backend = environment.inference_backend
-    const managedSlot = managedSlots.get(environment.magpie_slot_id || '')
-    const provider = managedSlot?.magpie_provider || managedSlot?.magpie_backend
-    if (
-      managedSlot &&
-      (backend === 'agy-cli' || backend === 'claude') &&
-      (!provider || provider === backend) &&
-      !linkedEnvironments.has(managedSlot.id)
-    ) {
-      linkedEnvironments.set(managedSlot.id, { environment, backend })
+    const slot = managedSlots.get(environment.magpie_slot_id || '')
+    const provider = slot?.magpie_backend || slot?.magpie_provider
+    if (slot && environment.inference_backend === 'claude' && provider !== 'agy-cli') {
+      continue
+    }
+    const row = geminiSlot(environment, inventory, proxies)
+    if (slot && environment.inference_backend === 'agy-cli' && (!provider || provider === 'agy-cli')) {
+      if (representedSlots.has(slot.id)) continue
+      representedSlots.add(slot.id)
+      geminiRows.push({
+        ...slot,
+        ...row,
+        magpie_provider: 'agy-cli',
+      })
     } else {
-      standaloneSlots.push(geminiSlot(environment, inventory, proxies))
+      geminiRows.push(row)
     }
   }
-
-  // Keep the VM identity and actions. Older VM list responses omit the provider.
-  const vmRows = vms.map((vm) => {
-    const linked = linkedEnvironments.get(vm.id)
-    if (!linked) return vm
-    return {
-      ...vm,
-      magpie_provider: vm.magpie_provider || vm.magpie_backend || linked.backend,
-      linkedGeminiEnvironment: linked.environment,
-    }
-  })
-  return [...vmRows, ...standaloneSlots]
+  return [...vms.filter((vm) => !representedSlots.has(vm.id)), ...geminiRows]
 }
 
 export function geminiSlot(

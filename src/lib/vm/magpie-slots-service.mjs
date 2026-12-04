@@ -1,3 +1,4 @@
+import { isMagpieGeminiVm } from './vm-kind.mjs'
 import fs from 'node:fs'
 import path from 'node:path'
 import http from 'node:http'
@@ -238,10 +239,10 @@ export function createMagpieSlotsService({ projectRoot, config, createManaged, c
         source, status, magpie_registry_status: registryStatus, enable_status: enableStatus, enable_probe: pendingEnableProbe,
         login: { ...(vm?.login || { at: null, egress_ip: null, egress_geo: null }), available, account_verified: vm?._vm?.magpie_account_verified === true },
         isolation: isolation || { verified: false },
-        schedulable: Boolean(vm && registryStatus === 'registered' && vm.schedulable && (managed ? available && magpieEgressReady(vmConfig) : live?.isolation_ok === true && live?.egress_ok === true)), usage: vm?.usage || live?.usage || {},
+        schedulable: Boolean(vm && registryStatus === 'registered' && vm.schedulable && (managed ? available && vmConfig.magpie_account_verified === true && magpieEgressReady(vmConfig) : live?.isolation_ok === true && live?.egress_ok === true)), usage: vm?.usage || live?.usage || {},
         egress: vm?.egress || live?.egress || {}, egress_asn_policy: vm?._vm?.egress_asn_policy || null, last_error: vm?.last_error || kernel.error || null,
         ...(managed && vm?._vm?.runtime ? { runtime: { ...vm._vm.runtime } } : {}),
-        ...(vm?._vm ? { vm_id: vm.vm_id } : {}),
+        ...(vm?._vm ? { vm_id: vm.vm_id, ...(managed ? { proxy_id: vmConfig.proxy?.id || null } : {}) } : {}),
         ...(managed ? { available_versions: managedVersions } : {}),
       }
     })
@@ -299,14 +300,15 @@ export function createMagpieSlotsService({ projectRoot, config, createManaged, c
       requested.managed = true
       const explicitEgress = hasExplicitEgress(requested)
       if (!explicitEgress) requested.auto_allocate_proxy = true
-      if (requested.create_gemini_env && typeof createGeminiEnvironment !== 'function') throw unavailable('createGeminiEnvironment')
+      const createManagedGeminiEnv = provider === 'agy-cli' && requested.create_gemini_env !== false
+      if (createManagedGeminiEnv && typeof createGeminiEnvironment !== 'function') throw unavailable('createGeminiEnvironment')
       return locked(async () => {
         if (account) await assertAccountAvailable(account)
         if (explicitEgress) await assertEgress(requested)
         if (typeof createManaged !== 'function') throw unavailable('createManaged')
         const result = await createManaged({ ...requested, provider, backend: provider, kernel: 'magpie', runtime_type: requested.hypervisor, managed: true, magpie_backend: provider, magpie_provider: provider, magpie_model: model, magpie_models: requested.models, magpie_account: account || null, start: requested.start !== false })
         try {
-          if (requested.create_gemini_env) {
+          if (createManagedGeminiEnv) {
             const vm = result?.vm || result
             const slotId = vm?.magpie_slot || result?.slot?.id || vm?.id || result?.id || requested.id
             await createGeminiEnvironment({
@@ -314,6 +316,7 @@ export function createMagpieSlotsService({ projectRoot, config, createManaged, c
               name: vm?.name || result?.name || requested.name,
               proxy_id: vm?.proxy?.id || result?.proxy?.id || requested.proxy_id,
               runtime: vm?.runtime || result?.runtime || null,
+              ...((vm?.owner_user_id || requested.owner_user_id) ? { owner_user_id: vm?.owner_user_id || requested.owner_user_id } : {}),
               inference_backend: provider,
               magpie_backend: provider,
               magpie_model: model,
@@ -329,7 +332,7 @@ export function createMagpieSlotsService({ projectRoot, config, createManaged, c
           let rollbackError = null
           try {
             if (typeof removeManaged !== 'function') throw unavailable('removeManaged')
-            await removeManaged(result)
+            await removeManaged(result?.vm || result, { deleteEnvironment: false })
           } catch (cause) { rollbackError = cause }
           if (rollbackError) {
             const driftId = result?.vm?.id || result?.id || requested.id || 'managed-slot'
@@ -437,7 +440,7 @@ export function createMagpieSlotsService({ projectRoot, config, createManaged, c
     })
   }
 
-  async function remove(id) {
+  async function remove(id, { deleteEnvironment = true } = {}) {
     return locked(async () => {
       const file = manifestPath()
       const old = readJson(file, { version: 1, slots: {} })
@@ -447,10 +450,11 @@ export function createMagpieSlotsService({ projectRoot, config, createManaged, c
       if (!removed && !vm) throw new Error(`slot ${id} not found`)
       const managed = vm?.magpie_managed === true || vm?.managed === true
       if (managed) {
-        if (typeof parkGeminiEnvironments !== 'function') throw unavailable('parkGeminiEnvironments')
-        await parkGeminiEnvironments(vm, { slot_id: id, remove: true })
+        const removeGemini = deleteEnvironment && isMagpieGeminiVm(vm)
+        if (removeGemini && typeof parkGeminiEnvironments !== 'function') throw unavailable('parkGeminiEnvironments')
         if (typeof removeManaged !== 'function') throw unavailable('removeManaged')
         await removeManaged(vm, { deleteEnvironment: false })
+        if (removeGemini) await parkGeminiEnvironments(vm, { remove: true })
         patchVmRecord(projectRoot, vm.id, { magpie_deleted: true, schedulable: false, status: 'stopped' })
         audit('slot.remove', { id, managed: true })
         return { id, removed: true }
@@ -498,13 +502,8 @@ export function createMagpieSlotsService({ projectRoot, config, createManaged, c
       const old = readJson(file, { version: 1, slots: {} })
       const previous = old.slots && !Array.isArray(old.slots) ? old.slots : Object.fromEntries((old.slots || []).map((slot) => [slot.id, slot]))
       const nextSlots = Object.fromEntries(slots.map(({ id, ...slot }) => [id, { ...(previous[id] || {}), ...slot, base_url: slot.base_url || previous[id]?.base_url, api_key_file: slot.api_key_file || previous[id]?.api_key_file }]))
-      const currentVms = listVms(projectRoot).map((summary) => getVm(projectRoot, summary.id) || summary)
-      const accountOwners = new Map(currentVms.filter((vm) => vm.magpie_slot).map((vm) => [normalizeAccount(vm.magpie_account), vm]))
-      const nativeAccounts = currentVms.filter((vm) => !vm.magpie_slot && vm.status !== 'disabled' && vm.status !== 'dead')
       for (const slot of slots) {
-        const owner = accountOwners.get(normalizeAccount(slot.account))
-        if (owner && owner.id !== slot.id && owner.schedulable !== false) throw Object.assign(new Error(`账号已绑定到槽位 ${owner.id}`), { code: 'duplicate_magpie_account', status: 409 })
-        if (nativeAccounts.some((vm) => String(vm.email || vm.claude?.email || '').toLowerCase() === normalizeAccount(slot.account))) throw Object.assign(new Error('账号已由原生 Claude 槽使用'), { code: 'duplicate_magpie_account', status: 409 })
+        await assertAccountAvailable(slot.account, slot.id)
         const existing = getVm(projectRoot, slot.id)
         if (existing && !existing.magpie_slot) throw Object.assign(new Error(`槽位 ID ${slot.id} 已被普通 VM 使用`), { code: 'magpie_slot_id_conflict', status: 409 })
       }

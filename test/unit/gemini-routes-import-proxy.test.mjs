@@ -19,7 +19,7 @@ const baseEnv = {
   auth_method: 'oauth',
 }
 
-function makePanel({ proxies = [], callHost, owners = new Map(), slotPrefs = null }) {
+function makePanel({ proxies = [], callHost, owners = new Map(), slotPrefs = null, magpieService, authorizeManagedGemini }) {
   const response = { setHeader() {} }
   const proxyPool = () => ({
     snapshot: ({ ownerUserId = null } = {}) => ({
@@ -45,6 +45,8 @@ function makePanel({ proxies = [], callHost, owners = new Map(), slotPrefs = nul
     proxyPool,
     geminiOwnersRepo,
     geminiSlotPrefs: slotPrefs,
+    getMagpieSlotsService: magpieService,
+    authorizeManagedGemini,
     callHost,
   })
   return (method, pathname, body) => panel({ method, pathname, body }, response, pathname)
@@ -1072,4 +1074,118 @@ test('Gemini panel integrates slotRegistry g-XX carry across replacement import 
   assert.equal(deleted.status, 200)
   assert.equal(slotRegistry.getByRawId('gemini-bbbbbbbbbbbbbbbbbbbbbbbb').active, false)
   assert.equal(lifecycleTracker.getSlotLifecycleSummary('gemini:gemini-bbbbbbbbbbbbbbbbbbbbbbbb'), null)
+})
+
+
+test('managed Gemini uses Google authorization and keeps the credential inside the host-to-slot handoff', async () => {
+  const slotPrefs = createGeminiSlotPrefs()
+  const slotId = 'magpie-agy-slot'
+  const credential = 'private-test-credential'
+  slotPrefs.patch(baseEnv.id, {
+    inference_backend: 'agy-cli',
+    magpie_slot_id: slotId,
+    magpie_model: 'agy-cli/gemini-4-flash',
+  })
+  let verified = false
+  let admitProxy = false
+  let acceptAccount = false
+  let hostSupportsManagedAuthorization = false
+  const calls = []
+  const run = makePanel({
+    proxies: [{ id: 'px-platform', enabled: true, status: 'ok', url: 'socks5h://192.0.2.8:1080' }],
+    slotPrefs,
+    magpieService: { list: async () => ({ slots: [{
+      id: slotId, vm_id: 'vm-agy', mode: 'managed', backend: 'agy-cli',
+      model: 'agy-cli/gemini-4-flash', status: 'running', schedulable: verified,
+      login: { account_verified: verified },
+    }] }) },
+    authorizeManagedGemini: async (binding) => {
+      assert.equal(binding.vmId, 'vm-agy')
+      assert.equal(binding.proxyId, baseEnv.proxy_id)
+      if (!admitProxy) return { ok: false, code: 'magpie_login_egress_mismatch' }
+      if (!binding.credential) return { ok: true, egressIp: '192.0.2.8' }
+      assert.equal(binding.credential, credential)
+      if (!acceptAccount) return { ok: false, code: 'duplicate_magpie_account' }
+      verified = true
+      return { ok: true, verified: true }
+    },
+    callHost: async (op, body) => {
+      calls.push(op)
+      if (op === 'get') {
+        return hostSupportsManagedAuthorization
+          ? { ...baseEnv, managed_magpie_authorization: true }
+          : baseEnv
+      }
+      if (op === 'complete') return baseEnv
+      assert.equal(body.managed_magpie_slot_id, slotId)
+      assert.equal(body.proxy_id, baseEnv.proxy_id)
+      assert.equal(body.request_ip_address, '192.0.2.8')
+      if (op === 'authorize') {
+        return { url: 'https://accounts.google.com/o/oauth2/auth?redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&response_type=code&code_challenge_method=S256&state=test&code_challenge=test', attempt_id: 'attempt-1' }
+      }
+      assert.equal(op, 'managed-auth-handoff')
+      assert.equal(body.attempt_id, 'attempt-1')
+      assert.equal(body.code, undefined)
+      return { credential }
+    },
+  })
+  const url = `${root}/environments/${baseEnv.id}/authorization`
+  const outdated = await run('POST', url)
+  assert.equal(outdated.status, 503)
+  assert.equal(outdated.body.error.code, 'magpie_gemini_host_update_required')
+  assert.deepEqual(calls.splice(0), ['get'])
+  hostSupportsManagedAuthorization = true
+  const blocked = await run('POST', url)
+  assert.equal(blocked.status, 409)
+  assert.deepEqual(calls, ['get'])
+  admitProxy = true
+  const challenge = await run('POST', url)
+  assert.equal(challenge.status, 200, JSON.stringify(challenge.body))
+  const rejected = await run('PUT', url, { attempt_id: 'attempt-1', code: '4/test-code' })
+  assert.equal(rejected.status, 409)
+  assert.equal(rejected.body.error.code, 'duplicate_magpie_account')
+  assert.equal(verified, false)
+  acceptAccount = true
+  const completed = await run('PUT', url, { attempt_id: 'attempt-1', code: '4/test-code' })
+  assert.equal(completed.status, 200, JSON.stringify(completed.body))
+  assert.equal(completed.body.data.magpie_account_verified, true)
+  assert.equal(completed.body.data.managed_magpie_vm_id, 'vm-agy')
+  assert.equal(JSON.stringify(completed.body).includes(credential), false)
+  assert.ok(calls.includes('managed-auth-handoff'))
+})
+
+
+test('deleting a managed Gemini environment removes its backing VM before deleting the host environment', async () => {
+  const slotPrefs = createGeminiSlotPrefs()
+  slotPrefs.patch(baseEnv.id, {
+    inference_backend: 'agy-cli',
+    magpie_slot_id: 'test-managed-agy',
+    magpie_model: 'agy-cli/gemini-4-flash',
+  })
+  const operations = []
+  const run = makePanel({
+    slotPrefs,
+    magpieService: {
+      list: async () => ({ slots: [{
+        id: 'test-managed-agy', vm_id: 'test-vm', mode: 'managed', backend: 'agy-cli',
+        model: 'agy-cli/gemini-4-flash', status: 'stopped',
+      }] }),
+      remove: async (id, options) => {
+        operations.push('remove-vm')
+        assert.equal(id, 'test-managed-agy')
+        assert.deepEqual(options, { deleteEnvironment: false })
+      },
+    },
+    callHost: async (op, payload) => {
+      if (op === 'get') return baseEnv
+      assert.equal(op, 'delete')
+      assert.equal(payload.id, baseEnv.id)
+      operations.push('remove-environment')
+      return {}
+    },
+  })
+  const result = await run('DELETE', `${root}/environments/${baseEnv.id}`)
+  assert.equal(result.status, 200, JSON.stringify(result.body))
+  assert.deepEqual(operations, ['remove-vm', 'remove-environment'])
+  assert.equal(slotPrefs.resolved(baseEnv.id).magpie_slot_id, null)
 })

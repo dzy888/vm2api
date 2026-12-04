@@ -48,6 +48,8 @@ import { geminiConfigQueryOptions } from '@/features/settings/queries'
 import { usersQueryOptions } from '@/features/users/queries'
 import { CredentialLifecyclePanel } from '@/features/vm/credential-lifecycle-panel'
 import { geminiSlot } from '@/features/vm/gemini-slot'
+import { CreateVmDialog } from '@/features/vm/create-vm-dialog'
+import { vmsListQueryOptions } from '@/features/vm/queries'
 import { SubscriptionExpiryDialog } from '@/features/vm/subscription-expiry-dialog'
 import { resolveOwnerUsername } from '@/features/vm/vm-owner'
 import { useVmPerms } from '@/features/vm/vm-perms'
@@ -250,6 +252,9 @@ export type GeminiEnvironment = GeminiPanelEvidence & {
   auth_method: 'oauth' | 'api_key'
   inference_backend?: 'native' | 'agy-cli' | 'claude'
   magpie_slot_id?: string | null
+  managed_magpie_vm_id?: string | null
+  managed_magpie_status?: string | null
+  magpie_account_verified?: boolean
   magpie_model?: string | null
   oauth_imported?: boolean
   kernel_version: string | null
@@ -747,7 +752,7 @@ function GeminiBasicPrefs({
       const payload: Record<string, unknown> = {
         name: name.trim(),
         schedule_level: levelMode === 'manual' ? level : null,
-        inference_backend: inferenceBackend,
+        ...(!environment.managed_magpie_vm_id ? { inference_backend: inferenceBackend } : {}),
       }
       if (inferenceBackend === 'native') {
         payload.magpie_model = null
@@ -828,14 +833,16 @@ function GeminiBasicPrefs({
             id={`gemini-pref-backend-${environment.id}`}
             className='h-10 w-full rounded-md border border-input bg-background px-3 text-sm'
             value={inferenceBackend}
-            disabled={busy || save.isPending}
+            disabled={busy || save.isPending || Boolean(environment.managed_magpie_vm_id)}
             onChange={(event) =>
               setInferenceBackend(event.target.value as typeof inferenceBackend)
             }
           >
             <option value='native'>CRAGGemini / agy</option>
             <option value='agy-cli'>Magpie / agy CLI</option>
-            <option value='claude'>Magpie / Claude Code</option>
+            {environment.inference_backend === 'claude' ? (
+              <option value='claude' disabled>Magpie / Claude Code（旧绑定）</option>
+            ) : null}
           </select>
         </div>
         {inferenceBackend !== 'native' ? (
@@ -1460,6 +1467,7 @@ export function GeminiAuthorizationChallenge({
   url,
   code,
   busy,
+  submitting = false,
   onCodeChange,
   onSubmit,
 }: {
@@ -1467,6 +1475,7 @@ export function GeminiAuthorizationChallenge({
   url: string
   code: string
   busy: boolean
+  submitting?: boolean
   onCodeChange: (value: string) => void
   onSubmit: () => void
 }) {
@@ -1539,11 +1548,40 @@ export function GeminiAuthorizationChallenge({
         value={code}
         onChange={(event) => onCodeChange(event.target.value)}
       />
-      <Button type='submit' disabled={busy || !code.trim()}>
+      <Button
+        type='submit'
+        loading={submitting}
+        disabled={busy || !code.trim()}
+      >
         提交授权码
       </Button>
+      {submitting ? (
+        <p role='status' className='text-sm text-muted-foreground'>
+          正在提交授权码…
+        </p>
+      ) : null}
     </form>
   )
+}
+
+async function requestGeminiAuthorization<T>(
+  path: string,
+  options: RequestInit
+): Promise<T> {
+  const starting = options.method === 'POST'
+  const signal = AbortSignal.timeout(starting ? 40_000 : 120_000)
+  try {
+    const response = await api<T>(path, { ...options, signal })
+    signal.throwIfAborted()
+    return response
+  } catch (error) {
+    if (!signal.aborted) throw error
+    throw new Error(
+      starting
+        ? '获取 Google 授权链接超时，请重试。'
+        : '提交 Google 授权码超时，请刷新环境状态确认授权结果。'
+    )
+  }
 }
 
 export function GeminiEnvironments({
@@ -1577,10 +1615,7 @@ export function GeminiEnvironments({
   const [authMethod, setAuthMethod] = useState<
     GeminiEnvironment['auth_method'] | 'oauth_file'
   >('oauth')
-  const [createInferenceBackend, setCreateInferenceBackend] = useState<
-    'native' | 'agy-cli' | 'claude'
-  >('native')
-  const [createMagpieModel, setCreateMagpieModel] = useState('')
+  const [createMagpieOpen, setCreateMagpieOpen] = useState(false)
   const [apiKey, setApiKey] = useState('')
   const [accountFile, setAccountFile] = useState<File | null>(null)
   const [accountText, setAccountText] = useState('')
@@ -1689,6 +1724,8 @@ export function GeminiEnvironments({
       type:
         | 'create'
         | 'authorize'
+        | 'start'
+        | 'stop'
         | 'complete'
         | 'disable'
         | 'delete'
@@ -1701,21 +1738,6 @@ export function GeminiEnvironments({
     }) => {
       const resource = `${ROOT}/environments${action.id ? `/${encodeURIComponent(action.id)}` : ''}`
       if (action.type === 'create') {
-        const magpieModel = createMagpieModel.trim()
-        if (
-          createInferenceBackend !== 'native' &&
-          (!magpieModel.startsWith(`${createInferenceBackend}/`) ||
-            magpieModel.length > 140)
-        ) {
-          throw new Error(`Magpie 模型需填写 ${createInferenceBackend}/<model>`)
-        }
-        const inferenceFields =
-          createInferenceBackend === 'native'
-            ? {}
-            : {
-                inference_backend: createInferenceBackend,
-                magpie_model: magpieModel,
-              }
         let parsedResult = accountImport
         if (authMethod === 'oauth_file' && !parsedResult) {
           parsedResult = accountFile
@@ -1747,7 +1769,6 @@ export function GeminiEnvironments({
                   proxy_id: proxyId,
                   auth_method: item.kind === 'api_key' ? 'api_key' : 'oauth',
                   telemetry_enabled: telemetryEnabled,
-                  ...inferenceFields,
                   ...(item.kind === 'oauth'
                     ? { oauth_account: item.oauth_account }
                     : {}),
@@ -1822,7 +1843,6 @@ export function GeminiEnvironments({
             proxy_id: proxyId,
             auth_method: effectiveMethod,
             telemetry_enabled: telemetryEnabled,
-            ...inferenceFields,
             ...(effectiveOAuthAccount
               ? { oauth_account: effectiveOAuthAccount }
               : {}),
@@ -1847,24 +1867,34 @@ export function GeminiEnvironments({
         return
       }
       if (action.type === 'authorize' && action.id) {
-        const auth = await api<Authorization>(`${resource}/authorization`, {
-          method: 'POST',
-        })
-        setChallenge({ ...auth, id: action.id })
+        setChallenge(null)
         setCode('')
+        const auth = await requestGeminiAuthorization<Authorization>(
+          `${resource}/authorization`,
+          { method: 'POST' }
+        )
+        setChallenge({ ...auth, id: action.id })
         return
       }
       if (action.type === 'complete') {
         if (!challenge || challenge.id !== action.id) {
           throw new Error('授权会话已失效，请重新发起 Google 授权。')
         }
-        await api<GeminiEnvironment>(`${resource}/authorization`, {
-          method: 'PUT',
-          body: JSON.stringify({
-            attempt_id: challenge.attempt_id,
-            code: code.trim(),
-          }),
-        })
+        await requestGeminiAuthorization<GeminiEnvironment>(
+          `${resource}/authorization`,
+          {
+            method: 'PUT',
+            body: JSON.stringify({
+              attempt_id: challenge.attempt_id,
+              code: code.trim(),
+            }),
+          }
+        )
+      }
+      if ((action.type === 'start' || action.type === 'stop') && action.id) {
+        const slot = inventory.data?.environments.find((env) => env.id === action.id)
+        if (!slot?.managed_magpie_vm_id) throw new Error('关联的 Magpie 槽位不可用')
+        await api(`/api/panel/vms/${encodeURIComponent(slot.managed_magpie_vm_id)}/${action.type}`, { method: 'POST' })
       }
       if (action.type === 'disable')
         await api(`${resource}/disable`, { method: 'POST' })
@@ -1887,7 +1917,22 @@ export function GeminiEnvironments({
       setCode('')
       setDeleteId(null)
     },
-    onSettled: () => client.invalidateQueries({ queryKey: QUERY_KEY }),
+    onSettled: (_data, _error, action) => {
+      const refreshInventory = client.invalidateQueries({ queryKey: QUERY_KEY })
+      if (action.type === 'authorize') {
+        void refreshInventory
+        return
+      }
+      const refresh = Promise.all([
+        refreshInventory,
+        client.invalidateQueries({ queryKey: vmsListQueryOptions().queryKey }),
+      ])
+      if (action.type === 'complete') {
+        void refresh
+        return
+      }
+      return refresh
+    },
   })
 
   if (inventory.isPending)
@@ -1930,6 +1975,21 @@ export function GeminiEnvironments({
     ? (proxyPool.find((item) => item.id === environment.proxy_id) ?? null)
     : null
 
+  const magpieRuntime = environment?.managed_magpie_vm_id
+  const magpieRunning = environment?.managed_magpie_status === 'running'
+  const authorizationAction =
+    environment && operation.variables?.id === environment.id
+      ? operation.variables.type
+      : null
+  const requestingAuthorization =
+    operation.isPending && authorizationAction === 'authorize'
+  const submittingAuthorization =
+    operation.isPending && authorizationAction === 'complete'
+  const authorizationError =
+    operation.isError &&
+    (authorizationAction === 'authorize' || authorizationAction === 'complete')
+      ? operation.error
+      : null
   const account = environment ? (
     <div className='space-y-4'>
       {isImport ? <h3 className='font-medium'>{environment.name}</h3> : null}
@@ -1945,13 +2005,25 @@ export function GeminiEnvironments({
       />
       <EnvironmentData environment={environment} proxy={boundProxy} now={now} />
       <div className='flex flex-wrap gap-2'>
+        {magpieRuntime ? (
+          <Button
+            type='button'
+            variant='outline'
+            disabled={busy}
+            onClick={() => operation.mutate({ type: magpieRunning ? 'stop' : 'start', id: environment.id })}
+          >
+            {magpieRunning ? '停止槽位' : '启动槽位'}
+          </Button>
+        ) : null}
         {environment.auth_method !== 'api_key' ? (
           <Button
             type='button'
             variant='outline'
+            loading={requestingAuthorization}
             disabled={
               busy ||
               !canInstall ||
+              Boolean(magpieRuntime && !magpieRunning) ||
               Boolean(inventory.data.oauth_runtime_issue) ||
               environment.proxy_ready === false
             }
@@ -1961,7 +2033,7 @@ export function GeminiEnvironments({
           >
             {environment.oauth_imported
               ? '完成官方 Google 授权'
-              : environment.auth_state === 'authorized'
+              : environment.auth_state === 'authorized' && (!magpieRuntime || environment.magpie_account_verified)
                 ? '重新授权'
                 : 'Google 授权'}
           </Button>
@@ -2110,20 +2182,27 @@ export function GeminiEnvironments({
           />
         )
       ) : null}
-      {payloadReady &&
-      challenge?.id === environment.id &&
-      environment.auth_state === 'authorizing' ? (
+      {requestingAuthorization ? (
+        <p role='status' className='text-sm text-muted-foreground'>
+          正在获取 Google 授权链接…
+        </p>
+      ) : null}
+      {challenge?.id === environment.id ? (
         <GeminiAuthorizationChallenge
           key={challenge.attempt_id}
           environmentId={environment.id}
           url={challenge.url}
           code={code}
           busy={busy}
+          submitting={submittingAuthorization}
           onCodeChange={setCode}
           onSubmit={() =>
             operation.mutate({ type: 'complete', id: environment.id })
           }
         />
+      ) : null}
+      {authorizationError ? (
+        <GeminiOperationError error={authorizationError} />
       ) : null}
     </div>
   ) : null
@@ -2189,6 +2268,19 @@ export function GeminiEnvironments({
               </Link>
             </Button>
           ) : null}
+        </div>
+      ) : null}
+      {isImport ? (
+        <div>
+          <Button type='button' variant='outline' onClick={() => setCreateMagpieOpen(true)}>
+            创建 Magpie + Gemini
+          </Button>
+          <CreateVmDialog
+            open={createMagpieOpen}
+            onOpenChange={setCreateMagpieOpen}
+            initialPlatform='gemini'
+            startWithMagpie
+          />
         </div>
       ) : null}
       {isImport ? (
@@ -2443,66 +2535,6 @@ export function GeminiEnvironments({
               ))}
             </select>
           </div>
-          <div className='space-y-2 rounded-md border p-3'>
-            <Label htmlFor='gemini-create-backend'>创建时选择推理后端</Label>
-            <select
-              id='gemini-create-backend'
-              className='h-10 w-full rounded-md border border-input bg-background px-3 text-sm'
-              value={createInferenceBackend}
-              disabled={busy}
-              onChange={(event) => {
-                const next = event.target.value as typeof createInferenceBackend
-                setCreateInferenceBackend(next)
-                if (next === 'native') setCreateMagpieModel('')
-                else if (!createMagpieModel.startsWith(`${next}/`)) {
-                  setCreateMagpieModel(
-                    next === 'agy-cli'
-                      ? 'agy-cli/gemini-4-flash'
-                      : 'claude/claude-sonnet-5-5'
-                  )
-                }
-              }}
-            >
-              <option value='native'>CRAGGemini 官方 / 自研内核</option>
-              <option value='agy-cli'>Magpie / agy CLI</option>
-              <option value='claude'>Magpie / Claude Code</option>
-            </select>
-            {createInferenceBackend !== 'native' ? (
-              <>
-                <Label htmlFor='gemini-create-magpie-model'>Magpie 模型</Label>
-                <Input
-                  id='gemini-create-magpie-model'
-                  value={createMagpieModel}
-                  placeholder={
-                    createInferenceBackend === 'agy-cli'
-                      ? 'agy-cli/gemini-4-flash'
-                      : 'claude/claude-sonnet-5-5'
-                  }
-                  disabled={busy}
-                  onChange={(event) => setCreateMagpieModel(event.target.value)}
-                />
-                <p className='text-xs text-muted-foreground'>
-                  创建环境后，把对应环境 ID 作为 Magpie 内核槽位 ID，并配置相同
-                  backend/model，再开启调度。
-                </p>
-                {createdId ? (
-                  <p
-                    role='status'
-                    className='text-xs font-medium text-[color:var(--status-caution)]'
-                  >
-                    最近创建的环境 ID：
-                    <code className='font-mono'>{createdId}</code>。请先将此 ID
-                    加入 Magpie
-                    manifest；该环境已保持调度关闭，配置完成后再开启。
-                  </p>
-                ) : null}
-              </>
-            ) : (
-              <p className='text-xs text-muted-foreground'>
-                使用 Gemini 宿主当前配置的 CRAGGemini 内核。
-              </p>
-            )}
-          </div>
           <div className='space-y-1.5'>
             <span className='block text-sm font-medium'>Clearcut 遥测</span>
             <GeminiTelemetryTriState
@@ -2549,7 +2581,7 @@ export function GeminiEnvironments({
           Gemini 环境已删除或不可用。
         </p>
       ) : null}
-      {operation.isError ? (
+      {operation.isError && !authorizationError ? (
         <GeminiOperationError error={operation.error} />
       ) : null}
       {environment && !isImport ? (

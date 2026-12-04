@@ -45,10 +45,13 @@ function readAgYCredential(fd) {
     if (!count) break
     size += count
   }
-  if (size < 1 || size > MAX_AGY_CREDENTIAL_BYTES) {
+  return validateAgYCredential(data.subarray(0, size))
+}
+
+function validateAgYCredential(content) {
+  if (content.length < 1 || content.length > MAX_AGY_CREDENTIAL_BYTES) {
     throw failure('magpie_agy_auth_invalid', 'AgY OAuth 凭据必须为 1 到 256 KiB')
   }
-  const content = data.subarray(0, size)
   let document
   try {
     document = JSON.parse(content.toString('utf8'))
@@ -95,7 +98,7 @@ export function hasManagedMagpieAgyCredential(projectRoot, vm) {
   }
 }
 
-function stageAgYCredential(projectRoot, vm, { uid, gid, privileged, sourceFile, required = false, force = false }) {
+function stageAgYCredential(projectRoot, vm, { uid, gid, privileged, sourceFile, oauthCredential, required = false, force = false }) {
   if (!force) {
     try {
       const destination = agyCredentialPath(projectRoot, vm)
@@ -112,8 +115,12 @@ function stageAgYCredential(projectRoot, vm, { uid, gid, privileged, sourceFile,
 
   let credential
   try {
-    if (!sourceFile) throw failure('magpie_agy_auth_missing', '请先配置 KIN_MAGPIE_AGY_AUTH_FILE，再绑定 Gemini 凭据')
-    credential = withPrivateFile(sourceFile, readAgYCredential)
+    if (typeof oauthCredential === 'string') {
+      credential = validateAgYCredential(Buffer.from(oauthCredential, 'utf8'))
+    } else {
+      if (!sourceFile) throw failure('magpie_agy_auth_missing', '请在 Gemini 环境中完成 Google 授权')
+      credential = withPrivateFile(sourceFile, readAgYCredential)
+    }
   } catch (error) {
     if (!required) return null
     if (error.code === 'ENOENT') throw failure('magpie_agy_auth_missing', 'KIN_MAGPIE_AGY_AUTH_FILE 指向的凭据文件不存在')
@@ -150,14 +157,16 @@ function stageAgYCredential(projectRoot, vm, { uid, gid, privileged, sourceFile,
 
 export function installManagedMagpieAgyCredential(projectRoot, vm, {
   agyAuthFile = process.env.KIN_MAGPIE_AGY_AUTH_FILE,
+  oauthCredential,
 } = {}) {
   const sourceFile = String(agyAuthFile ?? '').trim()
   return stageAgYCredential(projectRoot, vm, {
     ...runtimeFileOwner(vm),
     privileged: process.getuid?.() === 0,
     sourceFile,
+    oauthCredential,
     required: true,
-    force: Boolean(sourceFile),
+    force: Boolean(sourceFile || oauthCredential),
   })
 }
 

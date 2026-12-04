@@ -221,8 +221,6 @@ export interface CreateVmDraft {
   setMagpieModel: (value: string) => void
   magpieLimits: MagpieLimits
   setMagpieLimits: (value: MagpieLimits) => void
-  createGeminiEnv: boolean
-  setCreateGeminiEnv: (value: boolean) => void
   create: UseMutationResult<CreateVmResult, Error, void>
   /** 预检未过 / KVM 仍在检测：提交按钮禁用。 */
   blocked: boolean
@@ -324,7 +322,6 @@ export function useCreateVmDraft({
   const [diskOverride, setDiskOverride] = useState<number | null>(null)
   const [magpieModels, setMagpieModels] = useState<Partial<Record<MagpieBackend, string>>>({})
   const [magpieLimits, setMagpieLimits] = useState<MagpieLimits>({})
-  const [createGeminiEnv, setCreateGeminiEnv] = useState(true)
 
   const me = useQuery(meQueryOptions())
   const isAdmin = me.data?.role === 'admin'
@@ -451,7 +448,6 @@ export function useCreateVmDraft({
         diskGb,
         magpieModel,
         magpieLimits,
-        createGeminiEnv,
       })
       const data = await api<CreateVmResponse>(CREATE_VM_ENDPOINT, {
         method: 'POST',
@@ -553,8 +549,6 @@ export function useCreateVmDraft({
     setMagpieModel: (value) => setMagpieModels((models) => ({ ...models, [magpieBackend]: value })),
     magpieLimits,
     setMagpieLimits,
-    createGeminiEnv,
-    setCreateGeminiEnv,
     create,
     blocked: placement.blocked || kvmPending || magpieBlocked,
     placementChecks: preflightChecksFromError(create.error),
@@ -581,7 +575,6 @@ export function buildCreateVmRequest(input: {
   diskGb: number
   magpieModel?: string
   magpieLimits?: MagpieLimits
-  createGeminiEnv?: boolean
 }): Record<string, unknown> {
   const magpie = input.engine === 'magpie'
   if (
@@ -602,7 +595,6 @@ export function buildCreateVmRequest(input: {
             model: magpieModel,
             hypervisor: input.runtimeType,
             osKernel: input.kernel,
-            createGeminiEnv: input.createGeminiEnv,
             ...input.magpieLimits,
           }),
           magpie_backend: magpieBackend,
@@ -965,13 +957,6 @@ export function CreateVmForm({
               </div>
             ))}
           </div>
-          <label className='flex items-center gap-2 text-sm'>
-            <Checkbox
-              checked={d.createGeminiEnv}
-              onCheckedChange={(checked) => d.setCreateGeminiEnv(checked === true)}
-            />
-            创建关联的 Gemini 环境
-          </label>
         </Section>
       ) : null}
 

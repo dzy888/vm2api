@@ -31,7 +31,6 @@ import {
 } from '@/features/import/gemini-operations'
 import { dashboardQueryOptions } from '@/features/overview/queries'
 import { clearVmRestriction } from '@/features/vm/clear-restriction'
-import { geminiSlot } from '@/features/vm/gemini-slot'
 import { vmQueryOptions, vmsListQueryOptions } from '@/features/vm/queries'
 import {
   SchedulableSwitch,
@@ -304,10 +303,7 @@ export function VmActionsProvider({
   if (geminiTarget) {
     const id = geminiTarget.vm.id
     const row = byId(id)
-    const linked = slots?.find(
-      (vm) => vm.linkedGeminiEnvironment?.id === id
-    )?.linkedGeminiEnvironment
-    liveGeminiTarget = row?.gemini ? row : linked ? geminiSlot(linked) : geminiTarget.vm
+    liveGeminiTarget = row?.gemini ? row : geminiTarget.vm
   }
 
   return (

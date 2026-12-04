@@ -6500,6 +6500,7 @@ class Host:
         self.lock = threading.RLock()
         self._spawner = _Spawner()
         self.pending = {}
+        self.managed_auth_handoffs = {}
         self.terminals = {}
         self.runs = {}
         self.native_sessions = {}
@@ -10087,6 +10088,14 @@ class Host:
                     except OSError as err:
                         raise Failure(503) from err
                 env.update(auth_state="authorized", profile=login.attempt)
+                managed_slot = getattr(login, "managed_magpie_slot_id", None)
+                if managed_slot:
+                    self.managed_auth_handoffs[identifier] = {
+                        "slot_id": managed_slot,
+                        "attempt": login.attempt,
+                        "deadline": time.monotonic() + 120,
+                        "proxy_hash": login.proxy_hash,
+                    }
                 self.touch_environment(env)
                 getattr(self, "_periodic_check_error_streaks", {}).pop(identifier, None)
                 env.pop("account", None)
@@ -11544,6 +11553,7 @@ class Host:
                 "payload_state": self.payload_state,
                 "payload_mode": self.payload_mode,
                 "payload_issue": self.payload_issue,
+                "managed_magpie_authorization": True,
             }
         if operation == "license-machine-code":
             return self.run_craggemini_license_cli(env, ["--license-machine-code"])
@@ -11644,6 +11654,7 @@ class Host:
         if operation in ("terminal-start", "terminal-io", "terminal-stop"):
             return self.terminal_request(operation, env, body)
         if operation == "logout":
+            getattr(self, "managed_auth_handoffs", {}).pop(identifier, None)
             if env.get("auth_method", "oauth") != "oauth":
                 raise Failure(409)
             self.cancel_infer(identifier)
@@ -11669,6 +11680,7 @@ class Host:
             self.save()
             return {}
         if operation in ("delete", "disable"):
+            getattr(self, "managed_auth_handoffs", {}).pop(identifier, None)
             self.cancel_infer(identifier)
             self.stop_run(identifier)
             self.stop_native_session(identifier)
@@ -11729,6 +11741,11 @@ class Host:
         if env.get("auth_method", "oauth") != "oauth":
             raise Failure(409)
         if operation == "authorize":
+            managed_slot = body.get("managed_magpie_slot_id")
+            if managed_slot is not None and (
+                not isinstance(managed_slot, str) or not ID.fullmatch(managed_slot)
+            ):
+                raise Failure(400)
             if identifier in self.terminals or self.running(identifier):
                 raise Failure(409, "gemini_terminal_conflict")
             self.ensure_oauth_runtime()
@@ -11745,6 +11762,8 @@ class Host:
                     proxy_url,
                     **({"egress_options": egress_opts} if egress_opts else {}),
                 )
+                login.managed_magpie_slot_id = managed_slot
+                getattr(self, "managed_auth_handoffs", {}).pop(identifier, None)
                 self.pending[identifier] = login
                 return login.challenge()
             except (Failure, OSError, subprocess.SubprocessError) as error:
@@ -11786,6 +11805,41 @@ class Host:
                     file=sys.stderr,
                 )
                 raise Failure(503, code, stage=stage) from error
+        if operation == "managed-auth-handoff":
+            attempt = body.get("attempt_id")
+            slot_id = body.get("managed_magpie_slot_id")
+            proxy_hash = hashlib.sha256(proxy_url.encode()).digest()
+            handoffs = self.managed_auth_handoffs
+            handoff = handoffs.get(identifier)
+            login = self.pending.get(identifier)
+            if (
+                login
+                and login.sent
+                and login.attempt == attempt
+                and getattr(login, "managed_magpie_slot_id", None) == slot_id
+                and slot_id is not None
+                and secrets.compare_digest(login.proxy_hash, proxy_hash)
+            ):
+                return {"pending": True}
+            if handoff and time.monotonic() >= handoff["deadline"]:
+                handoffs.pop(identifier)
+                handoff = None
+            if (
+                not handoff
+                or handoff["slot_id"] != slot_id
+                or handoff["attempt"] != attempt
+                or env.get("profile") != attempt
+                or env.get("auth_state") != "authorized"
+                or not secrets.compare_digest(handoff["proxy_hash"], proxy_hash)
+            ):
+                raise Failure(409, "gemini_authorization_unavailable")
+            loaded = profile_secrets(
+                self.directory / identifier / attempt, self.env_uid(env), include_raw=True
+            )
+            if not loaded:
+                raise Failure(409, "gemini_authorization_unavailable")
+            del handoffs[identifier]
+            return {"credential": loaded[1].decode("utf-8")}
         if operation == "complete":
             self.ensure_payload(legacy_install=False)
             login = self.pending.get(identifier)
@@ -13024,6 +13078,7 @@ class ControlHandler(BaseHTTPRequestHandler):
                 "create",
                 "authorize",
                 "complete",
+                "managed-auth-handoff",
                 "refresh",
                 "disable",
                 "delete",
@@ -13062,11 +13117,14 @@ class ControlHandler(BaseHTTPRequestHandler):
             body = json.loads(self.rfile.read(length))
             if not isinstance(body, dict):
                 raise Failure(400)
-            if operation in (
+            maintenance_operations = (
                 "install-payload",
                 "maintenance-status",
                 "maintenance-quiesce",
                 "maintenance-sandbox",
+            )
+            if operation in maintenance_operations or operation == "managed-auth-handoff" or (
+                operation == "authorize" and "managed_magpie_slot_id" in body
             ):
                 _, uid, _ = struct.unpack(
                     "3i",
@@ -13081,7 +13139,7 @@ class ControlHandler(BaseHTTPRequestHandler):
                         set(body) != {"force"} or type(body["force"]) is not bool
                     ):
                         raise Failure(400)
-                elif body:
+                elif operation in maintenance_operations and body:
                     raise Failure(400)
             status, payload = 200, self.server.host.request(operation, body)
         except Failure as error:

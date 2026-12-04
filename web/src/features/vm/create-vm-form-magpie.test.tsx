@@ -55,7 +55,6 @@ const baseDraft = {
   desktopAllowed: false,
   magpieModel: '',
   magpieLimits: {},
-  createGeminiEnv: true,
   create: { isPending: false, mutate: () => {} },
   blocked: false,
   placementChecks: [],
@@ -150,7 +149,7 @@ describe('unified Magpie create form', () => {
       magpie_backend: 'claude',
       magpie_model: 'claude/claude-sonnet-5-5',
       magpie_models: ['claude/*'],
-      create_gemini_env: true,
+      create_gemini_env: false,
       auto_allocate_proxy: true,
     })
     expect(claude).not.toHaveProperty('magpie_account')
@@ -165,6 +164,7 @@ describe('unified Magpie create form', () => {
       magpie_backend: 'agy-cli',
       magpie_model: 'agy-cli/gemini-4-flash',
       magpie_models: ['agy-cli/*'],
+      create_gemini_env: true,
     })
 
     const customModel = buildCreateVmRequest({
@@ -178,7 +178,6 @@ describe('unified Magpie create form', () => {
         queueWaitSeconds: 5,
         minIntervalMs: 100,
       },
-      createGeminiEnv: false,
     })
     expect(customModel).toMatchObject({
       magpie_model: 'agy-cli/gemini-2.5-pro',
@@ -187,7 +186,7 @@ describe('unified Magpie create form', () => {
       queue_limit: 0,
       queue_wait_seconds: 5,
       min_interval_ms: 100,
-      create_gemini_env: false,
+      create_gemini_env: true,
     })
 
     const gpt = buildCreateVmRequest({

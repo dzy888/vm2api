@@ -256,7 +256,7 @@ import {
 import { fillVmTimezoneFromExit, syncVmTimezoneFromProxy } from '../vm/proxy-timezone.mjs'
 import { proxyScheme } from '../vm/proxy-pool.mjs'
 import { validTimezone } from '../core/timezone.mjs'
-import { stampVmKind, isCodexVm, isManagedMagpieVm } from '../vm/vm-kind.mjs'
+import { stampVmKind, isCodexVm, isMagpieGeminiVm, isManagedMagpieVm } from '../vm/vm-kind.mjs'
 import { checkMagpieIdentity, managedMagpieIdentityMatrix, prepareMagpieIdentity } from '../vm/magpie-identity.mjs'
 import { magpieEgressReady, magpieProxyFingerprint, probeManagedMagpieEgress } from '../vm/magpie-egress.mjs'
 import {
@@ -1014,6 +1014,7 @@ export function createPanelHandler(ctx) {
     geminiSlotPrefs: ctx.geminiSlotPrefs || null,
     getMagpieSlotsService: ctx.getMagpieSlotsService || (() => ctx.magpieSlotsService),
     geminiScheduler: ctx.geminiScheduler || null,
+    authorizeManagedGemini: ctx.authorizeManagedGemini,
     panelUsers: ctx.panelUsers || null,
     requestLog: ctx.requestLog || null,
     getRoutingConfig: () => ctx.routingConfig || {},
@@ -3321,7 +3322,7 @@ export function createPanelHandler(ctx) {
       patchVmRecord(cfg.paths.project, id, { status: 'stopped' })
     }
     const saved = getVm(cfg.paths.project, id) || vm
-    if (managedMagpieCreate && body.create_gemini_env === true && options.skipGeminiEnvironment !== true) {
+    if (managedMagpieCreate && magpieBackend === 'agy-cli' && body.create_gemini_env !== false && options.skipGeminiEnvironment !== true) {
       try {
         const createEnvironment = ctx.createGeminiEnvironment || ctx.magpieGeminiEnvironment
         if (typeof createEnvironment !== 'function') {
@@ -3335,6 +3336,7 @@ export function createPanelHandler(ctx) {
           name: saved.name,
           proxy_id: saved.proxy?.id,
           runtime: saved.runtime,
+          owner_user_id: saved.owner_user_id,
           inference_backend: magpieBackend,
           magpie_backend: magpieBackend,
           magpie_model: magpieModel,
@@ -8155,11 +8157,20 @@ export function createPanelHandler(ctx) {
             const chat = path.join(cfg.paths.project, 'vms', `${id}-chat.json`)
             if (fs.existsSync(chat)) fs.unlinkSync(chat)
           } catch {}
+          let environmentCleanupPending = false
+          if (isManagedMagpieVm(vm) && isMagpieGeminiVm(vm) && req[INTEGRATION_DELEGATED] !== true) {
+            try {
+              await geminiPanel.parkMagpieEnvironments(vm, { remove: true })
+            } catch {
+              environmentCleanupPending = true
+            }
+          }
           return json(
             res,
             200,
             panel.ok({
               deleted: id,
+              ...(environmentCleanupPending && { gemini_environment_cleanup_pending: true }),
               ...(gone.reclaim_pending && { reclaim_pending: true }),
               ...(gone.node && { remote_teardown: 'skipped', node_state: gone.node.state }),
             }),

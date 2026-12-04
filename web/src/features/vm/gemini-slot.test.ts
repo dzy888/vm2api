@@ -66,10 +66,17 @@ describe('managed Magpie rows in the slot list', () => {
         available: true,
         environments: [linked],
       })
-      expect(rows).toEqual([
-        { ...vm, magpie_provider: backend, linkedGeminiEnvironment: linked },
-      ])
-      expect(isGeminiVm(rows[0])).toBe(backend === 'agy-cli')
+      expect(rows).toHaveLength(1)
+      if (backend === 'agy-cli') {
+        expect(rows[0]).toMatchObject({
+          id: linked.id,
+          gemini: linked,
+          magpie_provider: 'agy-cli',
+          magpie_slot: vm.magpie_slot,
+        })
+      } else {
+        expect(rows[0]).toEqual(vm)
+      }
     }
   )
 

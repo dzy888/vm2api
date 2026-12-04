@@ -92,7 +92,7 @@ import { proxyBlockedReason } from '../vm/proxy-policy.mjs'
 import { isKvmRuntime } from '../vm/runtime-kind.mjs'
 import { effectiveSlotCount, isHeadlessBridgeSlot } from '../vm/slot-capacity.mjs'
 import { activeCragManifestForSlot, resolveKernelDataplane } from '../vm/slot-engine.mjs'
-import { isCodexVm } from '../vm/vm-kind.mjs'
+import { isClaudeVm, isCodexVm, isMagpieGeminiVm } from '../vm/vm-kind.mjs'
 import { getVm, listVms } from '../vm/vm-registry.mjs'
 import { readWorkerEgressMode, readWorkerProxyEndpoint } from '../vm/vm-runtime.mjs'
 import { kernelFaults } from '../transport/rust-kernel-client.mjs'
@@ -831,7 +831,7 @@ function collectVmHealthCapabilities(vm, projectRoot = '', health = null, routin
     caps.size === 0 &&
     projectRoot &&
     vm &&
-    !isCodexVm(vm) &&
+    isClaudeVm(vm) &&
     (isCustomOsSlot(vm) || resolveKernelDataplane(vm, routing || {}) === 'crag')
   ) {
     try {
@@ -1638,7 +1638,7 @@ export class SchedulerRuntime {
 
   #candidateClaudeVms(vmsHint = null) {
     if (Array.isArray(vmsHint)) {
-      return vmsHint.filter((vm) => vm?.id && !isCodexVm(vm))
+      return vmsHint.filter((vm) => vm?.id && isClaudeVm(vm))
     }
     const out = []
     for (const [nodeKey, nodeCfg] of this.#nodesByKey.entries()) {
@@ -1660,10 +1660,10 @@ export class SchedulerRuntime {
   #resolveClaudeVmById(vmId) {
     const id = String(vmId || '').trim()
     if (!id) return null
-    const live = (this.#getVms() || []).find((vm) => vm?.id === id && !isCodexVm(vm))
+    const live = (this.#getVms() || []).find((vm) => vm?.id === id && isClaudeVm(vm))
     if (live) return live
     const inv = this.#inventoryByKey.get(formatNodeKey('claude_vm', id))?.item
-    return inv && !isCodexVm(inv) ? inv : null
+    return inv && isClaudeVm(inv) ? inv : null
   }
 
   #ensureDailySessionHeartbeat() {
@@ -1689,7 +1689,7 @@ export class SchedulerRuntime {
   }
 
   #isClaudeQuotaGuardBlocking(vm, now = Date.now()) {
-    if (!vm?.id || isCodexVm(vm)) return false
+    if (!vm?.id || !isClaudeVm(vm)) return false
     const cache = this.#resolveSnapshotCache()
     const schedSnap =
       cache?.getSchedulingSnapshotSync?.(() => this.#loadSchedulingSnapshotSync({ vmsHint: [vm] }), { now }) || null
@@ -1710,14 +1710,14 @@ export class SchedulerRuntime {
     const targetAccountKey = vm ? resolveAccountSessionKey(vm) : ''
     if (targetAccountKey) {
       for (const candidate of this.#getVms() || []) {
-        if (!candidate?.id || isCodexVm(candidate)) continue
+        if (!candidate?.id || !isClaudeVm(candidate)) continue
         if (resolveAccountSessionKey(candidate) !== targetAccountKey) continue
         targets.set(formatNodeKey('claude_vm', candidate.id), candidate)
       }
       for (const [key, rec] of this.#inventoryByKey.entries()) {
         if (!key.startsWith('claude_vm:') || targets.has(key)) continue
         const candidate = rec?.item
-        if (!candidate || isCodexVm(candidate)) continue
+        if (!candidate || !isClaudeVm(candidate)) continue
         if (resolveAccountSessionKey(candidate) !== targetAccountKey) continue
         targets.set(key, candidate)
       }
@@ -2340,7 +2340,7 @@ export class SchedulerRuntime {
 
     for (let i = 0; i < vms.length; i += 1) {
       const rawVm = vms[i]
-      if (!rawVm?.id) continue
+      if (!rawVm?.id || isMagpieGeminiVm(rawVm)) continue
       const codex = isCodexVm(rawVm)
       const codexRt = codex ? this.#resolveCodexRuntime(rawVm.id, schedSnap) : null
       const vm = codexRt ? mergeCodexRuntimeIntoVm(rawVm, codexRt) : rawVm
@@ -2739,7 +2739,7 @@ export class SchedulerRuntime {
     const gateCtx = this.#claudeNodeGateContext(schedSnap)
 
     for (const rawVm of vms) {
-      if (!rawVm?.id) continue
+      if (!rawVm?.id || isMagpieGeminiVm(rawVm)) continue
       const codex = isCodexVm(rawVm)
       const codexRt = codex ? this.#resolveCodexRuntime(rawVm.id, schedSnap) : null
       const vm = codexRt ? mergeCodexRuntimeIntoVm(rawVm, codexRt) : rawVm
@@ -3992,7 +3992,7 @@ export class SchedulerRuntime {
       }
     }
     for (const vm of this.#getVms() || []) {
-      if (!vm?.id || isCodexVm(vm)) continue
+      if (!vm?.id || !isClaudeVm(vm)) continue
       if (accSet.has(resolveAccountSessionKey(vm))) {
         keys.add(formatNodeKey('claude_vm', vm.id))
       }

@@ -27,7 +27,7 @@ import { applyVmQuotaConfig, applyVmQuotaPolicy, vmQuotaOverrideOf } from '../po
 import { splitBlocksModel } from '../pool/weekly-split.mjs'
 import { vmHasClaudeCredential } from '../vm/vm-registry.mjs'
 import { magpieEgressReady } from '../vm/magpie-egress.mjs'
-import { isManagedMagpieVm } from '../vm/vm-kind.mjs'
+import { isMagpieGeminiVm, isManagedMagpieVm } from '../vm/vm-kind.mjs'
 import { rustKernelBusy, rustKernelProcessUp, rustKernelReachable } from '../transport/rust-kernel-client.mjs'
 
 /** 238 pool-scheduler `cooldownActive`. */
@@ -126,6 +126,7 @@ export function claudeNodeGate({
   now = Date.now(),
 } = {}) {
   if (!vm) return null
+  if (isMagpieGeminiVm(vm)) return 'model_not_supported'
   const magpieRuntime = isMagpieRuntimeSlot(vm)
   if (magpieRuntime && !isManagedMagpieVm(vm)) return 'magpie_legacy_runtime_disabled'
   // PS238 checkEligibility: accounts row disabled.

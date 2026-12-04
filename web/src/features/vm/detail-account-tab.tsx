@@ -16,7 +16,7 @@ import { extraUsageText } from '@/lib/fable-status'
 import { fmtExpiresAt, fmtNum, pct } from '@/lib/format'
 import { resolveSubscriptionExpiry } from '@/lib/subscription-expiry'
 import { cn } from '@/lib/utils'
-import { isCodexVm, slotRawEmail } from '@/lib/vm-kind'
+import { isCodexVm, isGeminiVm, slotRawEmail } from '@/lib/vm-kind'
 import { claudeTier, credExpiry } from '@/lib/vm-status'
 import { useNow } from '@/hooks/use-now'
 import { Button } from '@/components/ui/button'
@@ -118,7 +118,10 @@ export function VmAccountTab(props: VmAccountTabProps) {
       forceMount
       className='space-y-3 pt-3 data-[state=inactive]:hidden'
     >
-      {vm.managed && vm.magpie_slot && perms.admin ? (
+      {vm.managed && vm.magpie_slot && isGeminiVm(vm) ? (
+        <p className='text-sm text-muted-foreground'>请从槽位列表打开关联的 Gemini 环境进行 Google 授权。</p>
+      ) : null}
+      {vm.managed && vm.magpie_slot && !isGeminiVm(vm) && perms.admin ? (
         <Card>
           <CardHeader className='pb-2'>
             <CardTitle className='text-sm'>Magpie 账号</CardTitle>

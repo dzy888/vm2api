@@ -20,6 +20,16 @@ function labelOf(vm, key) {
     .toLowerCase()
 }
 
+export function isMagpieGeminiVm(vm = {}) {
+  if (labelOf(vm, 'kernel') !== 'magpie') return false
+  const backend = labelOf(vm, 'magpie_backend') || labelOf(vm, 'magpie_provider') || labelOf(vm.magpie, 'backend')
+  return backend ? backend === 'agy-cli' : labelOf(vm, 'magpie_model').startsWith('agy-cli/')
+}
+
+export function isClaudeVm(vm = {}) {
+  return !isCodexVm(vm) && !isMagpieGeminiVm(vm)
+}
+
 function isCodexLabel(value) {
   return value === 'openai' || value === 'codex' || value === 'gpt' || value === 'chatgpt'
 }

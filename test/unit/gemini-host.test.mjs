@@ -456,6 +456,8 @@ test('only explicit platform SOCKS5 environments are created and credentials sta
     schedulable: true,
     schedule_level: 5,
     schedule_level_mode: 'auto',
+    inference_backend: 'native',
+    magpie_model: null,
     telemetry_enabled: null,
     effective_telemetry_enabled: true,
     kernel_version: null,

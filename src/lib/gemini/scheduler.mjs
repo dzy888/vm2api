@@ -4320,7 +4320,12 @@ export function createGeminiScheduler({
         const magpieBackend = pref?.inference_backend && pref.inference_backend !== 'native'
         if (magpieBackend && magpieSlots) {
           const slot = magpieSlots.get(pref.magpie_slot_id || environment.id)
-          if (!slot || ['missing', 'drift', 'unregistered'].includes(slot.status) || slot.schedulable !== true || (slot.backend || slot.provider) !== pref.inference_backend || !magpieModelMatchesSlot(pref.magpie_model, slot)) continue
+          if (!slot || ['missing', 'drift', 'unregistered'].includes(slot.status) || slot.schedulable !== true ||
+              (slot.backend || slot.provider) !== pref.inference_backend || !magpieModelMatchesSlot(pref.magpie_model, slot)) continue
+          if (slot.mode === 'managed' && (
+            pref.inference_backend !== 'agy-cli' || environment.auth_state === 'disabled' ||
+            (slot.proxy_id && slot.proxy_id !== environment.proxy_id)
+          )) continue
         }
         if (
           (!magpieBackend &&

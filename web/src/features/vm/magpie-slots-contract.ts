@@ -24,7 +24,6 @@ export function buildMagpieCreateRequest({
   queueLimit,
   queueWaitSeconds,
   minIntervalMs,
-  createGeminiEnv = true,
   name,
 }: {
   backend: MagpieBackend
@@ -40,7 +39,6 @@ export function buildMagpieCreateRequest({
   queueLimit?: number
   queueWaitSeconds?: number
   minIntervalMs?: number
-  createGeminiEnv?: boolean
   name?: string
 }): Record<string, unknown> {
   const normalizedAccount = account?.trim() || ''
@@ -86,7 +84,7 @@ export function buildMagpieCreateRequest({
     ...(queueLimit != null ? { queue_limit: queueLimit } : {}),
     ...(queueWaitSeconds != null ? { queue_wait_seconds: queueWaitSeconds } : {}),
     ...(minIntervalMs != null ? { min_interval_ms: minIntervalMs } : {}),
-    ...(mode === 'managed' ? { create_gemini_env: createGeminiEnv } : {}),
+    ...(mode === 'managed' ? { create_gemini_env: backend === 'agy-cli' } : {}),
     ...(name?.trim() ? { name: name.trim() } : {}),
   }
 }

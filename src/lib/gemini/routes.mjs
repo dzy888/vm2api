@@ -7,6 +7,7 @@ import fs from 'node:fs'
 import http from 'node:http'
 import { isIP } from 'node:net'
 import path from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { filterModelCatalogForKey, keyModelError } from '../admin/key-models.mjs'
 import { formatHealthSse, synthesizeProtocolResponse } from '../admin/health-probe.mjs'
@@ -2573,6 +2574,7 @@ export function createGeminiPanelHandler({
   geminiOwnersRepo = null,
   geminiSlotPrefs = null,
   getMagpieSlotsService = null,
+  authorizeManagedGemini = null,
   geminiScheduler = null,
   panelUsers = null,
   requestLog = null,
@@ -2849,16 +2851,21 @@ export function createGeminiPanelHandler({
     const slots = Array.isArray(listed) ? listed : listed?.slots || []
     const slot = slots.find((item) => item?.id === slotId)
     if (!slot) return { status: 'missing', action: 'repair_magpie_slot' }
-    if (slot.source === 'drift' || (slot.backend || slot.provider) !== pref.inference_backend || !magpieModelMatchesSlot(pref.magpie_model, slot)) {
-      return { status: 'drift', action: 'repair_magpie_slot' }
+    const managedAgY = slot.mode === 'managed' && (slot.backend || slot.provider) === 'agy-cli'
+    const identity = managedAgY ? { managedAgY, vmId: slot.vm_id, vmStatus: slot.status } : {}
+    if (slot.source === 'drift' || slot.magpie_registry_status === 'drift' ||
+        (slot.mode === 'managed' && !managedAgY) ||
+        (slot.backend || slot.provider) !== pref.inference_backend ||
+        !magpieModelMatchesSlot(pref.magpie_model, slot)) {
+      return { ...identity, status: 'drift', action: 'repair_magpie_slot' }
     }
-    if (slot.status === 'missing') return { status: 'unregistered', action: 'register_magpie_slot' }
-    if (slot.source === 'drift') return { status: 'drift', action: 'repair_magpie_slot' }
+    if (slot.status === 'missing') return { ...identity, status: 'unregistered', action: 'register_magpie_slot' }
     return {
       status: null,
       action: null,
       runtime: slot.runtime || null,
-      managedAgY: slot.mode === 'managed' && pref.inference_backend === 'agy-cli',
+      ...identity,
+      accountVerified: slot.login?.account_verified === true,
       schedulable: typeof slot.schedulable === 'boolean' ? slot.schedulable : undefined,
     }
   }
@@ -2902,7 +2909,7 @@ export function createGeminiPanelHandler({
       : lifecycleTracker
         ? (lifecycleTracker.getSlotLifecycleSummary?.(canonicalSlotId(value?.id, 'gemini')) ?? null)
         : undefined
-    return environmentView(normalized, {
+    const view = environmentView(normalized, {
       proxyPool,
       billingReady,
       ownerUserId: Object.hasOwn(opts, 'ownerUserId') ? opts.ownerUserId : envOwnerOf(value?.id),
@@ -2923,6 +2930,12 @@ export function createGeminiPanelHandler({
       ...(supplierTag !== undefined ? { supplierTag } : {}),
       ...opts,
     })
+    return binding.managedAgY ? {
+      ...view,
+      managed_magpie_vm_id: binding.vmId,
+      managed_magpie_status: binding.vmStatus,
+      magpie_account_verified: binding.accountVerified,
+    } : view
   }
   const createGeminiEnvironment = async (slot, options = {}) => {
     const id = slot?.id || options?.id
@@ -2949,6 +2962,7 @@ export function createGeminiPanelHandler({
       const backend = slot?.inference_backend || slot?.magpie_backend || slot?.magpie_provider || slot?.provider || slot?.backend || options?.inference_backend || options?.provider || options?.backend
       const model = slot?.magpie_model || slot?.model || options?.magpie_model || options?.model
       const magpieSlotId = slot?.magpie_slot_id || slot?.magpie_slot || options?.magpie_slot_id || options?.magpie_slot || slot?.id
+      if (ownerUserId) geminiOwnersRepo?.setOwner?.(envId, ownerUserId)
       if (backend && backend !== 'native' && model) {
         const binding = await slotBindingFor(envId, {
           inference_backend: backend,
@@ -2973,6 +2987,7 @@ export function createGeminiPanelHandler({
     } catch (error) {
       if (!reloadExisting && envId) {
         try { await callHost('delete', { id: envId }) } catch {}
+        geminiOwnersRepo?.remove?.(envId)
         slotPrefs.remove(envId)
       }
       throw error
@@ -3001,15 +3016,46 @@ export function createGeminiPanelHandler({
       slotPrefs.remove(id)
     }
   }
-  const parkMagpieEnvironments = async (slot) => {
+  const deleteGeminiEnvironment = async (id) => {
+    let seatRelease = null
+    if (cragSubscription) {
+      seatRelease = await cragSubscription.releaseEnvironment(id, { ignoreMissing: true })
+    }
+    await callHost('delete', { id })
+    try {
+      fs.rmSync(computerDirFor(id), { recursive: true, force: true })
+    } catch {}
+    geminiOwnersRepo?.remove?.(id)
+    slotPrefs.remove(id)
+    supplierTagStore?.remove?.('gemini', id)
+    try {
+      lifecycleTracker?.onCredentialEnded?.({
+        slotId: canonicalSlotId(id, 'gemini'),
+        provider: 'gemini',
+        status: 'deleted',
+        reason: 'env_deleted',
+      })
+      slotRegistry?.markSlotInactive?.(id, 'gemini')
+    } catch {}
+    geminiScheduler?.clearRestriction?.(id)
+    geminiScheduler?.invalidateCatalogCache?.()
+    return seatRelease
+  }
+  const parkMagpieEnvironments = async (slot, { remove = false } = {}) => {
     const listed = await callHost('list', {})
     const envs = Array.isArray(listed?.environments) ? listed.environments : []
     const slotId = slot?.magpie_slot || slot?.magpie_slot_id || slot?.id
     const matching = envs.filter((env) => {
       const pref = slotPrefs.resolved(env?.id)
-      return pref.magpie_slot_id === slotId || env?.id === slotId
+      return slot?.managed === true || slot?.magpie_managed === true
+        ? pref.inference_backend === 'agy-cli' && pref.magpie_slot_id === slotId
+        : pref.magpie_slot_id === slotId || env?.id === slotId
     })
     for (const env of matching) {
+      if (remove && (slot?.managed === true || slot?.magpie_managed === true)) {
+        await deleteGeminiEnvironment(env.id)
+        continue
+      }
       slotPrefs.patch(env.id, {
         schedulable: false,
         magpie_slot_status: 'missing',
@@ -3560,6 +3606,9 @@ export function createGeminiPanelHandler({
         const listedSlots = magpieSlots ? await magpieSlots.list() : []
         const slots = Array.isArray(listedSlots) ? listedSlots : listedSlots?.slots || []
         let magpieSlot = requestedMagpieSlotId ? slots.find((slot) => slot?.id === requestedMagpieSlotId) : null
+        if (magpieSlot?.mode === 'managed') {
+          return fail(409, 'magpie_kernel_config_managed', '托管 Gemini 环境由统一创建流程绑定')
+        }
         if (magpieSlot && ((magpieSlot.backend || magpieSlot.provider) !== inferenceBackend || !magpieModelMatchesSlot(magpieModel, magpieSlot))) {
           return fail(400, 'magpie_slot_mismatch', '所选 Magpie 槽位的 provider 或 model 与请求不匹配')
         }
@@ -4265,6 +4314,14 @@ export function createGeminiPanelHandler({
           }
           prefPatch.schedule_level = parsedLevel.value
         }
+        if (Object.hasOwn(body, 'inference_backend') || Object.hasOwn(body, 'magpie_slot_id')) {
+          const current = slotPrefs.resolved(id)
+          if ((await slotBindingFor(id, current)).managedAgY &&
+              ((Object.hasOwn(body, 'inference_backend') && body.inference_backend !== 'agy-cli') ||
+               (Object.hasOwn(body, 'magpie_slot_id') && body.magpie_slot_id !== current.magpie_slot_id))) {
+            return fail(409, 'magpie_kernel_config_managed', '托管 Gemini 环境必须使用已绑定的 Magpie 槽位')
+          }
+        }
         if (Object.hasOwn(body, 'inference_backend')) prefPatch.inference_backend = body.inference_backend
         if (Object.hasOwn(body, 'magpie_model')) prefPatch.magpie_model = body.magpie_model
         if (Object.hasOwn(body, 'magpie_slot_id')) prefPatch.magpie_slot_id = body.magpie_slot_id
@@ -4542,6 +4599,9 @@ export function createGeminiPanelHandler({
         if (!validId(proxyId)) return fail(400, 'gemini_invalid_proxy_id')
         const rawEnv = await callHost('get', { id })
         const environment = environmentView(rawEnv, { id })
+        if (proxyId !== environment.proxy_id && (await slotBindingFor(id)).managedAgY) {
+          return fail(409, 'magpie_proxy_managed', '请在 Magpie 槽位中修改出口并重新校准')
+        }
         const envOwner = envOwnerOf(id)
         const pool = proxyPool()
         const proxyUrl = proxyFor(pool, proxyId, { ownerUserId: envOwner, forBinding: true })
@@ -4630,6 +4690,12 @@ export function createGeminiPanelHandler({
         const environment = environmentView(rawEnv, { id })
         const slotPref = slotPrefs.resolved(id)
         const magpie = slotPref.inference_backend !== 'native'
+        if (magpie && slotPref.magpie_slot_id && getMagpieSlotsService) {
+          const binding = await slotBindingFor(id, slotPref)
+          if (binding.status || (binding.managedAgY && binding.schedulable !== true)) {
+            return fail(409, 'magpie_slot_binding_unavailable', '请完成 Magpie 槽位绑定与校验后再测试')
+          }
+        }
         const proxyTarget = magpie
           ? optionalBoundProxy(proxyPool, environment, { ownerUserId: envOwnerOf(id) })
           : boundProxy(proxyPool, environment, { ownerUserId: envOwnerOf(id) })
@@ -4714,28 +4780,18 @@ export function createGeminiPanelHandler({
         return ok(await terminal.issueTicket(id))
       }
       if (req.method === 'DELETE' && !action) {
-        let seatRelease = null
-        if (cragSubscription) {
-          seatRelease = await cragSubscription.releaseEnvironment(id, { ignoreMissing: true })
+        const pref = slotPrefs.resolved(id)
+        const binding = await slotBindingFor(id, pref)
+        if (binding.managedAgY) {
+          const service = typeof getMagpieSlotsService === 'function' ? await getMagpieSlotsService() : getMagpieSlotsService
+          if (!service?.remove) return fail(503, 'magpie_service_unavailable', '托管 Gemini 槽位服务暂不可用')
+          try {
+            await service.remove(pref.magpie_slot_id, { deleteEnvironment: false })
+          } catch (error) {
+            return fail(error?.status || 503, error?.code || 'managed_magpie_action_failed', '托管 Gemini 槽位删除失败')
+          }
         }
-        await callHost('delete', { id })
-        try {
-          fs.rmSync(computerDirFor(id), { recursive: true, force: true })
-        } catch {}
-        geminiOwnersRepo?.remove?.(id)
-        slotPrefs.remove(id)
-        supplierTagStore?.remove?.('gemini', id)
-        try {
-          lifecycleTracker?.onCredentialEnded?.({
-            slotId: canonicalSlotId(id, 'gemini'),
-            provider: 'gemini',
-            status: 'deleted',
-            reason: 'env_deleted',
-          })
-          slotRegistry?.markSlotInactive?.(id, 'gemini')
-        } catch {}
-        geminiScheduler?.clearRestriction?.(id)
-        geminiScheduler?.invalidateCatalogCache?.()
+        const seatRelease = await deleteGeminiEnvironment(id)
         return ok({ deleted: true, ...(seatRelease ? { seat_released: seatRelease.released === true } : {}) })
       }
       if (req.method === 'POST' && action === 'disable') {
@@ -4802,8 +4858,20 @@ export function createGeminiPanelHandler({
         return json(res, 200, { ...payload, data: payload })
       }
       if (action !== 'authorization') return fail(404, 'not_found')
+      const pref = slotPrefs.resolved(id)
+      const binding = await slotBindingFor(id, pref)
+      if (pref.inference_backend === 'agy-cli' && binding.status && pref.magpie_slot_id) {
+        return fail(409, 'magpie_slot_unavailable', '请先修复 Gemini 环境绑定的 Magpie 槽位')
+      }
+      if (binding.managedAgY && (!binding.vmId || !authorizeManagedGemini)) {
+        return fail(503, 'magpie_login_unavailable', '托管 Gemini 授权暂不可用')
+      }
+      const managedSlotId = binding.managedAgY ? pref.magpie_slot_id : null
       if (req.method === 'POST') {
         const rawEnv = await callHost('get', { id })
+        if (managedSlotId && rawEnv?.managed_magpie_authorization !== true) {
+          return fail(503, 'magpie_gemini_host_update_required', '当前 Gemini 宿主服务不支持托管 Magpie 授权，请更新宿主服务后重试')
+        }
         const environment = environmentView(rawEnv, { id })
         const pool = proxyPool()
         const ownerUserId = envOwnerOf(id)
@@ -4814,9 +4882,13 @@ export function createGeminiPanelHandler({
           ownerUserId,
           autoDetect: false,
         })
-        const boundIp = egressIp || rawEnv?.computer_profile?.egress?.request_ip_address || null
+        const managedBinding = { vmId: binding.vmId, proxyId: environment.proxy_id, proxyUrl }
+        const guard = managedSlotId ? await authorizeManagedGemini(managedBinding) : null
+        if (guard?.ok === false) return fail(409, guard.code, guard.message)
+        const boundIp = guard?.egressIp || egressIp || rawEnv?.computer_profile?.egress?.request_ip_address || null
         const auth = await callHost('authorize', {
           id,
+          ...(managedSlotId ? { managed_magpie_slot_id: managedSlotId } : {}),
           proxy_id: environment.proxy_id,
           proxy_url: proxyUrl,
           proxy_sha256: proxySha256,
@@ -4844,8 +4916,11 @@ export function createGeminiPanelHandler({
           ownerUserId,
           autoDetect: false,
         })
-        const boundIp = egressIp || rawEnv?.computer_profile?.egress?.request_ip_address || null
-        let completed = await callHost('complete', {
+        const managedBinding = { vmId: binding.vmId, proxyId: environment.proxy_id, proxyUrl }
+        const guard = managedSlotId ? await authorizeManagedGemini(managedBinding) : null
+        if (guard?.ok === false) return fail(409, guard.code, guard.message)
+        const boundIp = guard?.egressIp || egressIp || rawEnv?.computer_profile?.egress?.request_ip_address || null
+        const hostBinding = {
           id,
           proxy_id: environment.proxy_id,
           proxy_url: proxyUrl,
@@ -4853,8 +4928,27 @@ export function createGeminiPanelHandler({
           ...(egressOptions ? { egress_options: egressOptions } : {}),
           ...(boundIp ? { request_ip_address: boundIp } : {}),
           attempt_id: body.attempt_id,
-          ...authorization,
-        })
+        }
+        let completed = await callHost('complete', { ...hostBinding, ...authorization })
+        if (managedSlotId) {
+          let handoff
+          for (let attempt = 0; attempt < 20; attempt += 1) {
+            handoff = await callHost('managed-auth-handoff', {
+              ...hostBinding,
+              managed_magpie_slot_id: managedSlotId,
+            })
+            if (handoff?.pending !== true) break
+            await delay(500)
+          }
+          if (typeof handoff?.credential !== 'string') {
+            return fail(409, 'magpie_login_incomplete', 'Gemini 授权尚未完成，请重新发起 Google 授权')
+          }
+          const bound = await authorizeManagedGemini({ ...managedBinding, credential: handoff.credential })
+          if (bound?.ok !== true || bound.verified !== true) {
+            return fail(409, bound?.code || bound?.reason || 'magpie_login_failed', bound?.message || 'Gemini 账号未通过 Magpie 槽位验证')
+          }
+          completed = await callHost('get', { id })
+        }
         if (cragSubscription?.ensureEnvironmentSeat) {
           const seat = await cragSubscription
             .ensureEnvironmentSeat(id, { env: completed, payloadMode: seatPayloadMode })

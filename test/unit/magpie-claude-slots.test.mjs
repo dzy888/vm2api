@@ -149,6 +149,7 @@ test('managed HTTP VM creation accepts the agy-cli model namespace', async (t) =
   seedManagedMagpieStore(project, t)
   const { handle, response } = setup(project, {
     id: 'managed-agy-route',
+    create_gemini_env: false,
     runtime_type: 'docker',
     kernel: 'magpie',
     managed: true,
@@ -179,6 +180,7 @@ test('shared creation infers agy-cli backend from an explicit model prefix', asy
   seedManagedMagpieStore(project, t)
   const { handle, response } = setup(project, {
     id: 'managed-backend-inferred',
+    create_gemini_env: false,
     kernel: 'magpie',
     managed: true,
     model: 'agy-cli/gemini-4-flash',
@@ -199,6 +201,7 @@ test('both managed creation entry points pin the image kernel and respect an exp
   const { store, magpieVersion } = seedManagedMagpieStore(project, t, { versioned: true })
   const { handle, response } = setup(project, {
     id: 'new-gemini',
+    create_gemini_env: false,
     kernel: 'magpie',
     managed: true,
     backend: 'agy-cli',
@@ -273,7 +276,7 @@ test('a managed Gemini slot starts with a live kernel socket and is parked until
   seedManagedMagpieStore(project, t)
   const id = 'gemini-empty-slot'
   const { handle, response } = setup(project, {
-    id, kernel: 'magpie', managed: true, backend: 'agy-cli', runtime_type: 'docker',
+    id, kernel: 'magpie', managed: true, backend: 'agy-cli', runtime_type: 'docker', create_gemini_env: false,
   }, undefined, {
     startSlotReady: async (vm) => {
       const paths = prepareManagedMagpie(project, vm, { agyAuthFile: '' })
@@ -334,7 +337,6 @@ test('shared managed creation creates a Gemini environment with the Magpie slot 
     kernel: 'magpie',
     managed: true,
     backend: 'agy-cli',
-    create_gemini_env: true,
     start: false,
   }, service, {
     geminiSlotPrefs: slotPrefs,
@@ -435,6 +437,7 @@ test('托管 Magpie 最小请求使用默认模型、Docker、OS 和全局并发
   ])
   const { handle, response } = setup(project, {
     id: 'managed-defaults',
+    create_gemini_env: false,
     kernel: 'magpie',
     managed: true,
     backend: 'agy-cli',
@@ -1215,4 +1218,24 @@ test('Magpie sync requires an explicit slots property and explicit replace for a
     )
     assert.equal(response.status, 400)
   }
+})
+
+
+test('managed Claude creation ignores a legacy request to create a Gemini environment', async (t) => {
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), 'magpie-claude-provider-'))
+  t.after(() => fs.rmSync(project, { recursive: true, force: true }))
+  seedManagedMagpieStore(project, t)
+  const { handle, response } = setup(project, {
+    id: 'claude-with-legacy-flag',
+    kernel: 'magpie',
+    managed: true,
+    backend: 'claude',
+    create_gemini_env: true,
+    start: false,
+  }, undefined, {
+    callGeminiHost: async () => assert.fail('Claude creation reached the Gemini host'),
+  })
+  await handle({ method: 'POST', url: '/api/panel/vms/create' }, {}, new URL('http://localhost/api/panel/vms/create'))
+  assert.equal(response.status, 200, JSON.stringify(response.body))
+  assert.equal(getVm(project, 'claude-with-legacy-flag').magpie_backend, 'claude')
 })

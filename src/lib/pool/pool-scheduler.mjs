@@ -28,7 +28,7 @@ import { listQuotaFromHeaders, noResetRejectExpired } from './quota-window.mjs'
 import { hardBlockOf } from './rate-limit-service.mjs'
 import { unitCircuit } from './unit-circuit.mjs'
 import { validateDailySessionGatePatch } from './daily-session-gate.mjs'
-import { isCodexVm } from '../vm/vm-kind.mjs'
+import { isClaudeVm } from '../vm/vm-kind.mjs'
 import { setResetPriorityEnabled } from './credential-weight.mjs'
 import { PLATFORM_SCOPE } from '../admin/resource-owner.mjs'
 import { rustKernelBusy } from '../transport/rust-kernel-client.mjs'
@@ -1296,7 +1296,7 @@ export class PoolScheduler extends EventEmitter {
     if (!this.projectRoot) return
     const vms = listVms(this.projectRoot)
       .map((summary) => getVm(this.projectRoot, summary.id))
-      .filter((vm) => vm && vm.schedulable !== false && vm.status === 'running' && !isCodexVm(vm))
+      .filter((vm) => vm && vm.schedulable !== false && vm.status === 'running' && isClaudeVm(vm))
     const accountIds = vms.map((vm) => accountIdOf(vm, this.projectRoot))
     let snapshots = null
     try {

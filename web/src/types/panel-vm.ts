@@ -405,7 +405,6 @@ export type Vm = {
   slot_code?: string | null
   slot_seq?: number | null
   gemini?: GeminiEnvironment
-  linkedGeminiEnvironment?: GeminiEnvironment
   name?: string
   owner_user_id?: string | null
   supplier?: SupplierTag | null

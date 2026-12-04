@@ -1,5 +1,6 @@
 import { useMemo, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { Link } from '@tanstack/react-router'
 import { Plus, RefreshCw, Trash2 } from 'lucide-react'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
@@ -152,7 +153,11 @@ export function MagpieSlotsDialog({
           {(['start', 'stop', 'probe', 'reload', 'recalibrate', 'repair'] as const).map((verb) => <Button key={verb} size='sm' variant='outline' disabled={action.isPending || (verb === 'start' && slot.status === 'running') || (verb === 'stop' && slot.status !== 'running') || (verb === 'repair' && !['missing', 'drift', 'unregistered'].includes(slot.status))} onClick={() => action.mutate({ id: slot.id, verb: verb === 'repair' ? 'repair-kernel' : verb })}>
             {({ start: '启动', stop: '停止', probe: '探测', reload: '重载', recalibrate: '重校准', repair: '按内核配置修复' } as const)[verb]}
           </Button>)}
-          {slot.mode === 'managed' ? (
+          {slot.mode === 'managed' && magpieSlotBackend(slot) === 'agy-cli' ? (
+            <Button size='sm' variant='outline' asChild>
+              <Link to='/vm' onClick={() => onOpenChange(false)}>前往 Gemini 槽位列表</Link>
+            </Button>
+          ) : slot.mode === 'managed' ? (
             <MagpieLogin id={slot.id} backend={magpieSlotBackend(slot)} running={slot.status === 'running'}
               verified={slot.login?.account_verified} onSettled={invalidate} />
           ) : null}
