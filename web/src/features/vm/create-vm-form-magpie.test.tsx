@@ -49,10 +49,13 @@ const baseDraft = {
   setAfter: () => {},
   pinnedAfter: true,
   wantsExit: false,
-  exit: {},
+  exit: { value: '__auto__', options: [] },
   desktop: false,
   setDesktop: () => {},
   desktopAllowed: false,
+  magpieModel: '',
+  magpieLimits: {},
+  createGeminiEnv: true,
   create: { isPending: false, mutate: () => {} },
   blocked: false,
   placementChecks: [],
@@ -85,6 +88,7 @@ describe('unified Magpie create form', () => {
     expect(standard).toContain('value="gemini"')
     expect(standard).not.toContain('id="magpie-backend"')
     expect(standard).not.toContain('id="magpie-account"')
+    expect(standard).not.toContain('高级设置')
     expect(standard).toContain('形态')
     expect(standard).toContain('系统')
     expect(standard).toContain('规格')
@@ -101,6 +105,8 @@ describe('unified Magpie create form', () => {
     expect(magpie).not.toContain('Magpie + Gemini')
     expect(magpie).not.toContain('id="magpie-backend"')
     expect(magpie).not.toContain('id="magpie-account"')
+    expect(magpie).toContain('高级设置')
+    expect(magpie).toContain('独立 SOCKS5 出口')
     expect(magpie).not.toContain('magpie-model')
     expect(magpie).not.toContain('magpie-concurrency')
 
@@ -165,9 +171,23 @@ describe('unified Magpie create form', () => {
       ...requestInput,
       platform: 'gemini',
       magpieModel: 'agy-cli/gemini-2.5-pro',
+      magpieLimits: {
+        maxConcurrency: 3,
+        maxRpm: 120,
+        queueLimit: 0,
+        queueWaitSeconds: 5,
+        minIntervalMs: 100,
+      },
+      createGeminiEnv: false,
     })
     expect(customModel).toMatchObject({
       magpie_model: 'agy-cli/gemini-2.5-pro',
+      max_concurrency: 3,
+      max_rpm: 120,
+      queue_limit: 0,
+      queue_wait_seconds: 5,
+      min_interval_ms: 100,
+      create_gemini_env: false,
     })
 
     const gpt = buildCreateVmRequest({

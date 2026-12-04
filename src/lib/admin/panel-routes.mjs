@@ -1392,11 +1392,16 @@ export function createPanelHandler(ctx) {
       body = { ...body, vm_ids: vmIds }
     }
     try {
+      const sourceVmId = typeof body?.source_vm_id === 'string' ? body.source_vm_id.trim() : null
+      if (sourceVmId && (!isValidVmId(sourceVmId) || userMissesVmId(req, cfg.paths.project, sourceVmId))) {
+        return json(res, 404, { ok: false, error: { code: 'vm_not_found', message: '来源槽位不存在' } })
+      }
       const result = vmTestSchedule.syncSchedules({
         scope: body?.scope,
         vmIds: body?.vm_ids,
         schedule: body?.schedule,
         test: body?.test ?? null,
+        sourceVmId,
       })
       return json(res, 200, panel.ok(result))
     } catch (error) {
@@ -3766,7 +3771,7 @@ export function createPanelHandler(ctx) {
           }).body,
         )
       }
-      const unifiedMagpieRoute = /^\/api\/panel\/magpie\/slots(?:\/([^/]+)(?:\/(probe|reload|recalibrate|repair|reconcile|login|schedulable|start|stop|reset|disable|enable|concurrency|version|rotate-web-key|rotate-gateway-key|rotate-admin-key))?)?$/.exec(p)
+      const unifiedMagpieRoute = /^\/api\/panel\/magpie\/slots(?:\/([^/]+)(?:\/(probe|usage|reload|recalibrate|repair|reconcile|login|schedulable|start|stop|reset|disable|enable|concurrency|version|rotate-web-key|rotate-gateway-key|rotate-admin-key))?)?$/.exec(p)
       if (unifiedMagpieRoute && panelIdentity(req).role !== 'admin') {
         return json(res, 403, { ok: false, error: { code: 'forbidden', message: '只有管理员可以管理 Magpie 槽位' } })
       }
@@ -3806,10 +3811,51 @@ export function createPanelHandler(ctx) {
             if (selectedAction === 'remove' || selectedAction === 'delete') return json(res, 200, panel.ok(await service.remove(slotId)))
             if (selectedAction === 'repair') return json(res, 200, panel.ok(await service.repair(slotId)))
             if (selectedAction === 'reconcile') return json(res, 200, panel.ok(await service.reconcile()))
-            if (['reload', 'probe', 'recalibrate', 'login', 'schedulable', 'version', 'rotate-web-key', 'rotate-gateway-key', 'rotate-admin-key'].includes(selectedAction)) return json(res, 200, panel.ok(await service.action(slotId, selectedAction, body)))
+            if (['enable', 'disable', 'schedulable'].includes(selectedAction)) {
+              const schedulable = selectedAction === 'schedulable' ? body?.schedulable : selectedAction === 'enable'
+              if (typeof schedulable !== 'boolean') return json(res, 400, { ok: false, error: { code: 'invalid_schedule', message: 'schedulable 必须为布尔值' } })
+              const projectRoot = cfg.paths.project
+              const vm = listVms(projectRoot).find((item) => item.magpie_slot === slotId)
+              const current = vm && getVm(projectRoot, vm.id)
+              if (isManagedMagpieVm(current)) {
+                const blocked = schedulable && managedMagpieSchedulingBlock(projectRoot, current)
+                if (blocked) return json(res, blocked.status, { ok: false, error: blocked.error })
+                const summary = setScheduleOff(projectRoot, current.id, !schedulable, { reason: schedulable ? null : 'disabled', preserveStatus: true })
+                notifySchedulerConfigChanged('magpie_schedulable')
+                return json(res, 200, panel.ok(summary))
+              }
+              const result = await service.action(slotId, schedulable ? 'enable' : 'disable', body)
+              notifySchedulerConfigChanged('magpie_schedulable')
+              return json(res, 200, panel.ok(result))
+            }
+            if (['reload', 'probe', 'recalibrate', 'login', 'reset', 'concurrency', 'version', 'rotate-web-key', 'rotate-gateway-key', 'rotate-admin-key'].includes(selectedAction)) return json(res, 200, panel.ok(await service.action(slotId, selectedAction, body)))
+            if (selectedAction === 'usage') {
+              const summary = listVms(cfg.paths.project).find((item) => item.magpie_slot === slotId)
+              const vm = summary && getVm(cfg.paths.project, summary.id)
+              if (!isManagedMagpieVm(vm)) {
+                return json(res, 404, { ok: false, error: { code: 'managed_magpie_vm_not_found', message: '托管 Magpie 槽不存在' } })
+              }
+              if (vm.status !== 'running' || vm.magpie_account_verified !== true || !magpieEgressReady(vm)) {
+                return json(res, 409, { ok: false, error: { code: 'magpie_usage_not_ready', message: '请启动槽位、校准出口并验证账号后刷新额度' } })
+              }
+              const result = await ctx.usageProbeMonitor?.probeNow?.(vm.id, 'manual')
+              if (!result?.ok) {
+                const limited = result?.reason === 'magpie_probe_throttled' || result?.reason === 'probe_backoff'
+                return json(res, limited ? 429 : 503, {
+                  ok: false,
+                  error: {
+                    code: result?.error || result?.reason || 'magpie_usage_unavailable',
+                    message: limited ? '刚采集过额度，请稍后重试' : 'Magpie 额度采集失败，请查看槽位状态',
+                  },
+                })
+              }
+              return json(res, 200, panel.ok(result))
+            }
             if (selectedAction === 'start' || selectedAction === 'stop') {
-              const vm = listVms(cfg.paths.project).map((item) => getVm(cfg.paths.project, item.id) || item).find((item) => item.magpie_slot === slotId)
+              const summary = listVms(cfg.paths.project).find((item) => item.magpie_slot === slotId)
+              const vm = summary && getVm(cfg.paths.project, summary.id)
               if (!vm) return json(res, 404, { ok: false, error: { code: 'vm_not_found', message: '槽位不存在' } })
+              if (isManagedMagpieVm(vm)) return json(res, 200, panel.ok(await service.action(slotId, selectedAction, body)))
               const result = selectedAction === 'start'
                 ? await startSlotReady(vm, cfg.paths.project, { routing: ctx.routingConfig })
                 : await stopSlot(vm)
@@ -7773,6 +7819,7 @@ export function createPanelHandler(ctx) {
           timeoutMs: body.timeout_ms || body.timeoutMs,
           baseUrl: resolveSelfLoopbackBaseUrl(cfg),
           apiKey: cfg.api_key,
+          geminiSlotPrefs: ctx.geminiSlotPrefs,
           accountQuota,
           nodePenalty: ctx.poolScheduler?.nodePenalties?.()?.get(id) || null,
         })
@@ -7903,14 +7950,9 @@ export function createPanelHandler(ctx) {
           return json(res, 400, { ok: false, error: { message: 'schedulable required' } })
         }
         const currentVm = getVm(cfg.paths.project, id)
-        if (body.schedulable && isManagedMagpieVm(currentVm) && !magpieEgressReady(currentVm)) {
-          return json(res, 503, { ok: false, error: { code: 'magpie_egress_unverified', message: '请先校准槽位出口' } })
-        }
-        if (body.schedulable && isManagedMagpieVm(currentVm) && currentVm.magpie_account_verified !== true) {
-          return json(res, 409, {
-            ok: false,
-            error: { code: 'magpie_slot_not_configured', message: '请先登录配置的 Magpie 账号并通过探测' },
-          })
+        if (body.schedulable && isManagedMagpieVm(currentVm)) {
+          const blocked = managedMagpieSchedulingBlock(cfg.paths.project, currentVm)
+          if (blocked) return json(res, blocked.status, { ok: false, error: blocked.error })
         }
         if (body.schedulable && currentVm?.unschedulable?.reason === 'magpie_slot_removed') {
           return json(res, 409, {
@@ -9748,7 +9790,7 @@ export function createPanelHandler(ctx) {
         return await withVmLock(vmPath, async () => {
           if (!fs.existsSync(vmPath)) return json(res, 404, { ok: false, error: { message: 'vm not found' } })
           const initialVm = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
-          const halt = await (ctx.kernelPolicyOps?.stopSlot || stopSlot)(initialVm)
+          const halt = await (ctx.kernelPolicyOps?.stopSlot || stopSlot)(initialVm, cfg.paths.project)
           if (!halt.ok) return json(res, 500, { ok: false, error: { message: halt.error || 'runtime stop failed' } })
           // Re-read latest vm.json after await so hot-path cooldown/credential writes during stop are never clobbered.
           const vm = fs.existsSync(vmPath) ? JSON.parse(fs.readFileSync(vmPath, 'utf8')) : initialVm
@@ -11773,7 +11815,17 @@ export function createPanelHandler(ctx) {
             error: { code: 'magpie_egress_external', message: 'Magpie 槽的代理出口由 Magpie manifest 管理' },
           })
         }
-        const result = proxyPool.bind(id, vmId)
+        const managed = isManagedMagpieVm(targetVm)
+        if (managed) {
+          const proxy = proxyPool.snapshot().proxies.find((item) => item.id === id)
+          if (!eligibleManagedMagpieProxy(proxy, targetVm, panelIdentity(req))) {
+            return json(res, 409, {
+              ok: false,
+              error: { code: 'proxy_unavailable', message: '请选择可用的独立 SOCKS5 出口' },
+            })
+          }
+        }
+        const result = proxyPool.bind(id, vmId, managed ? { exclusive: true } : undefined)
         if (!result.ok) {
           const message =
             result.error === 'proxy_bind_limit'
@@ -11867,11 +11919,23 @@ export function createPanelHandler(ctx) {
             error: { code: 'magpie_egress_external', message: 'Magpie 槽的代理出口由 Magpie manifest 管理' },
           })
         }
-        const allocated = proxyPool.allocateForVm(vmId)
+        let allocated
+        if (isManagedMagpieVm(targetVm)) {
+          const candidates = proxyPool.snapshot().proxies.filter((proxy) =>
+            eligibleManagedMagpieProxy(proxy, targetVm, panelIdentity(req)) && proxy.status === 'ok',
+          )
+          const selected = candidates.find((proxy) => proxy.id === targetVm.proxy?.id) || candidates[0]
+          if (selected) {
+            const result = proxyPool.bind(selected.id, vmId, { exclusive: true })
+            if (result.ok) allocated = result.proxy
+          }
+        } else {
+          allocated = proxyPool.allocateForVm(vmId)
+        }
         if (!allocated)
           return json(res, 409, {
             ok: false,
-            error: { type: 'api_error', code: 'no_free_proxy', message: 'No free SOCKS5 in pool' },
+            error: { type: 'api_error', code: 'no_free_proxy', message: isManagedMagpieVm(targetVm) ? '没有可用的独立 SOCKS5 出口' : 'No free SOCKS5 in pool' },
           })
         bindVmProxy(cfg.paths.project, vmId, proxyPool.getProxyForVm(vmId), { acceptMagpieProxyChange: true })
         if (egressEnabled()) await ensureProxyEgress(cfg.paths.project, proxyPool.getProxyForVm(vmId))
@@ -11987,6 +12051,27 @@ export function createPanelHandler(ctx) {
     return ctx.actionManagedMagpieVm(vm, action, body)
   }
   return handlePanel
+}
+
+function managedMagpieSchedulingBlock(projectRoot, vm) {
+  if (!magpieEgressReady(vm)) return { status: 503, error: { code: 'magpie_egress_unverified', message: '请先校准槽位出口' } }
+  if (vm.status !== 'running') return { status: 409, error: { code: 'magpie_slot_unavailable', message: '请先启动托管 Magpie 槽' } }
+  if (vm.magpie_account_verified !== true) {
+    return { status: 409, error: { code: 'magpie_slot_not_configured', message: '请先绑定并验证 Magpie 账号' } }
+  }
+  if (checkMagpieIdentity(projectRoot, vm).duplicates.length) {
+    return { status: 409, error: { code: 'magpie_identity_duplicate', message: '托管槽设备身份重复' } }
+  }
+  return null
+}
+
+function eligibleManagedMagpieProxy(proxy, vm, identity) {
+  if (!proxy?.enabled || proxy.blocked_reason || ['dead', 'fail'].includes(proxy.status)) return false
+  if (isLocalEgressProxy(proxy) || proxy.kind === 'local' || proxy.kind === 'http' || proxyScheme(proxy.scheme) !== 'socks5') return false
+  const bindings = Array.isArray(proxy.bound_vm_ids) ? proxy.bound_vm_ids : proxy.bound_vm_id ? [proxy.bound_vm_id] : []
+  return bindings.every((id) => id === vm.id) &&
+    (!proxy.owner_user_id || proxy.owner_user_id === vm.owner_user_id) &&
+    canBindProxyToVm(proxy, vm, identity)
 }
 
 async function readSeedSettings(projectRoot, vm) {

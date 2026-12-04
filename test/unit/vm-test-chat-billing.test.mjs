@@ -16,7 +16,57 @@ import {
   buildVmTestInbound,
   testChatCredentialMode,
   resolveSelfLoopbackBaseUrl,
+  resolveTestModels,
 } from '../../src/lib/admin/vm-test-chat.mjs'
+
+test('Magpie Gemini diagnostics use the default model and pin the associated Gemini environment', async (t) => {
+  const projectRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-testchat-magpie-'))
+  t.after(() => fs.rmSync(projectRoot, { recursive: true, force: true }))
+  const vmId = 'vm-mixed-id'
+  seedVm(projectRoot, vmId)
+  seedRouting(projectRoot)
+  const file = path.join(projectRoot, 'vms', `${vmId}.json`)
+  fs.writeFileSync(file, JSON.stringify({
+    id: vmId, status: 'running', managed: true, kernel: 'magpie',
+    magpie_slot: 'agy-slot', magpie_backend: 'agy-cli',
+    magpie_model: 'agy-cli/gemini-4-flash', magpie_models: ['agy-cli/*'],
+    magpie_account_verified: true,
+    runtime: { worker_socket: '/run/agy/kernel.sock', worker_token_file: '/run/agy/token' },
+  }))
+  const catalog = await resolveTestModels({ projectRoot, vmId })
+  assert.equal(catalog.items[0].id, 'gemini-4-flash')
+  assert.equal(catalog.protocol, 'google.gemini')
+  const calls = []
+  const options = {
+    projectRoot, vmId, apiKey: 'test-master-key', baseUrl: 'http://127.0.0.1:8080', prompt: 'ping', max_tokens: 64,
+    fetchImpl: async (url, init) => {
+      calls.push({ url, init })
+      const event = { candidates: [{ content: { parts: [{ text: 'pong' }] }, finishReason: 'STOP' }] }
+      return new Response(`data: ${JSON.stringify(event)}\n\n`, {
+        headers: { 'content-type': 'text/event-stream' },
+      })
+    },
+  }
+  const missing = await runVmTestChat(options)
+  assert.equal(missing.error.code, 'magpie_gemini_binding_required')
+  assert.equal(calls.length, 0)
+  const linked = { inference_backend: 'agy-cli', magpie_slot_id: 'agy-slot' }
+  const ambiguous = await runVmTestChat({
+    ...options, geminiSlotPrefs: { all: () => ({ a: linked, b: linked }) },
+  })
+  assert.equal(ambiguous.error.code, 'magpie_gemini_binding_required')
+  assert.equal(calls.length, 0)
+  const result = await runVmTestChat({
+    ...options, geminiSlotPrefs: { all: () => ({ 'actual-environment': linked, unrelated: { ...linked, magpie_slot_id: 'elsewhere' } }) },
+  })
+  assert.equal(result.ok, true)
+  assert.equal(result.text, 'pong')
+  assert.equal(result.vm_id, vmId)
+  assert.equal(calls[0].url, 'http://127.0.0.1:8080/v1beta/models/gemini-4-flash:streamGenerateContent?alt=sse')
+  assert.equal(calls[0].init.headers['x-kin-pin-vm'], 'actual-environment')
+  assert.equal(JSON.parse(calls[0].init.body).contents[0].parts[0].text, 'ping')
+  assert.equal(JSON.parse(calls[0].init.body).generationConfig.maxOutputTokens, 64)
+})
 
 function seedVm(root, id = 'vm-01') {
   const vms = path.join(root, 'vms')

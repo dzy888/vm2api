@@ -983,6 +983,7 @@ healthMonitor = createHealthProbeMonitor({
       baseUrl: resolveSelfLoopbackBaseUrl(cfg),
       apiKey: cfg.api_key,
       extraHeaders: { [HEALTH_REAL_HEADER]: '1' },
+      geminiSlotPrefs,
     }),
   listGeminiTargets: async () => {
     if (!geminiScheduler?.catalog) return { models: [], accounts: [] }
@@ -1010,6 +1011,7 @@ const vmTestSchedule = new VmTestScheduleRunner({
       baseUrl: resolveSelfLoopbackBaseUrl(cfg),
       apiKey: cfg.api_key,
       accountQuota,
+      geminiSlotPrefs,
     }),
   // #979 preheat gates: read the same Extra/official windows the scheduler
   // gates on, so a preheat never fires into a live window and never retries
@@ -2154,7 +2156,7 @@ const integrationTokenStore = new IntegrationTokenStore()
 const afoBackendModeStore = new AfoBackendModeStore()
 const supplierTagStore = new SupplierTagStore()
 async function runManagedVmRecordAction(vm, action, body = {}) {
-  const pathname = `/api/panel/vms/${encodeURIComponent(vm.id)}${action === 'remove' ? '' : '/reset'}`
+  const pathname = `/api/panel/vms/${encodeURIComponent(vm.id)}${action === 'remove' ? '' : `/${action}`}`
   const req = Readable.from(action === 'remove' ? [] : [Buffer.from(JSON.stringify(body))])
   req.method = action === 'remove' ? 'DELETE' : 'POST'
   req.url = pathname
@@ -2194,18 +2196,16 @@ const handlePanel = createPanelHandler({
     if (!latest || !(latest.managed === true || latest.magpie_managed === true)) {
       throw Object.assign(new Error('托管 Magpie VM 不存在'), { code: 'managed_magpie_vm_not_found', status: 404 })
     }
-    if (action === 'start' || action === 'enable') {
+    if (['start', 'stop', 'reset'].includes(action)) return runManagedVmRecordAction(latest, action, body)
+    if (action === 'enable') {
       const result = await startSlotReady(latest, cfg.paths.project, { routing: routingConfig })
       if (!result?.ok) throw Object.assign(new Error(result?.error || '托管 Magpie runtime 启动失败'), { code: result?.code || 'managed_magpie_start_failed', status: 503 })
       return result
     }
-    if (action === 'stop' || action === 'disable' || action === 'park') {
+    if (action === 'disable' || action === 'park') {
       const result = await stopSlot(latest, cfg.paths.project)
       if (!result?.ok) throw Object.assign(new Error(result?.error || '托管 Magpie runtime 停止失败'), { code: 'managed_magpie_stop_failed', status: 503 })
       return result
-    }
-    if (action === 'reset') {
-      return await runManagedVmRecordAction(latest, 'reset', body)
     }
     if (action === 'probe' || action === 'recalibrate') {
       const result = await probeManagedMagpieEgress(cfg.paths.project, latest, { expectedIp: latest.egress_ip || undefined })

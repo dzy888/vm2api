@@ -21,6 +21,7 @@ import {
 } from '@/features/proxies/proxy-sort'
 import { proxiesQueryOptions } from '@/features/proxies/queries'
 import { useLocalProxyLabelOpts } from '@/features/proxies/use-vps-ip'
+import { isManagedMagpieProxyCandidate } from '@/features/vm/magpie-slots'
 
 /** 不指定出口：后端按健康度自动分配，提交时不发 `proxy_id`。 */
 const AUTO_EXIT = '__auto__'
@@ -38,7 +39,7 @@ export type CreateExit = {
 /**
  * 创建槽位时的出口。本地代理固定第一，按目标节点标成「节点名local代理」。
  */
-export function useCreateExit(nodeId: string): CreateExit {
+export function useCreateExit(nodeId: string, managedMagpie = false): CreateExit {
   const px = useQuery(proxiesQueryOptions())
   const [picked, setPicked] = useState(AUTO_EXIT)
   const proxies = px.data?.proxies || []
@@ -59,10 +60,18 @@ export function useCreateExit(nodeId: string): CreateExit {
   const own = open.filter(
     (p) => !proxyIsLocal(p) || localProxyFitsNode(p, target)
   )
-  const options =
+  const nodeOptions =
     target && !own.some(proxyIsLocal)
       ? [...open.filter((p) => p.id === 'px-local'), ...own]
       : own
+  const options = managedMagpie
+    ? open.filter(
+        (proxy) =>
+          !proxy.owner_user_id &&
+          !proxyIsLocal(proxy) &&
+          isManagedMagpieProxyCandidate(proxy)
+      )
+    : nodeOptions
   // 选中的出口被删 / 绑满后退回自动分配，不提交一个必然被拒的 id。
   const value = options.some((p) => p.id === picked) ? picked : AUTO_EXIT
   return {
@@ -78,10 +87,12 @@ export function useCreateExit(nodeId: string): CreateExit {
 export function CreateExitField({
   exit,
   remote,
+  managedMagpie = false,
 }: {
   exit: CreateExit
   /** 目标是集群节点。 */
   remote: boolean
+  managedMagpie?: boolean
 }) {
   return (
     <div className='space-y-1'>
@@ -96,13 +107,21 @@ export function CreateExitField({
               {proxyOptionLabel(p, exit.poolLimit, exit.labelOpts)}
             </SelectItem>
           ))}
-          <SelectItem value={AUTO_EXIT}>自动分配空闲出口</SelectItem>
+          <SelectItem value={AUTO_EXIT}>
+            {managedMagpie ? '自动分配独立 SOCKS5 出口' : '自动分配空闲出口'}
+          </SelectItem>
         </SelectContent>
       </Select>
       <p className='text-xs text-muted-foreground'>
-        本地代理 = {localProxyText(exit.labelOpts)}
-        ：槽位与控制面代发请求都从{remote ? '目标节点' : '本机'}
-        自身出网，绑定额度按这台 VPS 单独计。
+        {managedMagpie ? (
+          '托管 Magpie 使用独立 SOCKS5 出口，每条出口只绑定一个槽位。'
+        ) : (
+          <>
+            本地代理 = {localProxyText(exit.labelOpts)}
+            ：槽位与控制面代发请求都从{remote ? '目标节点' : '本机'}
+            自身出网，绑定额度按这台 VPS 单独计。
+          </>
+        )}
       </p>
     </div>
   )

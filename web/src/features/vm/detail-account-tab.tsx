@@ -1,3 +1,4 @@
+import { MagpieLogin, MagpieUsage } from '@/features/vm/managed-magpie'
 import { useState, type ComponentProps } from 'react'
 import type { Dashboard } from '@/types/panel-overview'
 import type {
@@ -70,6 +71,7 @@ type VmAccountTabProps = {
   refreshBlocked: string
   busy: (path: string) => boolean
   onNeedProxy: () => void
+  onMagpieLoginSettled: () => Promise<unknown>
   onAction: (path: string, body?: unknown) => void
   onCredentialCommitted: NonNullable<
     ComponentProps<typeof CredentialPanel>['onCommitted']
@@ -116,14 +118,34 @@ export function VmAccountTab(props: VmAccountTabProps) {
       forceMount
       className='space-y-3 pt-3 data-[state=inactive]:hidden'
     >
+      {vm.managed && vm.magpie_slot && perms.admin ? (
+        <Card>
+          <CardHeader className='pb-2'>
+            <CardTitle className='text-sm'>Magpie 账号</CardTitle>
+          </CardHeader>
+          <CardContent className='space-y-2'>
+            <p className='text-sm text-muted-foreground'>
+              {vm.magpie_account_verified ? '账号已验证' : '等待绑定或验证账号'}
+            </p>
+            <MagpieLogin
+              id={vm.magpie_slot}
+              backend={vm.magpie_backend || vm.magpie_provider}
+              verified={vm.magpie_account_verified}
+              running={vm.status === 'running'}
+              onSettled={props.onMagpieLoginSettled}
+            />
+            <MagpieUsage vm={vm} onSettled={props.onMagpieLoginSettled} />
+          </CardContent>
+        </Card>
+      ) : null}
       <div
         className={cn(
           'grid gap-3',
-          perms.credential &&
+          perms.credential && credType !== 'magpie' &&
             'xl:grid-cols-[minmax(0,1.15fr)_minmax(20rem,0.85fr)]'
         )}
       >
-        {perms.credential ? (
+        {perms.credential && credType !== 'magpie' ? (
           <Card>
             <CardHeader className='pb-2'>
               <CardTitle className='text-sm'>导入凭证</CardTitle>
@@ -282,15 +304,15 @@ export function VmAccountTab(props: VmAccountTabProps) {
                 </Field>
               )}
               <div className='flex flex-wrap items-center gap-2 pt-2'>
-                {gpt ? null : (
+                {gpt || credType === 'magpie' ? null : (
                   <ConvertOauthToSetupButton
                     vm={vm}
                     onCommitted={onCredentialCommitted}
                   />
                 )}
-                {gpt ? null : <CredentialEditorButton vmId={id} />}
+                {gpt || credType === 'magpie' ? null : <CredentialEditorButton vmId={id} />}
                 <VmPackageButton vmId={id} />
-                {perms.credential ? (
+                {perms.credential && credType !== 'magpie' ? (
                   <Tooltip>
                     <TooltipTrigger asChild>
                       <span>

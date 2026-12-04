@@ -16,7 +16,7 @@ import {
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { dashboardQueryOptions } from '@/features/overview/queries'
-import { magpieBackendFromFilter, magpieLoginRequest, type MagpieBackend } from '@/features/vm/magpie-slots-contract'
+import { magpieBackendFromFilter, type MagpieBackend } from '@/features/vm/magpie-slots-contract'
 import {
   buildMagpieSyncPayload,
   draftsForMagpieGroup,
@@ -31,7 +31,8 @@ import {
 } from '@/features/vm/magpie-slots'
 import { vmsListQueryOptions } from '@/features/vm/queries'
 
-const QUERY_KEY = ['panel', 'magpie-slots'] as const
+import { MAGPIE_SLOTS_QUERY as QUERY_KEY, MagpieLogin } from '@/features/vm/managed-magpie'
+import { GEMINI_INVENTORY_KEY } from '@/features/import/gemini-operations'
 const statusLabels: Record<string, string> = {
   running: '运行中',
   stopped: '已停止',
@@ -58,7 +59,6 @@ export function MagpieSlotsDialog({
   })
   const slots = useMemo(() => slotsQuery.data?.slots || [], [slotsQuery.data?.slots])
   const [backendFilter, setBackendFilter] = useState<'all' | 'claude' | 'agy-cli'>('all')
-  const [loginConfirmation, setLoginConfirmation] = useState<Record<string, boolean>>({})
   const groups = useMemo(() => groupUnifiedMagpieSlots(slots, backendFilter), [slots, backendFilter])
   const refreshSlots = () => queryClient.fetchQuery({
     queryKey: QUERY_KEY,
@@ -83,6 +83,7 @@ export function MagpieSlotsDialog({
     queryClient.invalidateQueries({ queryKey: QUERY_KEY }),
     queryClient.invalidateQueries({ queryKey: vmsListQueryOptions().queryKey }),
     queryClient.invalidateQueries({ queryKey: dashboardQueryOptions().queryKey }),
+    queryClient.invalidateQueries({ queryKey: GEMINI_INVENTORY_KEY }),
   ])
   const action = useMutation({
     mutationFn: ({ id, verb }: { id: string; verb: string }) =>
@@ -148,41 +149,13 @@ export function MagpieSlotsDialog({
           </details> : null}
         </div>
         <div className='flex flex-wrap gap-1'>
-          {(['start', 'stop', 'probe', 'reload', 'recalibrate', 'repair', 'login'] as const).map((verb) => <Button key={verb} size='sm' variant='outline' disabled={action.isPending || (verb === 'start' && slot.status === 'running') || (verb === 'stop' && slot.status !== 'running') || (verb === 'repair' && !['missing', 'drift', 'unregistered'].includes(slot.status)) || (verb === 'login' && (slot.mode !== 'managed' || (!slot.login?.available && slot.status !== 'running')))} onClick={async () => {
-            if (verb === 'login') {
-              try {
-                const completeLogin = async () => {
-                  const status = await api<{ ok?: boolean; message?: string; reason?: string; code?: string; verified?: boolean; schedulable?: boolean }>(`/api/panel/magpie/slots/${encodeURIComponent(slot.id)}/login`, { method: 'POST', body: JSON.stringify({ complete: true }) })
-                  setLoginConfirmation((current) => ({ ...current, [slot.id]: false }))
-                  if (status.verified && status.ok !== false && status.schedulable !== false) {
-                    toast.success(status.message || '账号已绑定并通过出口校验')
-                    await invalidate()
-                    await refreshSlots()
-                  } else if (status.code === 'magpie_agy_auth_required') {
-                    toast.error(status.message || '请配置 KIN_MAGPIE_AGY_AUTH_FILE 后重试绑定')
-                  } else {
-                    toast.error(status.message || status.reason || '账号或出口校验未通过')
-                  }
-                }
-                if (loginConfirmation[slot.id]) {
-                  await completeLogin()
-                } else {
-                  const result = await magpieLoginRequest(slot.id, (path, options) => api<{ login_url?: string; method?: string; message?: string; completion?: string }>(path, options))
-                  if (result.login_url) {
-                    window.open(result.login_url, '_blank', 'noopener,noreferrer')
-                    setLoginConfirmation((current) => ({ ...current, [slot.id]: true }))
-                    toast.message('完成 Magpie 网页登录后，再点“确认登录”绑定账号')
-                  } else if (result.method === 'deployment-credential') {
-                    await completeLogin()
-                  } else {
-                    toast.error(result.message || 'Magpie 登录地址暂不可用')
-                  }
-                }
-              } catch (error) { toast.error((error as Error).message) }
-            } else action.mutate({ id: slot.id, verb: verb === 'repair' ? 'repair-kernel' : verb })
-          }}>{verb === 'login'
-            ? slot.login?.account_verified ? '重新登录' : loginConfirmation[slot.id] ? '确认登录' : magpieSlotBackend(slot) === 'agy-cli' ? '绑定凭据' : '登录'
-            : ({ start: '启动', stop: '停止', probe: '探测', reload: '重载', recalibrate: '重校准', repair: '按内核配置修复' } as const)[verb]}</Button>)}
+          {(['start', 'stop', 'probe', 'reload', 'recalibrate', 'repair'] as const).map((verb) => <Button key={verb} size='sm' variant='outline' disabled={action.isPending || (verb === 'start' && slot.status === 'running') || (verb === 'stop' && slot.status !== 'running') || (verb === 'repair' && !['missing', 'drift', 'unregistered'].includes(slot.status))} onClick={() => action.mutate({ id: slot.id, verb: verb === 'repair' ? 'repair-kernel' : verb })}>
+            {({ start: '启动', stop: '停止', probe: '探测', reload: '重载', recalibrate: '重校准', repair: '按内核配置修复' } as const)[verb]}
+          </Button>)}
+          {slot.mode === 'managed' ? (
+            <MagpieLogin id={slot.id} backend={magpieSlotBackend(slot)} running={slot.status === 'running'}
+              verified={slot.login?.account_verified} onSettled={invalidate} />
+          ) : null}
           {['missing', 'drift', 'unregistered'].includes(slot.status) && <Button size='sm' variant='outline' disabled={action.isPending} onClick={() => action.mutate({ id: slot.id, verb: 'repair-panel' })}>按面板配置修复</Button>}
           <Button size='sm' variant='outline' disabled={action.isPending || ['missing', 'drift', 'unregistered'].includes(slot.status)} onClick={() => action.mutate({ id: slot.id, verb: slot.schedulable ? 'disable' : 'enable' })}>{slot.schedulable ? '关闭调度' : slot.enable_status === 'pending_enable' ? '探测后启用' : '开启调度'}</Button>
           <Button size='icon' variant='ghost' aria-label={`删除 ${slot.account || '未绑定账号'}`} disabled={action.isPending} onClick={() => action.mutate({ id: slot.id, verb: 'delete' })}><Trash2 /></Button>

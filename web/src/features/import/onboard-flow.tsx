@@ -34,6 +34,7 @@ import {
   type CommitResult,
 } from '@/features/vm/credential-panel'
 import { runtimeTypeOf } from '@/features/vm/machine-spec'
+import { MagpieLogin } from '@/features/vm/managed-magpie'
 import { NodeChip } from '@/features/vm/node-chip'
 import {
   OfficialCcFacts,
@@ -351,11 +352,15 @@ export function OnboardFlow() {
   })
 
   const vms: Vm[] = dash.data?.vms || []
-  const empty = vms.filter((v) => !v.has_token)
+  const empty = vms.filter((v) =>
+    v.magpie_slot ? v.managed && !v.magpie_account_verified : !v.has_token
+  )
   const pinned = pinnedId ? vms.find((v) => v.id === pinnedId) || null : null
   const current = pinned || vms.find((v) => v.id === vmId) || null
   const activeId = pinned ? pinnedId : current ? vmId : ''
-  const hasProxy = canImportOauth(current)
+  const magpie = !!(current?.magpie_slot && current.managed)
+  const hasProxy = magpie ? !!current?.proxy_id : canImportOauth(current)
+  const hasAccount = magpie ? current?.magpie_account_verified : current?.has_token
 
   const natural = pinned
     ? 4
@@ -363,7 +368,7 @@ export function OnboardFlow() {
       ? 1
       : !hasProxy
         ? 2
-        : current.has_token
+        : hasAccount
           ? 4
           : 3
   const step = backTo != null && backTo < natural ? backTo : natural
@@ -374,7 +379,7 @@ export function OnboardFlow() {
 
   // 选中的槽被别处导入了凭证 / 被删了，就从选中态退出来。
   // pinned 分支放行：换票成功的那一刻本槽正好会从 empty 里消失。
-  const stillEmpty = !!vmId && vms.some((v) => v.id === vmId && !v.has_token)
+  const stillEmpty = !!vmId && empty.some((v) => v.id === vmId)
   useEffect(() => {
     if (pinnedId) return
     if (vmId && !stillEmpty) setVmId('')
@@ -383,7 +388,7 @@ export function OnboardFlow() {
   const boot = useQuery(
     officialCcBootstrapQueryOptions(
       activeId,
-      !!activeId && !!current?.has_token
+      !!activeId && !!current?.has_token && !magpie
     )
   )
   const bootStatus = boot.data?.status || null
@@ -514,9 +519,9 @@ export function OnboardFlow() {
         ? '新建一台'
         : '从空槽里选',
     2: current ? (hasProxy ? '已绑出口' : '待绑定') : null,
-    3: pinned || current?.has_token ? current?.email || '已导入' : null,
+    3: pinned || hasAccount ? current?.email || '已导入' : null,
     4: pinned
-      ? isCodexVm(pinned) || credType !== 'oauth'
+      ? magpie || isCodexVm(pinned) || credType !== 'oauth'
         ? running
           ? '运行中'
           : '待开机'
@@ -616,7 +621,9 @@ export function OnboardFlow() {
                             vm.machine.disk_gb
                           )
                         : null,
-                      canImportOauth(vm) ? '已绑出口' : '未绑出口',
+                      (vm.magpie_slot ? vm.proxy_id : canImportOauth(vm))
+                        ? '已绑出口'
+                        : '未绑出口',
                     ]
                       .filter(Boolean)
                       .join(' · '),
@@ -648,7 +655,11 @@ export function OnboardFlow() {
           done={!!current && hasProxy}
           title='出口'
           lead={
-            !current
+            magpie
+              ? hasProxy
+                ? '已绑定独立 SOCKS5 出口。槽位启动后可验证。'
+                : '请在槽位详情绑定符合托管要求的独立 SOCKS5 出口。'
+              : !current
               ? '槽位就绪后绑一条 SOCKS5，换票与转发都走它。'
               : hasProxy
                 ? '已绑到本槽。改选或粘贴新行会盖掉这条。'
@@ -656,17 +667,27 @@ export function OnboardFlow() {
           }
         >
           {current && !pinned ? (
-            <ImportProxyStep vmId={current.id} nodeId={current.node_id} />
+            magpie ? (
+              <Button size='sm' variant='outline' asChild>
+                <Link to='/vm/$id' params={{ id: current.id }}>
+                  查看或更换出口
+                </Link>
+              </Button>
+            ) : (
+              <ImportProxyStep vmId={current.id} nodeId={current.node_id} />
+            )
           ) : null}
         </Step>
 
         <Step
           n={3}
           step={step}
-          done={!!pinned || !!current?.has_token}
+          done={!!pinned || !!hasAccount}
           title={current && isCodexVm(current) ? '导入 GPT 账号' : '账号'}
           lead={
-            !current || !hasProxy
+            magpie
+              ? '启动槽位并验证出口后，即可绑定 Magpie 账号。'
+              : !current || !hasProxy
               ? '出口绑好后在这里换票：Cookie、授权链接或官方 Claude Code。'
               : isCodexVm(current)
                 ? 'Codex OAuth 或账号文件（auth.json）。不要用 Setup Token / Console Key。'
@@ -675,12 +696,39 @@ export function OnboardFlow() {
         >
           {current && hasProxy && !pinned ? (
             <div className='space-y-3'>
-              <CredentialPanel
-                vm={current}
-                onCommitted={(data, target, what) =>
-                  void afterCommit(data, target, what)
-                }
-              />
+              {magpie ? (
+                current.status === 'running' ? (
+                  <MagpieLogin
+                    key={current.id}
+                    id={current.magpie_slot || current.id}
+                    backend={current.magpie_backend || current.magpie_provider}
+                    verified={current.magpie_account_verified}
+                    running
+                    onSettled={() => qc.invalidateQueries({ queryKey: dashboardQueryOptions().queryKey })}
+                    onVerified={() => {
+                      setBackTo(null)
+                      setPinnedId(current.id)
+                    }}
+                  />
+                ) : (
+                  <Button
+                    size='sm'
+                    variant='outline'
+                    loading={start.isPending}
+                    disabled={start.isPending}
+                    onClick={() => start.mutate(current.id)}
+                  >
+                    启动 Magpie 槽
+                  </Button>
+                )
+              ) : (
+                <CredentialPanel
+                  vm={current}
+                  onCommitted={(data, target, what) =>
+                    void afterCommit(data, target, what)
+                  }
+                />
+              )}
               <Button size='sm' variant='ghost' onClick={finishWithoutImport}>
                 先到这里，稍后导入账号
               </Button>
@@ -696,7 +744,9 @@ export function OnboardFlow() {
           lead={
             pinned
               ? undefined
-              : '账号写入后：Claude OAuth 槽自动跑官方初装，完成即可调度。'
+              : magpie
+                ? '账号和出口通过验证后可参与调度。'
+                : '账号写入后：Claude OAuth 槽自动跑官方初装，完成即可调度。'
           }
         >
           {pinned ? (
@@ -729,7 +779,11 @@ export function OnboardFlow() {
                 </div>
               </div>
 
-              {isCodexVm(pinned) ? (
+              {magpie ? (
+                <p className='text-xs text-muted-foreground'>
+                  {pinned.magpie_account_verified ? 'Magpie 账号已验证' : '正在读取账号验证状态'}
+                </p>
+              ) : isCodexVm(pinned) ? (
                 <p className='text-xs text-muted-foreground'>
                   GPT 槽不跑 Claude 官方初装。
                 </p>

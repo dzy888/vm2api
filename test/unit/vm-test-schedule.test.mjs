@@ -239,6 +239,33 @@ test('default template persists schedule structure and preheat fields', () => {
   assert.equal(schedule.getDefaultTemplate(), null)
 })
 
+test('Gemini Magpie schedule sync retains the correct model on each platform', () => {
+  const gemini = {
+    id: 'gemini-slot',
+    magpie_slot: 'gemini-slot',
+    magpie_backend: 'agy-cli',
+    magpie_model: 'agy-cli/gemini-4-flash',
+  }
+  const { schedule } = runner({ list: () => [claudeVm, gemini] })
+  schedule.syncSchedules({
+    scope: 'all',
+    schedule: { frequency: 'daily', time: '10:00', timezone: 'UTC' },
+    test: { enabled: true, model: claudeConfig.model, prompt: 'Claude prompt', max_tokens: 32 },
+    sourceVmId: claudeVm.id,
+  })
+  assert.equal(schedule.get(gemini.id).model, gemini.magpie_model)
+  schedule.syncSchedules({
+    scope: 'all',
+    schedule: { frequency: 'hourly', minute: 5, timezone: 'UTC' },
+    test: { enabled: true, model: 'gemini-4-flash', prompt: 'Gemini prompt', max_tokens: 64 },
+    sourceVmId: gemini.id,
+  })
+  assert.equal(schedule.get(claudeVm.id).model, claudeConfig.model)
+  assert.equal(schedule.get(claudeVm.id).prompt, 'Claude prompt')
+  assert.equal(schedule.get(claudeVm.id).minute, 5)
+  assert.equal(schedule.get(gemini.id).prompt, 'Gemini prompt')
+})
+
 const syncTime = { frequency: 'daily', time: '09:00', timezone: 'UTC' }
 
 test('sync scope=ids applies explicit mode and auto_renew from the schedule payload', () => {

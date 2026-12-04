@@ -56,6 +56,7 @@ type VmProxyTabProps = {
   onAllocate: () => void
   onBind: () => void
   onProbe: () => void
+  onMagpieExitProbe: () => void
   onGeo: () => void
 }
 
@@ -221,6 +222,23 @@ export function VmProxyTab(props: VmProxyTabProps) {
           </div>
         </CardContent>
       </Card>
+      {vm.managed ? (
+        <Card>
+          <CardHeader className='pb-2'>
+            <CardTitle className='text-sm'>槽内出口校验</CardTitle>
+          </CardHeader>
+          <CardContent className='space-y-2'>
+            <Field label='校验状态'>{vm.egress_verified ? '已通过' : '待校验'}</Field>
+            <Field label='出口 IP'>{vm.egress_ip || '—'}</Field>
+            {canManage ? (
+              <Button size='sm' variant='outline' disabled={!boundId || vm.status !== 'running'}
+                loading={busy('/exit-probe')} onClick={props.onMagpieExitProbe}>
+                校准槽位出口
+              </Button>
+            ) : null}
+          </CardContent>
+        </Card>
+      ) : null}
       {canManage ? (
         <div className='flex flex-wrap gap-2'>
           {boundId ? (

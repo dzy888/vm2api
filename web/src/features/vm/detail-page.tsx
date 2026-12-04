@@ -88,7 +88,9 @@ import { VmProxyTab } from '@/features/vm/detail-proxy-tab'
 import { VmDetailSkeleton } from '@/features/vm/detail-skeleton'
 import { VmTestTab } from '@/features/vm/detail-test-tab'
 import { bootOutcome, vmTodayCounts } from '@/features/vm/detail-today'
-import { MagpieIdentityMatrix, MagpieLogin } from '@/features/vm/managed-magpie'
+import { MAGPIE_SLOTS_QUERY } from '@/features/vm/managed-magpie'
+import { isManagedMagpieProxyCandidate } from '@/features/vm/magpie-slots'
+import { GEMINI_INVENTORY_KEY } from '@/features/import/gemini-operations'
 import { NodeChip } from '@/features/vm/node-chip'
 import { probeOutcome, type ProbeCheck } from '@/features/vm/probe-status'
 import {
@@ -237,6 +239,10 @@ function VmDetailBody({
       qc.invalidateQueries({ queryKey: dashboardQueryOptions().queryKey }),
       qc.invalidateQueries({ queryKey: vmsListQueryOptions().queryKey }),
       qc.invalidateQueries({ queryKey: proxiesQueryOptions().queryKey }),
+      ...(vm.managed ? [
+        qc.invalidateQueries({ queryKey: MAGPIE_SLOTS_QUERY }),
+        qc.invalidateQueries({ queryKey: GEMINI_INVENTORY_KEY }),
+      ] : []),
     ])
   }
   // 每个按钮按自己的 key 记进行中，可同时跑多个而互不覆盖。
@@ -408,7 +414,9 @@ function VmDetailBody({
   const pool = proxies.data?.proxies || []
   const boundId = String(proxy.id || vm.proxy_id || '')
   // 本地代理固定第一。已绑到本槽的留在下拉里，否则正在用它时列表里没有。
-  const free = proxiesForVmBind(pool, id, 5, vm.node_id ?? null)
+  const free = vm.managed
+    ? pool.filter((item) => isManagedMagpieProxyCandidate(item) && (!item.owner_user_id || item.owner_user_id === vm.owner_user_id))
+    : proxiesForVmBind(pool, id, 5, vm.node_id ?? null)
   const bindTarget = pickBindTarget(bindId, free)
   const quotaSrc = {
     utilization_5h: acc.utilization_5h ?? vm.utilization_5h,
@@ -579,19 +587,6 @@ function VmDetailBody({
             </div>
           ) : null}
         </div>
-        {vm.managed && perms.admin && vmRunning(vm) ? (
-          <div className='space-y-2'>
-            <MagpieLogin key={vm.id} id={vm.id} />
-            <MagpieIdentityMatrix />
-            {Array.isArray(vm.runtime?.magpie_dmi_missing) ? (
-              <p className='text-xs text-muted-foreground'>
-                {vm.runtime.magpie_dmi_missing.length
-                  ? `DMI 未完整隔离（缺少 ${vm.runtime.magpie_dmi_missing.join('、')}）`
-                  : 'DMI 已隔离'}
-              </p>
-            ) : null}
-          </div>
-        ) : null}
         <VmNameField
           vm={vm}
           canEdit={perms.admin}
@@ -656,6 +651,7 @@ function VmDetailBody({
             refreshBlocked={refreshBlocked}
             busy={busy}
             onNeedProxy={() => onTabChange('proxy')}
+            onMagpieLoginSettled={refreshAll}
             onAction={act}
             onCredentialCommitted={async (_data, _target, what) => {
               toast.success(what)
@@ -703,6 +699,16 @@ function VmDetailBody({
                     method: 'POST',
                   }),
                 done: () => toast.success('探测完成'),
+              })
+            }
+            onMagpieExitProbe={() =>
+              runJob({
+                key: '/exit-probe',
+                run: () => postVm<{ ip?: string }>(id, '/exit-probe', {}),
+                done: (data) => {
+                  const ip = (data as { ip?: string } | undefined)?.ip
+                  toast.success(ip ? `已校准槽位出口 ${ip}` : '已校准槽位出口')
+                },
               })
             }
             onGeo={() =>

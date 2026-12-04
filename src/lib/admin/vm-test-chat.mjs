@@ -3,6 +3,7 @@
  *
  * Claude slots loopback POST /v1/messages.
  * Codex/GPT slots loopback POST /v1/responses.
+ * Magpie Gemini slots pin a linked Gemini environment on its public API.
  * Pin with master-only x-kin-vm. Does not call the Go worker directly.
  *
  * Full OAuth Claude slots mimic official Claude Code (UA + 4-block rewrite).
@@ -15,8 +16,9 @@ import { Readable } from 'node:stream'
 import path from 'node:path'
 import { isBindWildcardHost, readRoutingConfigFile } from '../core/config.mjs'
 import { getVm, vmHasClaudeCredential } from '../vm/vm-registry.mjs'
-import { isCodexVm } from '../vm/vm-kind.mjs'
+import { isCodexVm, isManagedMagpieVm } from '../vm/vm-kind.mjs'
 import { isMagpieRuntimeSlot } from '../pool/schedule-eligibility.mjs'
+import { runGeminiLoopbackTestChat } from '../gemini/routes.mjs'
 import { summarizeCodexSlot, readCodexAccounts, writeCodexAccounts } from '../vm/codex-slot.mjs'
 import { isLocalEgressProxy } from '../vm/egress.mjs'
 import { hostProxyUrlForVm } from '../vm/slot-host.mjs'
@@ -341,11 +343,16 @@ export async function resolveTestModels({
         ? listGeminiPolicyModels().map((item) => ({ id: item.id, label: item.display_name || item.id, family: 'gemini', source: 'magpie-backend' }))
         : listOfficialModels().map((item) => ({ id: String(item.id).replace(/^claude\//, ''), label: item.display_name || item.id, family: 'claude', source: 'magpie-backend' }))
       : configured.map((item) => ({ id: String(item).replace(new RegExp(`^${backend}/`), ''), label: String(item), family: backend === 'agy-cli' ? 'gemini' : 'claude', source: 'magpie-scope' }))
+    const defaultId = String(vm.magpie_model).replace(new RegExp(`^${backend}/`), '')
+    const defaultModel = modelScope.find((item) => item.id === defaultId)
     return {
-      items: modelScope,
-      platform: backend === 'agy-cli' ? 'all' : 'anthropic',
-      protocol: 'anthropic.messages',
-      inbound_path: '/v1/messages',
+      items: [
+        defaultModel || { id: defaultId, label: defaultId, family: backend === 'agy-cli' ? 'gemini' : 'claude', source: 'magpie-manifest' },
+        ...modelScope.filter((item) => item.id !== defaultId),
+      ],
+      platform: backend === 'agy-cli' ? 'gemini' : 'anthropic',
+      protocol: backend === 'agy-cli' ? 'google.gemini' : 'anthropic.messages',
+      inbound_path: backend === 'agy-cli' ? '/v1beta/models/:model:streamGenerateContent' : '/v1/messages',
       source: 'magpie-manifest',
     }
   }
@@ -1047,7 +1054,9 @@ export async function runVmTestChat(opts = {}) {
     'info',
     codex
       ? '推理 codex-kernel / ChatGPT'
-      : cliHop
+      : magpieRuntime
+        ? `推理 Magpie · ${vm.magpie_backend || vm.magpie_provider || vm.magpie?.backend || '—'}`
+        : cliHop
         ? `推理 ${inferenceEngine} / ${kernelRoute}`
         : `推理 ${inferenceEngine} / http hop`,
   )
@@ -1126,7 +1135,8 @@ export async function runVmTestChat(opts = {}) {
   if (magpieRuntime) {
     const configuredModels = Array.isArray(vm.magpie_models) && vm.magpie_models.length ? vm.magpie_models : [vm.magpie_model]
     const requested = model.includes('/') ? model : `${magpieBackend}/${model}`
-    const inScope = configuredModels.some((pattern) => pattern === `${magpieBackend}/*` || pattern === requested)
+    const inScope = requested.startsWith(`${magpieBackend}/`) &&
+      configuredModels.some((pattern) => pattern === `${magpieBackend}/*` || pattern === requested)
     if (!magpieBackend || !inScope) {
       return done({
         ok: false,
@@ -1137,8 +1147,40 @@ export async function runVmTestChat(opts = {}) {
         duration_ms: Date.now() - started,
       })
     }
+    if (magpieBackend === 'agy-cli') model = requested.slice('agy-cli/'.length)
   }
   push('info', `模型 ${model}`)
+
+  if (magpieBackend === 'agy-cli') {
+    const prompt = String(opts.prompt || '').trim() || 'hello'
+    const bindings = Object.entries(opts.geminiSlotPrefs?.all?.() || {})
+      .filter(([, pref]) => pref.inference_backend === 'agy-cli' && pref.magpie_slot_id === vm.magpie_slot)
+    const [envId] = bindings.length === 1 ? bindings[0] : []
+    const requestPath = `/v1beta/models/${encodeURIComponent(model)}:streamGenerateContent`
+    const error = isManagedMagpieVm(vm) && vm.magpie_account_verified !== true
+      ? { code: 'magpie_slot_not_configured', message: '请先在账号页绑定并验证 Gemini 凭据' }
+      : !envId
+        ? { code: 'magpie_gemini_binding_required', message: '请确认此槽位关联了唯一的 Magpie Gemini 环境' }
+        : null
+    const result = error ? null : await runGeminiLoopbackTestChat({
+      baseUrl, apiKey, model, prompt, envId, timeoutMs: opts.timeoutMs,
+      extraHeaders: opts.extraHeaders, fetchImpl: opts.fetchImpl, maxOutputTokens: opts.max_tokens,
+    })
+    const failure = error || (!result?.ok && {
+      code: result?.error_detail?.code || 'gemini_test_failed',
+      message: result?.error || 'Gemini 测试失败',
+    })
+    if (failure) push('error', failure.message)
+    else push('ok', `命中 Gemini 环境 ${envId}`)
+    return done({
+      ok: result?.ok === true, vm_id: vmId, vm_name: vm.name || null, model, prompt,
+      status: result?.status || 0, text: result?.text?.slice(0, 4000) || null,
+      usage: result?.usage || null, stop_reason: result?.stop_reason || null,
+      duration_ms: Date.now() - started, error: failure || null, via: 'v1-loopback',
+      credential_mode: credMode, debug: { path: requestPath, pin_vm: vmId, hit_vm: result?.ok ? result.vm_id : null },
+      log,
+    })
+  }
 
   if (codex) {
     const fast = resolveGptFastAlias(model)
@@ -1207,7 +1249,7 @@ export async function runVmTestChat(opts = {}) {
   }
 
   const prompt = String(opts.prompt || DEFAULT_PROMPT).trim() || DEFAULT_PROMPT
-  const params = magpieRuntime && magpieBackend === 'agy-cli' ? {} : getModelParams(model) || {}
+  const params = getModelParams(model) || {}
   const caps = magpieRuntime ? {} : getCapabilities(model) || {}
   const rawEffort = opts.reasoning_effort ?? opts.effort
   const effort = normalizeCodexReasoningEffort(
@@ -1245,15 +1287,6 @@ export async function runVmTestChat(opts = {}) {
       accept: 'text/event-stream',
     }
     identitySource = 'codex'
-  } else if (magpieBackend === 'agy-cli') {
-    inbound = {
-      model,
-      contents: [{ role: 'user', parts: [{ text: prompt }] }],
-    }
-    headers = {
-      'user-agent': String(opts.userAgent || 'kin-console-test/1.0'),
-      accept: 'application/json',
-    }
   } else {
     const slot = slotTestIdentity(projectRoot, vm)
     identitySource = slot.identity_source || 'slot'

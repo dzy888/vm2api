@@ -17,6 +17,7 @@ import { slotAllowsModel } from '../../src/lib/pool/slot-model-gate.mjs'
 import { getVm, listVms } from '../../src/lib/vm/vm-registry.mjs'
 import { createGeminiSlotPrefs } from '../../src/lib/gemini/slot-prefs.mjs'
 import { prepareManagedMagpie, waitManagedMagpie } from '../../src/lib/vm/magpie-managed.mjs'
+import { magpieProxyFingerprint } from '../../src/lib/vm/magpie-egress.mjs'
 import { evaluateSlotGate } from '../../src/lib/pool/schedule-eligibility.mjs'
 
 function setup(project, manifest, getMagpieSlotsService = undefined, options = {}) {
@@ -29,6 +30,7 @@ function setup(project, manifest, getMagpieSlotsService = undefined, options = {
     ...(options.onMagpieGeminiEnvironmentReady ? { onMagpieGeminiEnvironmentReady: options.onMagpieGeminiEnvironmentReady } : {}),
     ...(options.startSlotReady ? { startSlotReady: options.startSlotReady } : {}),
     ...(options.destroySlot ? { destroySlot: options.destroySlot } : {}),
+    ...(options.usageProbeMonitor ? { usageProbeMonitor: options.usageProbeMonitor } : {}),
     getMagpieSlotsService,
     probeLocalKvm: async () => ({ ok: true }),
     requireAuth(req) {
@@ -634,6 +636,80 @@ test('managed VM creation preserves an explicit KVM hypervisor and custom guest 
   assert.equal(record.kernel, 'magpie')
   assert.equal(record.os_kernel, 'debian-13')
   assert.notEqual(record.runtime.magpie_kernel_isolated, true)
+})
+
+test('Magpie unified controls dispatch concurrency and cannot enable an unverified managed slot', async (t) => {
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), 'magpie-panel-actions-'))
+  t.after(() => fs.rmSync(project, { recursive: true, force: true }))
+  const vmId = 'vm-panel'
+  const slotId = 'magpie-panel'
+  const file = path.join(project, 'vms', `${vmId}.json`)
+  fs.mkdirSync(path.dirname(file))
+  fs.writeFileSync(file, JSON.stringify({
+    id: vmId, kernel: 'magpie', managed: true, status: 'running',
+    magpie_slot: slotId, magpie_backend: 'claude', schedulable: false,
+  }))
+  const actions = []
+  const service = () => ({
+    action: async (...args) => { actions.push(args); return { ok: true } },
+  })
+  for (const verb of ['enable', 'schedulable', 'disable', 'concurrency', 'start', 'stop', 'reset']) {
+    const body = verb === 'concurrency' ? { max_concurrency: 3 } : { schedulable: true }
+    const { handle, response } = setup(project, body, service)
+    const url = new URL(`http://localhost/api/panel/magpie/slots/${slotId}/${verb}`)
+    await handle({ method: 'POST', url: url.pathname }, {}, url)
+    if (verb === 'enable' || verb === 'schedulable') {
+      assert.equal(response.body?.error?.code, 'magpie_egress_unverified')
+    } else {
+      assert.equal(response.status, 200)
+    }
+    assert.equal(getVm(project, vmId).status, 'running')
+    assert.equal(getVm(project, vmId).schedulable, false)
+  }
+  assert.deepEqual(actions, [
+    [slotId, 'concurrency', { max_concurrency: 3 }],
+    [slotId, 'start', { schedulable: true }],
+    [slotId, 'stop', { schedulable: true }],
+    [slotId, 'reset', { schedulable: true }],
+  ])
+})
+
+test('Magpie quota refresh requires verified egress and account and respects per-account throttling', async (t) => {
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), 'magpie-panel-quota-'))
+  t.after(() => fs.rmSync(project, { recursive: true, force: true }))
+  const vmId = 'vm-panel'
+  const slotId = 'magpie-panel'
+  const file = path.join(project, 'vms', `${vmId}.json`)
+  const proxy = { url: 'socks5://proxy.test:1080' }
+  const fingerprint = magpieProxyFingerprint(proxy)
+  const vm = {
+    id: vmId, kernel: 'magpie', managed: true, status: 'running', magpie_slot: slotId,
+    magpie_backend: 'claude', magpie_account_verified: false, proxy, timezone: 'UTC',
+    egress_verified: true, egress_timezone: 'UTC', proxy_sha256: fingerprint, egress_proxy_sha256: fingerprint,
+  }
+  fs.mkdirSync(path.dirname(file))
+  const calls = []
+  const { handle, response } = setup(project, {}, () => ({}), {
+    usageProbeMonitor: {
+      async probeNow(...args) {
+        calls.push(args)
+        return calls.length === 1 ? { ok: true } : { ok: false, reason: 'magpie_probe_throttled' }
+      },
+    },
+  })
+  const url = new URL(`http://localhost/api/panel/magpie/slots/${slotId}/usage`)
+  const refresh = () => handle({ method: 'POST', url: url.pathname }, {}, url)
+  fs.writeFileSync(file, JSON.stringify(vm))
+  await refresh()
+  assert.equal(response.status, 409)
+  assert.deepEqual(calls, [])
+  fs.writeFileSync(file, JSON.stringify({ ...vm, magpie_account_verified: true }))
+  await refresh()
+  assert.equal(response.status, 200)
+  assert.deepEqual(calls, [[vmId, 'manual']])
+  await refresh()
+  assert.equal(response.status, 429)
+  assert.equal(response.body?.error?.code, 'magpie_probe_throttled')
 })
 
 test('Magpie slots GET delegates to the injected service contract', async (t) => {

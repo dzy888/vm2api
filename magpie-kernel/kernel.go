@@ -717,7 +717,7 @@ func (k *Kernel) verifyIsolatedSlot(ctx context.Context, slotID string) (int, bo
 	}
 	accounts := make(map[string]struct{})
 	providerFound := false
-	configuredProxy := ""
+	var slotProvider magpieAdminProvider
 	for _, provider := range payload.Providers {
 		if provider.ID != slot.Backend || provider.Account == nil {
 			continue
@@ -735,18 +735,27 @@ func (k *Kernel) verifyIsolatedSlot(ctx context.Context, slotID string) (int, bo
 				}
 			}
 		}
-		configuredProxy = provider.AccountProxies[strings.ToLower(strings.TrimSpace(slot.Account))]
-		if configuredProxy == "" {
-			configuredProxy = provider.Proxy
+		slotProvider = provider
+	}
+	if !providerFound || len(accounts) != 1 {
+		return len(accounts), false, nil
+	}
+	expectedAccount := strings.ToLower(strings.TrimSpace(slot.Account))
+	if expectedAccount == "" {
+		// A managed slot can bind its sole account after the manifest is written.
+		for account := range accounts {
+			expectedAccount = account
 		}
 	}
-	_, pinned := accounts[strings.ToLower(strings.TrimSpace(slot.Account))]
-	ok := providerFound && pinned && len(accounts) == 1
-	if ok && !sameProxyEndpoint(configuredProxy, slot.Proxy) {
-		return len(accounts), false, &isolationMismatchError{detail: "Magpie provider proxy does not match the slot proxy"}
-	}
-	if !ok {
+	if _, pinned := accounts[expectedAccount]; !pinned {
 		return len(accounts), false, nil
+	}
+	configuredProxy := slotProvider.AccountProxies[expectedAccount]
+	if configuredProxy == "" {
+		configuredProxy = slotProvider.Proxy
+	}
+	if !sameProxyEndpoint(configuredProxy, slot.Proxy) {
+		return len(accounts), false, &isolationMismatchError{detail: "Magpie provider proxy does not match the slot proxy"}
 	}
 	keyEndpoint := strings.TrimRight(slot.BaseURL, "/") + "/v1/magpie/admin/gateway-keys"
 	keyRequest, err := http.NewRequestWithContext(ctx, http.MethodGet, keyEndpoint, nil)
@@ -766,7 +775,7 @@ func (k *Kernel) verifyIsolatedSlot(ctx context.Context, slotID string) (int, bo
 	if err := json.NewDecoder(io.LimitReader(keyResponse.Body, 1<<20)).Decode(&keyPayload); err != nil {
 		return len(accounts), false, errors.New("gateway-key management API returned invalid data")
 	}
-	allowedAccount := strings.ToLower(strings.TrimSpace(slot.Backend + "/" + slot.Account))
+	allowedAccount := strings.ToLower(slot.Backend) + "/" + expectedAccount
 	for _, key := range keyPayload.Keys {
 		if !strings.EqualFold(key.ID, slot.GatewayKeyID) {
 			continue
@@ -786,7 +795,7 @@ func (k *Kernel) verifyIsolatedSlot(ctx context.Context, slotID string) (int, bo
 		}
 		// A stable id is opaque; a human-readable email is not. When the
 		// list kept an email (some older keys), compare it directly.
-		if strings.Contains(ref, "@") && ref != strings.ToLower(strings.TrimSpace(slot.Account)) {
+		if strings.Contains(ref, "@") && ref != expectedAccount {
 			return len(accounts), false, nil
 		}
 		if shown, ok := keyPayload.AccountNames[entry]; ok {

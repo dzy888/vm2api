@@ -3,85 +3,220 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
 import { Button } from '@/components/ui/button'
+import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
+import { Input } from '@/components/ui/input'
+import { Label } from '@/components/ui/label'
+import type { Vm } from '@/types/panel-vm'
+import { GEMINI_INVENTORY_KEY } from '@/features/import/gemini-operations'
+import { dashboardQueryOptions } from '@/features/overview/queries'
+import { vmQueryOptions, vmsListQueryOptions } from '@/features/vm/queries'
+import { magpieLoginRequest } from '@/features/vm/magpie-slots-contract'
 import {
   magpieLoginEgressStatus,
   magpieWebLoginURL,
-  type MagpieSlotRecord,
+  type UnifiedMagpieSlot,
 } from '@/features/vm/magpie-slots'
 
-export function MagpieLogin({ id }: { id: string }) {
+export const MAGPIE_SLOTS_QUERY = ['panel', 'magpie-slots'] as const
+
+export function MagpieLogin({
+  id,
+  backend,
+  verified,
+  running,
+  onSettled,
+  onVerified,
+}: {
+  id: string
+  backend?: string | null
+  verified?: boolean
+  running: boolean
+  onSettled: () => void | Promise<unknown>
+  onVerified?: () => void
+}) {
   const [loginURL, setLoginURL] = useState('')
-  const qc = useQueryClient()
-  const rotate = useMutation({
-    mutationFn: async (kind: 'web' | 'gateway' | 'admin') => api(
-      `/api/panel/magpie/slots/${encodeURIComponent(id)}/rotate-${kind}-key`,
-      { method: 'POST' }
-    ),
-    onSuccess: async (_result, kind) => {
-      const keyLabel = { web: 'Web', gateway: 'Gateway', admin: 'Admin' }[kind]
-      setLoginURL('')
-      toast.success(`${keyLabel} key 已轮换`)
-      await qc.invalidateQueries({ queryKey: ['panel', 'magpie-slots'] })
-    },
-    onError: (error) => toast.error(error.message),
-  })
-  const load = useMutation({
+  const gemini = backend === 'agy-cli'
+  const login = useMutation({
     mutationFn: async () => {
-      const data = await api<{ items: MagpieSlotRecord[] }>(
-        '/api/panel/vms/magpie-slots?web_login=' + encodeURIComponent(id)
-      )
-      const value = data.items.find((item) => item.id === id)?.runtime
-        ?.magpie_web_url
-      const url = magpieWebLoginURL(value)
-      if (!url) throw new Error('Magpie 登录页暂不可用，请确认槽位已启动')
-      return url
+      const endpoint = `/api/panel/magpie/slots/${encodeURIComponent(id)}/login`
+      const complete = async () => {
+        const status = await api<{
+          ok?: boolean
+          message?: string
+          reason?: string
+          verified?: boolean
+          schedulable?: boolean
+        }>(endpoint, { method: 'POST', body: JSON.stringify({ complete: true }) })
+        if (!status.verified || status.ok === false || status.schedulable === false) {
+          throw new Error(status.message || status.reason || '账号或出口校验未通过')
+        }
+        return { message: status.message || '账号已绑定并通过出口校验' }
+      }
+      if (loginURL) return complete()
+      const plan = await magpieLoginRequest(id, (path, options) => api(path, options))
+      if (plan.method === 'deployment-credential') return complete()
+      const url = magpieWebLoginURL(plan.login_url)
+      if (!url) throw new Error(plan.message || 'Magpie 登录地址暂不可用')
+      return { url }
     },
-    onSuccess: setLoginURL,
+    onSuccess: (result) => {
+      if ('url' in result) setLoginURL(result.url)
+      else {
+        setLoginURL('')
+        toast.success(result.message)
+        onVerified?.()
+      }
+    },
     onError: (error) => toast.error(error.message),
+    onSettled,
   })
-  const keyManagement = (
-    <details>
-      <summary className='cursor-pointer text-xs text-muted-foreground'>密钥管理</summary>
-      <div className='mt-2 flex flex-wrap gap-2'>
-        {(['web', 'gateway', 'admin'] as const).map((kind) => (
-          <Button key={kind} type='button' variant='outline' size='sm' disabled={rotate.isPending} loading={rotate.isPending && rotate.variables === kind} onClick={() => rotate.mutate(kind)}>
-            轮换 {kind === 'web' ? 'Web' : kind === 'gateway' ? 'Gateway' : 'Admin'} key
-          </Button>
-        ))}
-      </div>
-    </details>
-  )
-  if (!loginURL)
-    return (
-      <div className='space-y-2'>
-        <Button
-          type='button'
-          variant='outline'
-          size='sm'
-          loading={load.isPending}
-          onClick={() => load.mutate()}
-        >
-          获取 Magpie 登录地址
-        </Button>
-        {keyManagement}
-      </div>
-    )
   return (
-    <div className='space-y-2'>
-      <div className='flex flex-wrap items-center gap-2'>
-        <Button asChild variant='outline' size='sm'>
-          <a
-            href={loginURL}
-            target='_blank'
-            rel='noopener noreferrer'
-            referrerPolicy='no-referrer'
-          >
+    <div className='flex flex-wrap items-center gap-2'>
+      {loginURL && running ? (
+        <Button asChild size='sm' variant='outline'>
+          <a href={loginURL} target='_blank' rel='noopener noreferrer' referrerPolicy='no-referrer'>
             打开 Magpie 登录页
           </a>
         </Button>
-      </div>
-      {keyManagement}
+      ) : null}
+      <Button
+        type='button'
+        size='sm'
+        variant='outline'
+        disabled={!running}
+        title={running ? undefined : '请先启动槽位'}
+        loading={login.isPending}
+        onClick={() => login.mutate()}
+      >
+        {loginURL ? '确认登录' : gemini ? verified ? '重新绑定 Gemini 凭据' : '绑定 Gemini 凭据' : verified ? '重新授权 Claude Code' : '授权 Claude Code'}
+      </Button>
+      {loginURL ? (
+        <Button type='button' size='sm' variant='ghost' disabled={login.isPending} onClick={() => setLoginURL('')}>
+          取消
+        </Button>
+      ) : null}
     </div>
+  )
+}
+
+export function MagpieUsage({
+  vm,
+  onSettled,
+}: {
+  vm: Vm
+  onSettled: () => Promise<unknown>
+}) {
+  const usage = useMutation({
+    mutationFn: () => api(
+      `/api/panel/magpie/slots/${encodeURIComponent(vm.magpie_slot || vm.id)}/usage`,
+      { method: 'POST' },
+    ),
+    onSuccess: () => toast.success('额度已刷新'),
+    onError: (error) => toast.error(error.message),
+    onSettled,
+  })
+  return (
+    <div className='flex flex-wrap items-center gap-2'>
+      <Button
+        type='button'
+        size='sm'
+        variant='outline'
+        disabled={vm.status !== 'running' || !vm.magpie_account_verified || !vm.egress_verified}
+        loading={usage.isPending}
+        onClick={() => usage.mutate()}
+      >
+        刷新 Magpie 额度
+      </Button>
+      <span className='text-xs text-muted-foreground'>
+        {vm.magpie_usage_sampled_at ? `最近采集 ${new Date(vm.magpie_usage_sampled_at).toLocaleString()}` : '暂无额度快照'}
+      </span>
+    </div>
+  )
+}
+
+export function MagpieRuntimeCard({ vm }: { vm: Vm }) {
+  const qc = useQueryClient()
+  const id = vm.magpie_slot || vm.id
+  const running = vm.status === 'running'
+  const inventory = useQuery({
+    queryKey: MAGPIE_SLOTS_QUERY,
+    queryFn: () => api<{ slots: UnifiedMagpieSlot[] }>('/api/panel/magpie/slots'),
+  })
+  const slot = inventory.data?.slots.find((item) => item.id === id)
+  const installed = slot?.magpie_version || slot?.available_versions?.find((item) => item.current)?.version
+  const versions = slot?.available_versions || []
+  const [concurrency, setConcurrency] = useState('')
+  const action = useMutation({
+    mutationFn: async ({ verb, body }: { verb: string; body?: Record<string, unknown> }) => {
+      const result = await api<{ ok?: boolean; message?: string; error?: string }>(
+        `/api/panel/magpie/slots/${encodeURIComponent(id)}/${verb}`,
+        { method: 'POST', ...(body ? { body: JSON.stringify(body) } : {}) },
+      )
+      if (result.ok === false) throw new Error(result.message || result.error || 'Magpie 操作失败')
+    },
+    onSuccess: (_data, { verb }) => {
+      if (verb === 'concurrency') setConcurrency('')
+      toast.success('Magpie 更新已应用')
+    },
+    onError: (error) => toast.error(error.message),
+    onSettled: () => Promise.all([
+      qc.invalidateQueries({ queryKey: MAGPIE_SLOTS_QUERY }),
+      qc.invalidateQueries({ queryKey: vmQueryOptions(vm.id).queryKey }),
+      qc.invalidateQueries({ queryKey: vmsListQueryOptions().queryKey }),
+      qc.invalidateQueries({ queryKey: GEMINI_INVENTORY_KEY }),
+      qc.invalidateQueries({ queryKey: dashboardQueryOptions().queryKey }),
+    ]),
+  })
+  const value = Number(concurrency)
+  return (
+    <Card>
+      <CardHeader className='pb-2'>
+        <CardTitle className='text-sm'>Magpie 内核</CardTitle>
+      </CardHeader>
+      <CardContent className='space-y-3'>
+        {inventory.isError ? <p role='alert' className='text-sm text-destructive'>读取 Magpie 运行版本失败</p> : null}
+        {installed ? (
+          <label className='flex flex-wrap items-center gap-2 text-sm'>
+            <span>运行版本</span>
+            <select
+              className='min-w-0 max-w-full rounded-md border border-input bg-background px-2 py-1'
+              value={installed}
+              disabled={!running || versions.length < 2 || action.isPending}
+              onChange={(event) => action.mutate({ verb: 'version', body: { magpie_version: event.target.value } })}
+            >
+              {!versions.some((item) => item.version === installed) ? <option value={installed}>{installed}</option> : null}
+              {versions.map((item) => <option key={item.version} value={item.version}>{item.version}</option>)}
+            </select>
+          </label>
+        ) : null}
+        <form className='flex flex-wrap items-center gap-2' onSubmit={(event) => {
+          event.preventDefault()
+          if (running && Number.isInteger(value) && value >= 1 && value <= 1000) {
+            action.mutate({ verb: 'concurrency', body: { max_concurrency: value } })
+          }
+        }}>
+          <Label htmlFor='magpie-slot-concurrency'>账号最大并发</Label>
+          <Input id='magpie-slot-concurrency' className='w-24' type='number' min={1} max={1000} value={concurrency}
+            placeholder={String(slot?.concurrency || '默认')} onChange={(event) => setConcurrency(event.target.value)}
+            disabled={!running || action.isPending} />
+          <Button size='sm' type='submit' variant='outline' disabled={!running || action.isPending || !Number.isInteger(value) || value < 1 || value > 1000}>
+            应用并发
+          </Button>
+        </form>
+        <div className='flex flex-wrap gap-2'>
+          <Button type='button' size='sm' variant='outline' disabled={!running || action.isPending} onClick={() => action.mutate({ verb: 'reload' })}>
+            重载 Magpie
+          </Button>
+          {(['web', 'gateway', 'admin'] as const).map((kind) => (
+            <Button key={kind} type='button' size='sm' variant='outline' disabled={!running || action.isPending}
+              onClick={() => action.mutate({ verb: `rotate-${kind}-key` })}>
+              轮换 {kind === 'web' ? 'Web' : kind === 'gateway' ? 'Gateway' : 'Admin'} key
+            </Button>
+          ))}
+        </div>
+        <MagpieIdentityMatrix />
+      </CardContent>
+    </Card>
   )
 }
 

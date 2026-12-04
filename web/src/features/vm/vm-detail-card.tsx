@@ -339,6 +339,11 @@ function CardBody({ vm, accounts }: { vm: Vm; accounts?: UsageAccountRow[] }) {
         >
           <BarChart3 /> 查看统计
         </Button>
+        {admin && vm.managed && vm.magpie_slot ? (
+          <Button size='sm' variant='outline' onClick={() => actions.openReauth(vm)}>
+            <Link2 /> {vm.magpie_account_verified ? '重新授权' : '绑定账号'}
+          </Button>
+        ) : null}
         {perms.credential && credType !== 'magpie' ? (
           <>
             <Button

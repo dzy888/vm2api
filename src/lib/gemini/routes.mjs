@@ -2169,7 +2169,7 @@ function loopbackHttpPost(rawUrl, { headers, body, signal }) {
   })
 }
 
-export function buildGeminiLoopbackPayload({ model, prompt = 'hello', effort = null, thinkingDisabled = false } = {}) {
+export function buildGeminiLoopbackPayload({ model, prompt = 'hello', effort = null, thinkingDisabled = false, maxOutputTokens } = {}) {
   // Single-turn standard Gemini payload with no session seed -> triggers
   // validateAntigravityTargetAdmission + canonicalizeInboundForAntigravity + X-Craggemini-Session-Ephemeral: 1.
   const payload = {
@@ -2203,6 +2203,10 @@ export function buildGeminiLoopbackPayload({ model, prompt = 'hello', effort = n
       })
       if (tc) payload.generationConfig = { thinkingConfig: tc }
     }
+  }
+  const limit = Number(maxOutputTokens)
+  if (Number.isInteger(limit) && limit > 0) {
+    payload.generationConfig = { ...payload.generationConfig, maxOutputTokens: Math.min(limit, 128000) }
   }
   return payload
 }
@@ -2374,6 +2378,7 @@ export async function runGeminiLoopbackTestChat({
   envId = '',
   effort = null,
   thinkingDisabled = false,
+  maxOutputTokens,
   timeoutMs = PANEL_TEST_RUN_TIMEOUT_MS,
   signal = null,
   fetchImpl = null,
@@ -2433,7 +2438,7 @@ export async function runGeminiLoopbackTestChat({
     ...(extraHeaders && typeof extraHeaders === 'object' ? extraHeaders : {}),
   }
   const reqBody = JSON.stringify(
-    buildGeminiLoopbackPayload({ model: cleanModel, prompt: prompt || 'hello', effort, thinkingDisabled }),
+    buildGeminiLoopbackPayload({ model: cleanModel, prompt: prompt || 'hello', effort, thinkingDisabled, maxOutputTokens }),
   )
 
   await executeGeminiLoopbackRun({

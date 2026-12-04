@@ -50,6 +50,7 @@ export type ProxyAnthropicProbe = {
 }
 
 export type VmProxySnap = {
+  owner_user_id?: string | null
   id?: string
   host?: string
   port?: number | string
@@ -596,6 +597,8 @@ export type Vm = {
   magpie_backend?: 'claude' | 'agy-cli' | string | null
   magpie_provider?: 'claude' | 'agy-cli' | string | null
   magpie_account?: string | null
+  magpie_account_verified?: boolean
+  magpie_usage_sampled_at?: string | null
   magpie_model?: string | null
   magpie_models?: string[] | null
   egress_verified?: boolean
@@ -1125,8 +1128,8 @@ export type OfficialCcBootstrapPayload = {
 export type TestModelsPayload = {
   items?: { id: string; label?: string; family?: string }[]
   models?: { id: string; label?: string; family?: string }[]
-  platform?: 'openai' | 'anthropic' | 'all'
-  protocol?: 'openai.responses' | 'anthropic.messages' | null
-  inbound_path?: '/v1/responses' | '/v1/messages' | null
+  platform?: 'openai' | 'anthropic' | 'gemini' | 'all'
+  protocol?: 'openai.responses' | 'anthropic.messages' | 'google.gemini' | null
+  inbound_path?: '/v1/responses' | '/v1/messages' | '/v1beta/models/:model:streamGenerateContent' | null
   source?: string
 }

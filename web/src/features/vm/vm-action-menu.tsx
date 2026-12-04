@@ -273,7 +273,13 @@ export function VmActionMenu({
               关联 Gemini 环境
             </DropdownMenuItem>
           ) : null}
-          {perms.credential && !linkedEnvironment ? (
+          {admin && vm.managed && vm.magpie_slot ? (
+            <DropdownMenuItem onSelect={() => actions.openReauth(vm)}>
+              <Link2 />
+              {vm.magpie_account_verified ? '重新授权' : '绑定账号'}
+            </DropdownMenuItem>
+          ) : null}
+          {perms.credential && !vm.magpie_slot ? (
             <>
               <DropdownMenuItem onSelect={() => actions.openReauth(vm)}>
                 <Link2 />

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -416,6 +417,57 @@ func TestIsolatedSlotVerificationChecksExactPinnedAccountSet(t *testing.T) {
 	count, matches, err = f.kernel.verifyIsolatedSlot(context.Background(), "slot-agy")
 	if err != nil || count != 1 || matches {
 		t.Fatalf("gateway-key verification count=%d matches=%t error=%v", count, matches, err)
+	}
+}
+
+func TestIsolatedSlotVerificationAcceptsSingleAccountWhenStaticAccountIsEmpty(t *testing.T) {
+	f := newSlotFixture(t)
+	const adminKey = "empty-account-admin-key"
+	const accountProxy = "socks5://proxy.example.test:1080"
+	var incorrectKeyAccount atomic.Bool
+	var incorrectAccountProxy atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+adminKey {
+			t.Errorf("authorization=%q", r.Header.Get("Authorization"))
+		}
+		switch r.URL.Path {
+		case "/v1/magpie/admin/providers":
+			proxy := accountProxy
+			if incorrectAccountProxy.Load() {
+				proxy = "direct"
+			}
+			_, _ = fmt.Fprintf(w, `{"providers":[{"id":"agy-cli","proxy":"direct","accountProxies":{"managed@example.test":%q},"account":{"user":"managed@example.test","logins":[{"user":"managed@example.test","on":true}]}}]}`, proxy)
+		case "/v1/magpie/admin/gateway-keys":
+			account := "agy-cli/managed@example.test"
+			if incorrectKeyAccount.Load() {
+				account = "agy-cli/other@example.test"
+			}
+			_, _ = fmt.Fprintf(w, `{"keys":[{"id":"gateway-empty","off":false,"accounts":[%q]}]}`, account)
+		default:
+			t.Errorf("unexpected path=%s", r.URL.Path)
+		}
+	}))
+	defer server.Close()
+	slot := f.kernel.config.Slots["slot-agy"]
+	slot.Account = ""
+	slot.BaseURL, slot.baseURL, slot.AdminKeyFile, slot.GatewayKeyID, slot.Proxy = server.URL, mustParseURL(t, server.URL), "/run/secrets/slot-agy.admin-key", "gateway-empty", accountProxy
+	slot.adminKey = []byte(adminKey)
+	f.kernel.config.Slots["slot-agy"] = slot
+	count, matches, err := f.kernel.verifyIsolatedSlot(context.Background(), "slot-agy")
+	if err != nil || count != 1 || !matches {
+		t.Fatalf("empty static account verification count=%d matches=%t error=%v", count, matches, err)
+	}
+	incorrectKeyAccount.Store(true)
+	count, matches, err = f.kernel.verifyIsolatedSlot(context.Background(), "slot-agy")
+	if err != nil || count != 1 || matches {
+		t.Fatalf("mismatched gateway account count=%d matches=%t error=%v", count, matches, err)
+	}
+	incorrectKeyAccount.Store(false)
+	incorrectAccountProxy.Store(true)
+	count, matches, err = f.kernel.verifyIsolatedSlot(context.Background(), "slot-agy")
+	var isolationError *isolationMismatchError
+	if !errors.As(err, &isolationError) || count != 1 || matches {
+		t.Fatalf("mismatched account proxy count=%d matches=%t error=%v", count, matches, err)
 	}
 }
 

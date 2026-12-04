@@ -34,6 +34,7 @@ import {
 import { ChoiceTiles, Segmented } from '@/components/choice-tiles'
 import { PlatformChip } from '@/components/platform-chip'
 import { meQueryOptions } from '@/features/auth/queries'
+import { GEMINI_INVENTORY_KEY } from '@/features/import/gemini-operations'
 import { dashboardQueryOptions } from '@/features/overview/queries'
 import { proxiesQueryOptions } from '@/features/proxies/queries'
 import {
@@ -67,7 +68,11 @@ import {
   type KvmAvailability,
   type VmMemoryOption,
 } from '@/features/vm/machine-spec'
-import { MAGPIE_DEFAULT_MODELS } from '@/features/vm/magpie-slots-contract'
+import {
+  buildMagpieCreateRequest,
+  MAGPIE_DEFAULT_MODELS,
+  type MagpieBackend,
+} from '@/features/vm/magpie-slots-contract'
 import { preflightChecksFromError } from '@/features/vm/placement'
 import {
   PlacementField,
@@ -157,6 +162,18 @@ const MEMORY_SHORT: Record<VmMemoryOption, string> = {
 
 type CreateVmResult = { id: string; startError: string; proxyError: string }
 
+const MAGPIE_LIMIT_FIELDS = [
+  { key: 'maxConcurrency', label: '账号并发', min: 1, max: 256 },
+  { key: 'maxRpm', label: '每分钟请求数', min: 0, max: 10000 },
+  { key: 'queueLimit', label: '队列容量', min: 0, max: 10000 },
+  { key: 'queueWaitSeconds', label: '排队等待（秒）', min: 1, max: 3600 },
+  { key: 'minIntervalMs', label: '最小请求间隔（毫秒）', min: 0, max: 600000 },
+] as const
+
+type MagpieLimits = Partial<
+  Record<(typeof MAGPIE_LIMIT_FIELDS)[number]['key'], number>
+>
+
 /** 创建表单的草稿：表单与规格单读同一份。 */
 export interface CreateVmDraft {
   isAdmin: boolean
@@ -200,6 +217,12 @@ export interface CreateVmDraft {
   setDesktop: (next: boolean) => void
   /** 管理员 + Claude 容器槽才显示勾选项并提交。 */
   desktopAllowed: boolean
+  magpieModel: string
+  setMagpieModel: (value: string) => void
+  magpieLimits: MagpieLimits
+  setMagpieLimits: (value: MagpieLimits) => void
+  createGeminiEnv: boolean
+  setCreateGeminiEnv: (value: boolean) => void
   create: UseMutationResult<CreateVmResult, Error, void>
   /** 预检未过 / KVM 仍在检测：提交按钮禁用。 */
   blocked: boolean
@@ -299,6 +322,9 @@ export function useCreateVmDraft({
   const [memoryOverride, setMemoryOverride] = useState<string | null>(null)
   const [vcpusOverride, setVcpusOverride] = useState<number | null>(null)
   const [diskOverride, setDiskOverride] = useState<number | null>(null)
+  const [magpieModels, setMagpieModels] = useState<Partial<Record<MagpieBackend, string>>>({})
+  const [magpieLimits, setMagpieLimits] = useState<MagpieLimits>({})
+  const [createGeminiEnv, setCreateGeminiEnv] = useState(true)
 
   const me = useQuery(meQueryOptions())
   const isAdmin = me.data?.role === 'admin'
@@ -310,6 +336,8 @@ export function useCreateVmDraft({
   const usesMagpie =
     platform === 'gemini' ||
     (isAdmin && platform === 'anthropic' && engineState === 'magpie')
+  const magpieBackend = platform === 'gemini' ? 'agy-cli' : 'claude'
+  const magpieModel = magpieModels[magpieBackend] ?? ''
   const preferredRuntime =
     runtimeOverride ?? (usesMagpie ? 'docker' : vmCfg.default_runtime)
   const memory = memoryOverride ?? vmCfg.memory
@@ -381,8 +409,8 @@ export function useCreateVmDraft({
     preferredRuntime === 'kvm' && kvmBlocked ? 'docker' : preferredRuntime
   const kvmPending =
     runtimeType === 'kvm' && !placement.nodeId && kvmAvail.status === 'loading'
-  const exit = useCreateExit(placement.nodeId)
-  const wantsExit = after !== 'idle'
+  const exit = useCreateExit(placement.nodeId, usesMagpie)
+  const wantsExit = usesMagpie || after !== 'idle'
   const [desktop, setDesktop] = useState(false)
   const engine: InferenceKernel = usesMagpie
     ? 'magpie'
@@ -421,6 +449,9 @@ export function useCreateVmDraft({
         memory,
         vcpus,
         diskGb,
+        magpieModel,
+        magpieLimits,
+        createGeminiEnv,
       })
       const data = await api<CreateVmResponse>(CREATE_VM_ENDPOINT, {
         method: 'POST',
@@ -450,7 +481,12 @@ export function useCreateVmDraft({
         qc.invalidateQueries({ queryKey: dashboardQueryOptions().queryKey }),
         qc.invalidateQueries({ queryKey: vmsListQueryOptions().queryKey }),
         qc.invalidateQueries({ queryKey: proxiesQueryOptions().queryKey }),
-        qc.invalidateQueries({ queryKey: ['panel', 'magpie-slots'] }),
+        ...(usesMagpie
+          ? [
+              qc.invalidateQueries({ queryKey: ['panel', 'magpie-slots'] }),
+              qc.invalidateQueries({ queryKey: GEMINI_INVENTORY_KEY }),
+            ]
+          : []),
       ])
       // 拿不到 id 时不回调：导入流程会把空 id 当成取消选中。
       if (created.id) onCreated?.(created.id)
@@ -513,6 +549,12 @@ export function useCreateVmDraft({
     desktop,
     setDesktop,
     desktopAllowed,
+    magpieModel,
+    setMagpieModel: (value) => setMagpieModels((models) => ({ ...models, [magpieBackend]: value })),
+    magpieLimits,
+    setMagpieLimits,
+    createGeminiEnv,
+    setCreateGeminiEnv,
     create,
     blocked: placement.blocked || kvmPending || magpieBlocked,
     placementChecks: preflightChecksFromError(create.error),
@@ -538,6 +580,8 @@ export function buildCreateVmRequest(input: {
   vcpus: number
   diskGb: number
   magpieModel?: string
+  magpieLimits?: MagpieLimits
+  createGeminiEnv?: boolean
 }): Record<string, unknown> {
   const magpie = input.engine === 'magpie'
   if (
@@ -547,20 +591,22 @@ export function buildCreateVmRequest(input: {
     throw new Error('所选平台和推理内核不匹配')
   }
   const magpieBackend = input.platform === 'gemini' ? 'agy-cli' : 'claude'
+  const magpieModel = input.magpieModel?.trim() || MAGPIE_DEFAULT_MODELS[magpieBackend]
   const body: Record<string, unknown> = {
     ...(input.id ? { id: input.id } : {}),
     ...(input.typedName ? { name: input.typedName } : {}),
     ...(magpie
       ? {
-          kernel: 'magpie',
-          managed: true,
-          runtime_type: input.runtimeType,
-          os_kernel: input.kernel,
+          ...buildMagpieCreateRequest({
+            backend: magpieBackend,
+            model: magpieModel,
+            hypervisor: input.runtimeType,
+            osKernel: input.kernel,
+            createGeminiEnv: input.createGeminiEnv,
+            ...input.magpieLimits,
+          }),
           magpie_backend: magpieBackend,
-          magpie_model:
-            input.magpieModel?.trim() || MAGPIE_DEFAULT_MODELS[magpieBackend],
-          magpie_models: [`${magpieBackend}/*`],
-          create_gemini_env: true,
+          magpie_model: magpieModel,
         }
       : {
           kernel: input.kernel,
@@ -883,6 +929,52 @@ export function CreateVmForm({
         />
       </Section>
 
+      {d.engine === 'magpie' ? (
+        <Section title='独立出口'>
+          <CreateExitField exit={d.exit} remote={remote} managedMagpie />
+        </Section>
+      ) : null}
+
+      {d.engine === 'magpie' ? (
+        <Section title='高级设置' summary='模型、限流、Gemini 环境'>
+          <div className='space-y-1.5'>
+            <Label htmlFor='magpie-model'>默认模型</Label>
+            <Input
+              id='magpie-model'
+              value={d.magpieModel}
+              onChange={(e) => d.setMagpieModel(e.target.value)}
+              placeholder={MAGPIE_DEFAULT_MODELS[d.platform === 'gemini' ? 'agy-cli' : 'claude']}
+            />
+          </div>
+          <div className='grid gap-3 sm:grid-cols-2'>
+            {MAGPIE_LIMIT_FIELDS.map(({ key, label, min, max }) => (
+              <div key={key} className='space-y-1.5'>
+                <Label htmlFor={`magpie-${key}`}>{label}</Label>
+                <Input
+                  id={`magpie-${key}`}
+                  type='number'
+                  min={min}
+                  max={max}
+                  value={d.magpieLimits[key] ?? ''}
+                  onChange={(e) => d.setMagpieLimits({
+                    ...d.magpieLimits,
+                    [key]: e.target.value === '' ? undefined : e.target.valueAsNumber,
+                  })}
+                  placeholder='使用默认值'
+                />
+              </div>
+            ))}
+          </div>
+          <label className='flex items-center gap-2 text-sm'>
+            <Checkbox
+              checked={d.createGeminiEnv}
+              onCheckedChange={(checked) => d.setCreateGeminiEnv(checked === true)}
+            />
+            创建关联的 Gemini 环境
+          </label>
+        </Section>
+      ) : null}
+
       <Section
         title='形态'
         hint='容器轻、快；虚拟机给每个槽一台独立的机器。勾选浏览器桌面会为 Claude 槽创建伴生容器，共享本槽出口；创建后也可在槽位「桌面」页签随时开启或关闭。'
@@ -1116,7 +1208,7 @@ export function CreateVmForm({
               </SelectContent>
             </Select>
           </Field>
-          {d.wantsExit ? (
+          {d.wantsExit && d.engine !== 'magpie' ? (
             <CreateExitField exit={d.exit} remote={remote} />
           ) : null}
         </Section>

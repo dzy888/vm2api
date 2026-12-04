@@ -206,7 +206,7 @@ function assertCron(cron, timezone) {
 
 function defaultDialogParams(vm) {
   const models = listTestableModels(isCodexVm(vm) ? 'openai' : 'anthropic')
-  const model = models[0]?.id || ''
+  const model = (vm?.magpie_slot && vm.magpie_model) || models[0]?.id || ''
   if (!model) {
     throw new VmTestScheduleError('no test model available for this vm', 'test_model_missing', 400)
   }
@@ -214,6 +214,10 @@ function defaultDialogParams(vm) {
     return { model, prompt: DEFAULT_PROMPT, max_tokens: null, reasoning_effort: DEFAULT_REASONING_EFFORT }
   }
   return { model, prompt: DEFAULT_PROMPT, max_tokens: DEFAULT_MAX_TOKENS, reasoning_effort: null }
+}
+
+function isMagpieGemini(vm) {
+  return Boolean(vm?.magpie_slot && (vm.magpie_backend || vm.magpie_provider) === 'agy-cli')
 }
 
 export function normalizeVmTestSchedule(input, vm) {
@@ -277,7 +281,7 @@ export function normalizeVmTestSchedule(input, vm) {
       throw new VmTestScheduleError('Codex schedules require reasoning_effort and omit max_tokens')
     }
   } else if (maxTokens == null || reasoningEffort != null) {
-    throw new VmTestScheduleError('Claude schedules require max_tokens and omit reasoning_effort')
+    throw new VmTestScheduleError('This slot requires max_tokens and omits reasoning_effort')
   }
 
   return {
@@ -619,12 +623,13 @@ export class VmTestScheduleRunner {
 
   /**
    * `test` copies the whole scheduled test (switch, model, prompt, token/effort).
-   * A slot of the other kind (Claude vs Codex) keeps its own dialog params, since
+   * A slot of another platform keeps its own dialog params, since
    * a model of one kind cannot run on the other; switch and timing still apply.
    */
-  syncSchedules({ scope, vmIds = [], schedule, test = null }) {
+  syncSchedules({ scope, vmIds = [], schedule, test = null, sourceVmId = null }) {
     const structure = normalizeScheduleStructure(schedule)
     const full = test == null ? null : normalizeSyncTest(test, structure)
+    if (full) full.gemini = Boolean(sourceVmId) && isMagpieGemini(this._vm(sourceVmId))
     let targets = []
     if (scope === 'all') {
       targets = this.listVms().map((vm) => vm.id)
@@ -666,7 +671,7 @@ export class VmTestScheduleRunner {
     const vm = this._vm(vmId)
     const previous = this._settings().get(keyFor(vmId)) || {}
     let dialog
-    if (isCodexVm(vm) === full.codex) dialog = full.dialog
+    if (isCodexVm(vm) === full.codex && isMagpieGemini(vm) === full.gemini) dialog = full.dialog
     else if (previous.model && previous.prompt) {
       dialog = {
         model: previous.model,

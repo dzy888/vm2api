@@ -90,28 +90,25 @@ test('托管 remove 等待官方删除事务并保留失败状态', async () => 
 
 test('托管 start 和 stop 等待统一生命周期返回结果', async () => {
   const vm = { id: 'slot-1', managed: true }
-  const routing = { inference: {} }
   const calls = []
+  const { run, delegated } = recordAction(async (req, res, url) => {
+    assert.equal(req[delegated], true)
+    assert.equal(req.method, 'POST')
+    calls.push(url.pathname)
+    await Promise.resolve()
+    res.writeHead(200)
+    res.end(JSON.stringify({ ok: true, running: url.pathname.endsWith('/start') }))
+  })
   const action = managedAction({
     getVm: () => vm,
     cfg: { paths: { project: '/project' } },
-    routingConfig: routing,
-    startSlotReady: async (...args) => {
-      await Promise.resolve()
-      calls.push(['start', ...args])
-      return { ok: true }
-    },
-    stopSlot: async (...args) => {
-      await Promise.resolve()
-      calls.push(['stop', ...args])
-      return { ok: true }
-    },
+    runManagedVmRecordAction: run,
   })
-  assert.deepEqual(await action(vm, 'start'), { ok: true })
-  assert.deepEqual(await action(vm, 'stop'), { ok: true })
+  assert.deepEqual(await action(vm, 'start'), { ok: true, running: true })
+  assert.deepEqual(await action(vm, 'stop'), { ok: true, running: false })
   assert.deepEqual(calls, [
-    ['start', vm, '/project', { routing }],
-    ['stop', vm, '/project'],
+    '/api/panel/vms/slot-1/start',
+    '/api/panel/vms/slot-1/stop',
   ])
 })
 

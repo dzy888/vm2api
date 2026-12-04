@@ -1,3 +1,4 @@
+import { MagpieRuntimeCard } from '@/features/vm/managed-magpie'
 import { useState } from 'react'
 import type { Vm, VmKernelSnapshot, VmProxySnap } from '@/types/panel-vm'
 import { type CredType, credTypeLabel } from '@/lib/cred-type'
@@ -138,7 +139,8 @@ export function VmOpsTab(props: VmOpsTabProps) {
   return (
     <TabsContent value='ops' className='space-y-3 pt-4'>
       <VmOwnerAdminCard vm={vm} />
-      {!gpt ? (
+      {vm.managed ? <MagpieRuntimeCard vm={vm} /> : null}
+      {!gpt && !vm.magpie_slot ? (
         <VmEngineEditor id={vm.id} vm={vm} kernel={props.kernel} />
       ) : null}
       <Card>
@@ -208,14 +210,16 @@ export function VmOpsTab(props: VmOpsTabProps) {
         >
           {isActiveVmPointer(vm) ? '取消活跃' : '设为活跃'}
         </Button>
-        <Button
-          size='sm'
-          variant='outline'
-          loading={busy('/reload')}
-          onClick={() => onAction('/reload')}
-        >
-          {gpt ? '重载 Codex kernel' : '重载 worker'}
-        </Button>
+        {!vm.managed ? (
+          <Button
+            size='sm'
+            variant='outline'
+            loading={busy('/reload')}
+            onClick={() => onAction('/reload')}
+          >
+            {gpt ? '重载 Codex kernel' : vm.magpie_slot ? '重载 Magpie' : '重载 worker'}
+          </Button>
+        ) : null}
         <Button
           size='sm'
           variant='outline'
@@ -224,7 +228,7 @@ export function VmOpsTab(props: VmOpsTabProps) {
         >
           采集特征
         </Button>
-        {gpt ? null : (
+        {gpt || vm.magpie_slot ? null : (
           <>
             <Tooltip>
               <TooltipTrigger asChild>
@@ -264,7 +268,7 @@ export function VmOpsTab(props: VmOpsTabProps) {
             </Button>
           </>
         )}
-        <Tooltip>
+        {vm.magpie_slot ? null : <Tooltip>
           <TooltipTrigger asChild>
             <span>
               <Button
@@ -281,9 +285,9 @@ export function VmOpsTab(props: VmOpsTabProps) {
           {refreshBlocked ? (
             <TooltipContent>{refreshBlocked}</TooltipContent>
           ) : null}
-        </Tooltip>
+        </Tooltip>}
       </div>
-      {gpt ? null : (
+      {gpt || vm.magpie_slot ? null : (
         <>
           <Separator />
           <div className='flex flex-wrap items-center gap-2'>
