@@ -245,6 +245,14 @@ pub fn error_response(mut failure: Failure) -> Response {
     report_duration(response, failure.started)
 }
 
+fn sse_failure(failure: Failure) -> Bytes {
+    let body = json!({
+        "type": "error",
+        "error": { "type": failure.kind, "message": failure.message }
+    });
+    Bytes::from(format!("event: error\ndata: {body}\n\n"))
+}
+
 fn report_duration(mut response: Response, started: Option<std::time::Instant>) -> Response {
     if let Some(started) = started {
         let ms = started.elapsed().as_millis();
@@ -601,7 +609,11 @@ pub async fn dispatch_acp_stream(
                 Ok(slot) => slot,
                 Err(e) => {
                     let _ = tx
-                        .send(Err(Failure::new(503, "acp_invalid_binary", &e.to_string())))
+                        .send(Ok(sse_failure(Failure::new(
+                            503,
+                            "acp_invalid_binary",
+                            &e.to_string(),
+                        ))))
                         .await;
                     return;
                 }
@@ -611,7 +623,11 @@ pub async fn dispatch_acp_stream(
             Ok(id) => id,
             Err(e) => {
                 let _ = tx
-                    .send(Err(Failure::new(502, "acp_executor_error", &e.to_string())))
+                    .send(Ok(sse_failure(Failure::new(
+                        502,
+                        "acp_executor_error",
+                        &e.to_string(),
+                    ))))
                     .await;
                 *runtime.acp.lock().await = Some(slot);
                 return;
@@ -624,7 +640,11 @@ pub async fn dispatch_acp_stream(
         let _ = slot.close_session(&session_id).await;
         if let Err(e) = result {
             let _ = tx
-                .send(Err(Failure::new(502, "acp_turn_failed", &e.to_string())))
+                .send(Ok(sse_failure(Failure::new(
+                    502,
+                    "acp_turn_failed",
+                    &e.to_string(),
+                ))))
                 .await;
         }
         drop(tx);

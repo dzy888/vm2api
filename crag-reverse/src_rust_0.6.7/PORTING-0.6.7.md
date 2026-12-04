@@ -239,6 +239,16 @@ revision/tools when the header is present (falling back to the global catalog),
 and `/internal/mcp/call` returns `mcp_slot_not_found` for an unknown slot. LRU
 eviction is handled by the registry.
 
+## Increment 15 — MCP/stream smoke test
+
+Same live socket, second pass:
+
+- `/internal/mcp/listed` with `x-craggemini-slot-id: slotA` → `{"revision":1}`;
+- `/internal/mcp/tools?defer_ack=1` for slotA returns that slot's catalog;
+- `/internal/mcp/call` for an unknown slot → HTTP 404 `mcp_slot_not_found`;
+- streaming `/v1/messages` with `x-craggemini-acp: 1` emits a proper SSE
+  `event: error` frame instead of dropping the body when ACP fails.
+
 ## Verification
 
 - `cargo check --offline` on `rustc 1.100.0`: passes.
