@@ -2682,8 +2682,18 @@ export async function workerHealth(exec, { timeoutMs = 3000, signal, requireInte
     }
   }
   try {
+    // Managed Magpie slots answer on one shared socket, so a bare
+    // /internal/health would be answered for whichever slot the kernel picks.
+    // Name the slot and ask for the read-only gateway form, which reports
+    // readiness and the current pin without ever binding an account.
+    const managedSlot = isManagedMagpieVm(exec?.vm) && typeof exec?.vm?.magpie_slot === 'string'
+      ? exec.vm.magpie_slot.trim()
+      : ''
+    const requestPath = managedSlot
+      ? `/internal/health?gateway=1&slot=${encodeURIComponent(managedSlot)}`
+      : '/internal/health'
     const response = await workerRequest(exec, {
-      requestPath: '/internal/health',
+      requestPath,
       timeoutMs,
       signal,
       requireInternalToken,

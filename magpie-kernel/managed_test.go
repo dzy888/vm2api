@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -405,5 +406,155 @@ func TestManagedAccountVerification(t *testing.T) {
 				t.Fatalf("invalidation followed by concurrent verification made %d admin reads", calls)
 			}
 		})
+	}
+}
+
+// A read-only probe must never create a binding. Enrollment is only reachable
+// through its own POST endpoint, so watchdog ticks, panel probes and inference
+// pre-flight checks cannot add an account behind the operator's back.
+func TestManagedProbeIsReadOnlyAndEnrollIsExplicit(t *testing.T) {
+	for _, key := range []string{"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"} {
+		t.Setenv(key, "")
+	}
+	var binds atomic.Int32
+	var proxyWrites atomic.Int32
+	pin := "claude/opaque-id"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/messages" {
+			writeJSON(w, 200, map[string]string{"type": "message"})
+			return
+		}
+		if r.Header.Get("Authorization") != "Bearer admin-secret" {
+			http.Error(w, "unauthorized", 401)
+			return
+		}
+		switch r.URL.Path {
+		case "/v1/magpie/admin/providers":
+			writeJSON(w, 200, map[string]any{"providers": []any{map[string]any{
+				"id":             "claude",
+				"account":        map[string]any{"user": "one@example.test", "logins": []any{}},
+				"models":         []any{map[string]any{"id": "sonnet"}},
+				"accountProxies": map[string]string{"one@example.test": "direct"},
+			}}})
+		case "/v1/magpie/admin/providers/save":
+			proxyWrites.Add(1)
+			writeJSON(w, 200, map[string]any{})
+		case "/v1/magpie/admin/gateway-keys":
+			var accounts []string
+			if binds.Load() > 0 {
+				accounts = []string{pin}
+			}
+			writeJSON(w, 200, map[string]any{
+				"keys":         []any{map[string]any{"id": "key-id", "name": "vm2api-slot", "masked": "…de-key", "models": []string{"claude/sonnet"}, "accounts": accounts}},
+				"accountNames": map[string]string{pin: "claude/one@example.test"},
+			})
+		case "/v1/magpie/admin/gateway-keys/accounts-key":
+			binds.Add(1)
+			writeJSON(w, 200, map[string]any{})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	token := []byte("only-slot-A-internal-token")
+	kernel, err := newKernel(applyDefaults(Config{Slots: map[string]Slot{"test": {
+		BaseURL: srv.URL, baseURL: mustURL(t, srv.URL), Backend: "claude", Model: "claude/sonnet",
+		Account: "one@example.test", apiKey: []byte("claude-key"), adminKey: []byte("admin-secret"),
+	}}}), token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	configFile := filepath.Join(dir, "test.json")
+	if err := os.WriteFile(configFile, []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	file, err := os.Stat(configFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kernel.managed = &managedAccount{pinPath: filepath.Join(dir, "account.pin")}
+	adapter := &managedAdapter{dir: dir, id: "test", token: token, registration: managedSlot{file: file, kernel: kernel}}
+
+	do := func(method, url string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, url, nil)
+		req.Header.Set("X-Kin-Internal-Token", string(token))
+		req.Header.Set("X-Craggemini-Account", "test")
+		res := httptest.NewRecorder()
+		adapter.ServeHTTP(res, req)
+		return res
+	}
+
+	// Every read-only probe shape leaves the slot unbound. An unbound slot is
+	// legitimately "not ready" (503); what matters is that no probe binds.
+	for _, probe := range []string{
+		"/internal/health",
+		"/internal/health?slot=test",
+		"/internal/health?gateway=1&slot=test",
+	} {
+		do(http.MethodGet, probe)
+		if got := binds.Load(); got != 0 {
+			t.Fatalf("probe %s created %d account bindings", probe, got)
+		}
+		if got := proxyWrites.Load(); got != 0 {
+			t.Fatalf("probe %s rewrote %d provider proxies", probe, got)
+		}
+		if _, err := os.Stat(kernel.managed.pinPath); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("probe %s wrote account.pin: %v", probe, err)
+		}
+	}
+
+	// Enrollment has its own endpoint and is POST-only.
+	if res := do(http.MethodGet, "/internal/v1/account/enroll?slot=test"); res.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("GET enroll status=%d body=%s, want 405", res.Code, res.Body)
+	}
+	if got := binds.Load(); got != 0 {
+		t.Fatalf("GET enroll created %d bindings", got)
+	}
+	res := do(http.MethodPost, "/internal/v1/account/enroll?slot=test")
+	if res.Code != http.StatusOK {
+		t.Fatalf("enroll status=%d body=%s", res.Code, res.Body)
+	}
+	var body map[string]any
+	if err := json.Unmarshal(res.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if body["account_pin"] != pin || body["account"] != "one@example.test" {
+		t.Fatalf("enroll returned pin=%v account=%v", body["account_pin"], body["account"])
+	}
+	if got := binds.Load(); got != 1 {
+		t.Fatalf("enroll made %d bindings, want 1", got)
+	}
+	if stored, err := os.ReadFile(kernel.managed.pinPath); err != nil || strings.TrimSpace(string(stored)) != pin {
+		t.Fatalf("enroll did not persist the pin: %q %v", stored, err)
+	}
+
+	// After enrollment, the read-only probe reports the pin without rebinding.
+	// Upstream readiness is a separate concern here, so only the binding is
+	// asserted: the probe must surface the pin and must not re-run accounts-key.
+	before := binds.Load()
+	var health map[string]any
+	if err := json.Unmarshal(do(http.MethodGet, "/internal/health?gateway=1&slot=test").Body.Bytes(), &health); err != nil {
+		t.Fatal(err)
+	}
+	if health["account_pin"] != pin || health["account"] != "one@example.test" {
+		t.Fatalf("read-only probe hid the binding: pin=%v account=%v", health["account_pin"], health["account"])
+	}
+	if got := binds.Load(); got != before {
+		t.Fatalf("read-only probe rebound the account: %d -> %d", before, got)
+	}
+
+	// The candidate lookup is read-only too and names the signed-in account
+	// together with the pin already bound to the slot.
+	var candidate map[string]any
+	if err := json.Unmarshal(do(http.MethodGet, "/internal/v1/account/candidate?slot=test").Body.Bytes(), &candidate); err != nil {
+		t.Fatal(err)
+	}
+	if candidate["account"] != "one@example.test" || candidate["pin"] != pin {
+		t.Fatalf("candidate lookup returned %v", candidate)
+	}
+	if got := binds.Load(); got != before {
+		t.Fatalf("candidate lookup changed bindings: %d -> %d", before, got)
 	}
 }

@@ -338,21 +338,30 @@ export function buildRecreatedVmRecord(prev, generated, { mode = 'traits' } = {}
       'magpie_max_concurrency',
       'magpie_max_rpm',
       'magpie_slot',
-      'magpie_account',
       'magpie_model',
-      'account_uuid',
-      'email',
     ]) {
       next[key] = prev[key]
     }
     next.kernel = 'magpie'
     next.runtime_type = isKvmRuntime(prev) ? 'kvm' : 'docker'
     next.runtime.type = next.runtime_type
-    next.claude = { account_uuid: prev.account_uuid }
+    // A traits reset is a new device with a new identity, so the sign-in that
+    // was tied to the old device does not carry over. Only keep mode preserves
+    // the account binding, and only together with its verified pin.
+    if (keep) {
+      for (const key of ['magpie_account', 'account_uuid', 'email']) next[key] = prev[key]
+      next.claude = { account_uuid: prev.account_uuid }
+    } else {
+      delete next.magpie_account
+      delete next.account_uuid
+      delete next.email
+      next.claude = {}
+    }
     next.proxy_sha256 = prev.proxy_sha256 || null
     next.egress_verified = false
     next.magpie_account_verified = keep && prev.magpie_account_verified === true
     if (keep && prev.magpie_account_pin) next.magpie_account_pin = prev.magpie_account_pin
+    else delete next.magpie_account_pin
     if (keep && prev.magpie_auth_failed) next.magpie_auth_failed = true
     delete next.seed_policy
     if (keep) Object.assign(next, pickScheduleFields(prev))

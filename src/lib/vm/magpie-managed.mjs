@@ -645,6 +645,61 @@ export async function reportManagedMagpieLoginEgress(projectRoot, vm, verified) 
   }
 }
 
+/**
+ * Explicit account enrollment for a managed slot.
+ *
+ * Binding a Magpie sign-in to the slot's gateway key is an operator decision,
+ * so it lives on its own POST endpoint. Read-only probes (/internal/health) are
+ * deliberately not able to do this: a watchdog tick must never create a binding.
+ *
+ * Returns `{ ok, account, account_pin }` on success. A slot that has not signed
+ * in yet surfaces `magpie_slot_not_configured` and enrolls nothing.
+ */
+export async function enrollManagedMagpieAccount(projectRoot, vm, { timeoutMs = 25000 } = {}) {
+  if (!(vm?.managed === true || vm?.magpie_managed === true)) {
+    throw failure('magpie_enroll_unavailable', 'Account enrollment requires a managed Magpie slot')
+  }
+  const paths = managedMagpiePaths(projectRoot, vm.id)
+  const { health } = await request(
+    paths,
+    `/internal/v1/account/enroll?slot=${encodeURIComponent(vm.id)}`,
+    'POST',
+    timeoutMs,
+  )
+  const pin = typeof health?.account_pin === 'string' ? health.account_pin.trim() : ''
+  const account = typeof health?.account === 'string' ? health.account.trim() : ''
+  if (!pin || !account) {
+    throw failure('magpie_enroll_failed', 'Enabled Magpie account could not be bound to this slot')
+  }
+  return { ok: true, account, account_pin: pin }
+}
+
+/**
+ * Read-only view of the single account currently signed in to the slot.
+ * Used to run the cross-slot owner check *before* anything is bound: the
+ * caller can reject a duplicate without the kernel ever touching the key.
+ */
+export async function readManagedMagpieAccountCandidate(projectRoot, vm, { timeoutMs = 5000 } = {}) {
+  if (!(vm?.managed === true || vm?.magpie_managed === true)) {
+    throw failure('magpie_candidate_unavailable', 'Account candidate lookup requires a managed Magpie slot')
+  }
+  const paths = managedMagpiePaths(projectRoot, vm.id)
+  const { health } = await request(
+    paths,
+    `/internal/v1/account/candidate?slot=${encodeURIComponent(vm.id)}`,
+    'GET',
+    timeoutMs,
+  )
+  const account = typeof health?.account === 'string' ? health.account.trim() : ''
+  const pin = typeof health?.pin === 'string' ? health.pin.trim() : ''
+  if (!account) {
+    throw failure('magpie_account_unverified', 'No single enabled Magpie account is signed in to this slot')
+  }
+  // `pin` is present only once the gateway key is already bound. Occupancy is
+  // judged on the account, so an unbound slot still yields a usable candidate.
+  return { account, pin }
+}
+
 export function managedMagpieAllowsPendingUpstream(vm) {
   return vm.magpie_account_verified !== true && managedMagpieBackend(vm) === 'agy-cli'
 }

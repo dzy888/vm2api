@@ -188,11 +188,14 @@ test('concurrent managed Magpie login completion binds a shared account to only 
     managedMagpieLoginPin,
     managedMagpieLoginPlan: () => ({ backend: 'claude', method: 'magpie-web' }),
     probeManagedMagpieEgress: async () => ({ ok: true, geo: { ip: '203.0.113.17' } }),
-    rustKernelHealth: async (vm) => ({
-      ok: true,
-      ready: true,
-      account_pin: `claude/${vm.id === 'login-three' ? 'third-account' : 'account-stable-id'}`,
+    readManagedMagpieAccountCandidate: async (_project, vm) => ({
       account: vm.id === 'login-three' ? 'third@example.test' : 'shared@example.test',
+      pin: `claude/${vm.id === 'login-three' ? 'third-account' : 'account-stable-id'}`,
+    }),
+    enrollManagedMagpieAccount: async (_project, vm) => ({
+      ok: true,
+      account: vm.id === 'login-three' ? 'third@example.test' : 'shared@example.test',
+      account_pin: `claude/${vm.id === 'login-three' ? 'third-account' : 'account-stable-id'}`,
     }),
     slotExec: (_project, vm) => vm,
     recordManagedMagpieVerification,
@@ -308,9 +311,13 @@ test('AgY binding requires a credential, reloads, and keeps scheduling closed th
       recordCheck('egress')
       return { ok: exit === expectedIp, geo: { ip: exit } }
     },
-    rustKernelHealth: async () => {
+    readManagedMagpieAccountCandidate: async () => {
       recordCheck('account')
-      return { ok: true, ready: true, account_pin: 'agy-cli/verified-agy-account', account: 'agy@example.test' }
+      return { account: 'agy@example.test', pin: 'agy-cli/verified-agy-account' }
+    },
+    enrollManagedMagpieAccount: async () => {
+      recordCheck('enroll')
+      return { ok: true, account: 'agy@example.test', account_pin: 'agy-cli/verified-agy-account' }
     },
     reportManagedMagpieLoginEgress: async () => {},
     reloadManagedMagpie: async () => {
@@ -341,12 +348,12 @@ test('AgY binding requires a credential, reloads, and keeps scheduling closed th
   limitsOk = false
   assert.equal((await action(current(), 'login', { complete: true })).code, 'magpie_provider_limits_reload_failed')
   assert.equal(current().schedulable, false)
-  assert.deepEqual(events.splice(0), ['install', 'sync', 'reload', 'gateway', 'egress', 'account', 'limits'])
+  assert.deepEqual(events.splice(0), ['install', 'sync', 'reload', 'gateway', 'egress', 'account', 'enroll', 'limits'])
   limitsOk = true
   const bound = await action(current(), 'login', { complete: true })
   assert.equal(bound.verified, true)
   assert.equal(bound.schedulable, true)
-  assert.deepEqual(events, ['install', 'sync', 'reload', 'gateway', 'egress', 'account', 'limits'])
+  assert.deepEqual(events, ['install', 'sync', 'reload', 'gateway', 'egress', 'account', 'enroll', 'limits'])
   assert.equal(current().magpie_login_egress_verified, true)
   assert.equal(current().magpie_account, 'agy@example.test')
   assert.deepEqual(evaluateSlotGate(current()), { ok: true })

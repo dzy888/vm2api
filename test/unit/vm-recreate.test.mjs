@@ -353,6 +353,45 @@ test('KVM reset keeps machine sizing and always leaves a bootable identity (#108
   assert.equal(buildRecreatedVmRecord({ id: 'vm-32', name: '32', runtime: { type: 'docker' } }).machine, undefined)
 })
 
+test('traits reset drops the old account binding while keep mode preserves it', () => {
+  const prev = {
+    id: 'vm-40',
+    managed: true,
+    kernel: 'magpie',
+    runtime: { type: 'docker' },
+    magpie_slot: 'vm-40',
+    magpie_backend: 'claude',
+    magpie_provider: 'claude',
+    magpie_model: 'claude/sonnet',
+    magpie_account: 'old@example.test',
+    magpie_account_verified: true,
+    magpie_account_pin: 'claude/opaque-id',
+    account_uuid: 'magpie:old@example.test',
+    email: 'old@example.test',
+    claude: { account_uuid: 'magpie:old@example.test' },
+    status: 'running',
+  }
+
+  // A fresh identity must not carry the sign-in that belonged to the old device.
+  const traits = buildRecreatedVmRecord(prev)
+  assert.equal(traits.magpie_slot, 'vm-40')
+  assert.equal(traits.magpie_backend, 'claude')
+  assert.equal(traits.magpie_model, 'claude/sonnet')
+  assert.equal(traits.magpie_account, undefined)
+  assert.equal(traits.magpie_account_pin, undefined)
+  assert.equal(traits.magpie_account_verified, false)
+  assert.equal(traits.email, undefined)
+  assert.equal(traits.account_uuid, undefined)
+  assert.deepEqual(traits.claude, {})
+
+  // Keep mode is the same device, so the verified binding survives.
+  const keep = buildRecreatedVmRecord(prev, null, { mode: 'keep' })
+  assert.equal(keep.magpie_account, 'old@example.test')
+  assert.equal(keep.magpie_account_pin, 'claude/opaque-id')
+  assert.equal(keep.magpie_account_verified, true)
+  assert.equal(keep.email, 'old@example.test')
+})
+
 test('bare ARM64 host with amd64 CRAG preflights unstaged slots and recreates slots while preserving runtime.arch', (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-arm64-unstaged-recreate-'))
   const keys = ['KIN_WRAP_CLI_ROOT', 'KIN_CRAG_V2_ROOT', 'KIN_KERNEL_BIN']

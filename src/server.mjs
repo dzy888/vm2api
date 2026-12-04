@@ -159,7 +159,7 @@ import {
 import { createCragSubscription } from './lib/vm/crag-subscription.mjs'
 import { configureManagedMagpieEgress, magpieEgressReady, probeManagedMagpieEgress } from './lib/vm/magpie-egress.mjs'
 import { findManagedMagpieAccountOwner, managedMagpieLoginPlan, managedMagpieLoginPin } from './lib/vm/magpie-managed-login.mjs'
-import { installManagedMagpieAgyCredential, managedMagpiePaths, reloadManagedMagpie, readManagedMagpieWebURL, reportManagedMagpieLoginEgress, rotateManagedMagpieKey, waitManagedMagpie } from './lib/vm/magpie-managed.mjs'
+import { enrollManagedMagpieAccount, installManagedMagpieAgyCredential, managedMagpiePaths, readManagedMagpieAccountCandidate, reloadManagedMagpie, readManagedMagpieWebURL, reportManagedMagpieLoginEgress, rotateManagedMagpieKey, waitManagedMagpie } from './lib/vm/magpie-managed.mjs'
 import { startMagpieEgressMonitor, stopMagpieEgressMonitor } from './lib/vm/magpie-egress-monitor.mjs'
 import { isManagedMagpieVm } from './lib/vm/vm-kind.mjs'
 import { createMagpieSlotsService } from './lib/vm/magpie-slots-service.mjs'
@@ -2430,18 +2430,52 @@ magpieSlotsService = createMagpieSlotsService({
           void reportManagedMagpieLoginEgress(cfg.paths.project, target, false)
           return { ok: false, backend: plan.backend, authenticated: false, verified: false, reason: egress?.code || 'magpie_login_egress_mismatch', method: plan.method }
         }
-        const health = await rustKernelHealth(slotExec(cfg.paths.project, target), { timeoutMs: 2000 })
-        const accountPin = health?.account_pin || null
-        const hasPin = health?.ok === true && health?.ready !== false && typeof accountPin === 'string' && accountPin.trim().length > 0
+        // Bind nothing until the cross-slot owner check passes. The read-only
+        // candidate lookup names the signed-in account without writing a pin or
+        // a gateway-key binding, so a duplicate is rejected before any state
+        // changes. Only then does the explicit enrollment POST run.
+        let candidate
+        try {
+          candidate = await readManagedMagpieAccountCandidate(cfg.paths.project, target)
+        } catch (error) {
+          recordManagedMagpieVerification(cfg.paths.project, target, false, Date.now(), { authFailed: true })
+          return {
+            ok: false, backend: plan.backend, authenticated: false, verified: false,
+            reason: error?.code || 'magpie_account_or_egress_unverified', method: plan.method,
+          }
+        }
+        const duplicate = findManagedMagpieAccountOwner(
+          listVms(cfg.paths.project).map((summary) => getVm(cfg.paths.project, summary.id) || summary),
+          { account: candidate.account, pin: candidate.pin, excludeId: target.id },
+        )
+        if (duplicate) {
+          recordManagedMagpieVerification(cfg.paths.project, target, false, Date.now())
+          void reportManagedMagpieLoginEgress(cfg.paths.project, target, false)
+          return {
+            ok: false, backend: plan.backend, authenticated: true, verified: false,
+            code: 'duplicate_magpie_account', reason: 'duplicate_magpie_account',
+            message: `账号已绑定到槽位 ${duplicate.id}`, method: plan.method,
+          }
+        }
+        let enrolled
+        try {
+          enrolled = await enrollManagedMagpieAccount(cfg.paths.project, target)
+        } catch (error) {
+          recordManagedMagpieVerification(cfg.paths.project, target, false, Date.now(), { authFailed: true })
+          void reportManagedMagpieLoginEgress(cfg.paths.project, target, false)
+          return {
+            ok: false, backend: plan.backend, authenticated: false, verified: false,
+            reason: error?.code || 'magpie_enroll_failed', method: plan.method,
+          }
+        }
+        const accountPin = enrolled.account_pin
+        const hasPin = typeof accountPin === 'string' && accountPin.trim().length > 0
         const pin = hasPin ? managedMagpieLoginPin(target, accountPin) : null
-        const candidateAccount = typeof health?.account === 'string' ? health.account.trim() : ''
-        const account = /^[!-~]{1,256}$/.test(candidateAccount)
-          ? candidateAccount
-          : pin?.slice(pin.indexOf('/') + 1) || ''
+        const account = enrolled.account
         const verified = hasPin && /^[!-~]{1,256}$/.test(account)
         if (!verified) {
           recordManagedMagpieVerification(cfg.paths.project, target, false, Date.now(), { authFailed: true })
-          return { ok: false, backend: plan.backend, authenticated: false, verified: false, reason: health?.error || 'magpie_account_or_egress_unverified', method: plan.method }
+          return { ok: false, backend: plan.backend, authenticated: false, verified: false, reason: 'magpie_account_or_egress_unverified', method: plan.method }
         }
         const outcome = await withVmLock(path.join(cfg.paths.project, 'vms', '.magpie-manifest-sync'), async () => {
           const current = getVm(cfg.paths.project, target.id)
