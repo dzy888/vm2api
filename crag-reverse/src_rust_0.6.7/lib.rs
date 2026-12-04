@@ -451,8 +451,15 @@ impl Config {
         if !(1..=1024).contains(&self.max_concurrency) {
             return Err("invalid craggemini configuration: max_concurrency out of range".into());
         }
-        crate::agent_rules::validate(self.rules_mode, self.rules_text.as_deref())
-            .map_err(|_| "invalid_rules_config".to_string())?;
+        crate::agent_rules::validate(self.rules_mode, self.rules_text.as_deref()).map_err(
+            |err| match err {
+                crate::agent_rules::RulesError::TextNotPermitted => {
+                    "rules_text cannot be combined with rules_mode zero".to_string()
+                }
+                crate::agent_rules::RulesError::TextInvalid => "rules_text must be non-empty text of at most 24000 bytes without control characters".to_string(),
+                _ => "invalid_rules_config".to_string(),
+            },
+        )?;
         if let Some(path) = &self.computer_profile_path {
             if !path.is_absolute() {
                 return Err("computer_profile_path must be an absolute path".into());
@@ -597,7 +604,10 @@ mod config_tests {
     fn validates_rules_and_timezone() {
         let mut cfg = base();
         cfg.rules_text = Some("hello".into());
-        assert_eq!(cfg.validate().unwrap_err(), "invalid_rules_config");
+        assert_eq!(
+            cfg.validate().unwrap_err(),
+            "rules_text cannot be combined with rules_mode zero"
+        );
         cfg.rules_text = None;
         cfg.timezone = Some("Asia/Shanghai".into());
         assert!(cfg.validate().is_ok());
