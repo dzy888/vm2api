@@ -249,10 +249,16 @@ Same live socket, second pass:
 - streaming `/v1/messages` with `x-craggemini-acp: 1` emits a proper SSE
   `event: error` frame instead of dropping the body when ACP fails.
 
+## Increment 16 — entitlement format supersession
+
+`Claims` now carries `schema_version` and `legacy_until`; v1–v3 remain
+acceptable, while an older/unknown format is rejected with
+`license_format_superseded` unless `legacy_until` is still in the future.
+
 ## Verification
 
 - `cargo check --offline` on `rustc 1.100.0`: passes.
-- `cargo test --lib`: 38 passed (obfuscate, config validation, protocol
+- `cargo test --lib`: 39 passed (obfuscate, config validation, protocol
   shapes/images, ACP client/rotation/lifecycle/reactor/update mapping/turn/
   stream, MCP defer-ack/LRU, SHM chunks/strict read/kind gate, bridge
   envelope decode, agent rules, identity env).

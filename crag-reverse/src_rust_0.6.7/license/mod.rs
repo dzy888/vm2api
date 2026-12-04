@@ -88,6 +88,11 @@ pub struct Claims {
     pub term: Term,
     pub payload_key_id: String,
     pub wrapped_key: WrappedKey,
+    /// 0.6.7: entitlement schema version (v3 current) and grace timestamp.
+    #[serde(default)]
+    pub schema_version: Option<u32>,
+    #[serde(default)]
+    pub legacy_until: Option<i64>,
 }
 
 #[derive(Debug, Clone)]
@@ -581,6 +586,12 @@ impl LicenseGate {
         }
 
         let (claims, payload) = authenticated_claims(&code, &self.issuer, &identity, device, now)?;
+        let version = claims
+            .schema_version
+            .unwrap_or(claims.version as u32);
+        if !entitlement_acceptable(version, claims.legacy_until, now) {
+            return Err(LicenseError::FormatSuperseded);
+        }
 
         if let Some(roster) = roster {
             if !universal
@@ -640,6 +651,15 @@ impl LicenseGate {
     }
 }
 
+/// 0.6.7 accepts entitlement versions 1..=3; older formats need a
+/// `legacy_until` grace timestamp.
+pub fn entitlement_acceptable(version: u32, legacy_until: Option<i64>, now: i64) -> bool {
+    if obfuscate::entitlement_supported(version) {
+        return true;
+    }
+    matches!(legacy_until, Some(until) if now <= until)
+}
+
 fn claims_from_permit(permit: &host::SlotPermit, roster: &host::RosterEntitlement) -> Claims {
     Claims {
         version: permit.version,
@@ -654,6 +674,8 @@ fn claims_from_permit(permit: &host::SlotPermit, roster: &host::RosterEntitlemen
         term: Term::OneMonth,
         payload_key_id: permit.payload_key_id.clone(),
         wrapped_key: permit.wrapped_key.clone(),
+        schema_version: Some(obfuscate::LICENSE_SCHEMA_VERSION),
+        legacy_until: None,
     }
 }
 
@@ -721,3 +743,17 @@ impl GrantMetadata {
 
 // Re-export the host roster view used above; `allows_permit` is at 0x33ea80.
 pub use host::RosterEntitlement as Roster;
+
+#[cfg(test)]
+mod version_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_versions_need_grace() {
+        assert!(entitlement_acceptable(3, None, 100));
+        assert!(entitlement_acceptable(1, None, 100));
+        assert!(!entitlement_acceptable(0, None, 100));
+        assert!(entitlement_acceptable(0, Some(200), 100));
+        assert!(!entitlement_acceptable(0, Some(50), 100));
+    }
+}
