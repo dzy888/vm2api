@@ -9,6 +9,7 @@ import {
   managedMagpieInstallJob,
   managedMagpieReleaseCatalog,
   managedMagpieStoreStatus,
+  resolveManagedMagpieCreateVersion,
   startManagedMagpieInstall,
 } from '../../src/lib/admin/magpie-store-manager.mjs'
 import { validateManagedMagpiePayload } from '../../src/lib/vm/magpie-managed.mjs'
@@ -330,9 +331,22 @@ test('同一官方版本组合可发布新内核，旧槽位仍可使用原发�
 
   fs.writeFileSync(path.join(projectRoot, 'image-magpie-kernel', 'amd64'), 'updated kernel')
   const requestCount = calls.length
+  const newSlot = { managed: true, runtime_type: 'docker' }
+  const automatic = resolveManagedMagpieCreateVersion(projectRoot, newSlot)
+  assert.notEqual(automatic, legacy)
+  assert.equal(resolveManagedMagpieCreateVersion(projectRoot, newSlot), automatic)
+  assert.equal(fs.readlinkSync(current), legacy)
+  assert.equal(calls.length, requestCount)
+  const payload = validateManagedMagpiePayload(projectRoot, { ...newSlot, magpie_version: automatic })
+  assert.equal(payload.ok, true, payload.error)
+  assert.equal(payload.manifest.magpie_cli_version, versions.magpie)
+  assert.equal(payload.manifest.agy_version, versions.agy)
+  assert.equal(payload.manifest.claude_version, versions.claude)
+  assert.equal(fs.readFileSync(path.join(payload.root, 'bin', 'magpie-kernel-arm64'), 'utf8'), 'arm64 test kernel')
+
   const second = await install()
   assert.equal(second.state, 'completed', second.error)
-  assert.notEqual(second.result.store_version, legacy)
+  assert.equal(second.result.store_version, automatic)
   assert.equal(fs.readlinkSync(current), second.result.store_version)
   assert.equal(calls.length, requestCount)
   assert.deepEqual(managedMagpieStoreStatus(projectRoot).versions, versions)

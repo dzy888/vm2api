@@ -56,17 +56,18 @@ function setup(project, manifest, getMagpieSlotsService = undefined, options = {
   return { handle, response }
 }
 
-function seedManagedMagpieStore(project, t) {
+function seedManagedMagpieStore(project, t, { versioned = false } = {}) {
   const previous = process.env.KIN_SHARED_STORE_DIR
   const store = path.join(project, 'store')
-  const magpie = path.join(store, 'magpie', 'v1')
+  const magpieVersion = versioned ? '1.0.0+agy.1.0.0.claude.2.1.332' : 'v1'
+  const magpie = path.join(store, 'magpie', magpieVersion)
   const claude = path.join(store, 'claude', 'v1')
   const agy = path.join(store, 'agy', 'current')
   fs.mkdirSync(path.join(magpie, 'bin'), { recursive: true })
   fs.mkdirSync(path.join(magpie, 'assets'))
   fs.mkdirSync(claude, { recursive: true })
   fs.mkdirSync(agy, { recursive: true })
-  const manifest = { version: '1.0.0', claude_version: '2.1.332', sha256: {} }
+  const manifest = { version: versioned ? magpieVersion : '1.0.0', claude_version: '2.1.332', sha256: {} }
   for (const name of ['bin/magpie-kernel', 'magpie']) {
     fs.writeFileSync(path.join(magpie, name), name, { mode: 0o755 })
     manifest.sha256[name] = createHash('sha256').update(name).digest('hex')
@@ -77,13 +78,14 @@ function seedManagedMagpieStore(project, t) {
   fs.writeFileSync(path.join(magpie, 'manifest.json'), JSON.stringify(manifest))
   fs.writeFileSync(path.join(agy, 'agy'), 'agy', { mode: 0o755 })
   fs.writeFileSync(path.join(agy, 'manifest.json'), JSON.stringify({ version: '1.0.0', agy_sha256: manifest.agy_sha256 }))
-  fs.symlinkSync('v1', path.join(store, 'magpie', 'current'))
+  fs.symlinkSync(magpieVersion, path.join(store, 'magpie', 'current'))
   fs.symlinkSync('v1', path.join(store, 'claude', 'current'))
   process.env.KIN_SHARED_STORE_DIR = store
   t.after(() => {
     if (previous === undefined) delete process.env.KIN_SHARED_STORE_DIR
     else process.env.KIN_SHARED_STORE_DIR = previous
   })
+  return { store, magpieVersion }
 }
 
 function trackedProxyPool(proxies, { failTimezone = false } = {}) {
@@ -187,6 +189,58 @@ test('shared creation infers agy-cli backend from an explicit model prefix', asy
   assert.equal(record.magpie_provider, 'agy-cli')
   assert.equal(record.magpie.backend, 'agy-cli')
   assert.equal(record.magpie_model, 'agy-cli/gemini-4-flash')
+})
+
+test('both managed creation entry points pin the image kernel and respect an explicit release', async (t) => {
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), 'mp-create-revision-'))
+  t.after(() => fs.rmSync(project, { recursive: true, force: true }))
+  const { store, magpieVersion } = seedManagedMagpieStore(project, t, { versioned: true })
+  const { handle, response } = setup(project, {
+    id: 'new-gemini',
+    kernel: 'magpie',
+    managed: true,
+    backend: 'agy-cli',
+    start: false,
+  })
+  await handle.createManagedSlot({ id: 'existing-slot', managed: true, start: false })
+  const bundle = path.join(project, 'image-magpie-kernel')
+  fs.mkdirSync(bundle)
+  for (const arch of ['amd64', 'arm64']) fs.writeFileSync(path.join(bundle, arch), `image kernel ${arch}`, { mode: 0o755 })
+
+  await handle({ method: 'POST', url: '/api/panel/vms/create' }, {}, new URL('http://localhost/api/panel/vms/create'))
+  assert.equal(response.status, 200, JSON.stringify(response.body))
+  const revision = getVm(project, 'new-gemini').magpie_version
+  assert.equal(revision.split('.kernel.')[0], magpieVersion)
+  assert.match(revision, /\.kernel\.[a-f0-9]{16}$/)
+  await handle.createManagedSlot({ id: 'new-claude', managed: true, backend: 'claude', start: false })
+  assert.equal(getVm(project, 'new-claude').magpie_version, revision)
+  await handle.createManagedSlot({ id: 'explicit-slot', managed: true, magpie_version: magpieVersion, start: false })
+  assert.equal(getVm(project, 'explicit-slot').magpie_version, magpieVersion)
+  assert.equal(getVm(project, 'existing-slot').magpie_version, magpieVersion)
+  assert.equal(fs.readlinkSync(path.join(store, 'magpie', 'current')), magpieVersion)
+  assert.equal(fs.readFileSync(path.join(store, 'magpie', revision, 'bin', 'magpie-kernel-amd64'), 'utf8'), 'image kernel amd64')
+  assert.equal(fs.readFileSync(path.join(store, 'magpie', magpieVersion, 'bin', 'magpie-kernel'), 'utf8'), 'bin/magpie-kernel')
+})
+
+test('managed creation with an incomplete kernel bundle fails before reserving a proxy', async (t) => {
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), 'mp-missing-image-kernel-'))
+  t.after(() => fs.rmSync(project, { recursive: true, force: true }))
+  const { store, magpieVersion } = seedManagedMagpieStore(project, t, { versioned: true })
+  fs.mkdirSync(path.join(project, 'image-magpie-kernel'))
+  const proxyPool = trackedProxyPool([{ id: 'only-proxy', scheme: 'socks5', enabled: true, status: 'ok' }])
+  const { handle, response } = setup(project, {
+    id: 'uncreated-slot',
+    kernel: 'magpie',
+    managed: true,
+    backend: 'agy-cli',
+    start: false,
+  }, undefined, { proxyPool })
+  await handle({ method: 'POST', url: '/api/panel/vms/create' }, {}, new URL('http://localhost/api/panel/vms/create'))
+  assert.equal(response.status, 409, JSON.stringify(response.body))
+  assert.equal(response.body.error.code, 'magpie_kernel_binary_missing')
+  assert.equal(proxyPool.bindings.size, 0)
+  assert.equal(getVm(project, 'uncreated-slot'), null)
+  assert.deepEqual(fs.readdirSync(path.join(store, 'magpie')).sort(), [magpieVersion, 'current'])
 })
 
 test('shared creation rejects conflicting Magpie backend/provider and model prefixes', async (t) => {

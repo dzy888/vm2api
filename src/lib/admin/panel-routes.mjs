@@ -239,11 +239,11 @@ import {
   persistVmTimezone,
   parseSubscriptionExpiresAt,
 } from '../vm/vm-registry.mjs'
-import { currentManagedMagpieVersion } from '../vm/magpie-managed.mjs'
 import {
   managedMagpieInstallJob,
   managedMagpieReleaseCatalog,
   managedMagpieStoreStatus,
+  resolveManagedMagpieCreateVersion,
   startManagedMagpieInstall,
 } from './magpie-store-manager.mjs'
 import {
@@ -2960,7 +2960,7 @@ export function createPanelHandler(ctx) {
             magpie_model: magpieModel,
             magpie_models: magpieModels,
             magpie: { backend: magpieBackend, model: magpieModel, models: magpieModels, account: magpieAccount || '', limits: magpieLimits },
-            ...(managedMagpieCreate ? { magpie_version: body.magpie_version || currentManagedMagpieVersion(cfg.paths.project) || undefined } : {}),
+            ...(managedMagpieCreate ? { magpie_version: body.magpie_version || undefined } : {}),
             ...(magpieAccount
               ? {
                   email: magpieAccount,
@@ -3106,6 +3106,13 @@ export function createPanelHandler(ctx) {
         }
         vm.magpie_max_concurrency = vm.policy.maxConcurrency
         vm.magpie_max_rpm = vm.policy.maxRpm
+        if (!vm.magpie_version) {
+          try {
+            vm.magpie_version = resolveManagedMagpieCreateVersion(cfg.paths.project, vm)
+          } catch (error) {
+            throw Object.assign(error, { status: 409 })
+          }
+        }
       }
       let reserved = null
       try {
